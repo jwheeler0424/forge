@@ -1,0 +1,39 @@
+{
+  "name": "@designersimage/forge",
+  "version": "0.6.0",
+  "description": "A Bun-native build system, development server, workspace task runner, and topology compiler.",
+  "bin": {
+    "forge": "./bin/forge.ts"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "docs"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "bun run ./bin/forge.ts dev",
+    "build": "bun build ./bin/forge.ts --outdir ./dist --target bun",
+    "check": "bun --check",
+    "test": "bun test --check",
+    "forge": "bun run ./bin/forge.ts"
+  },
+  "devDependencies": {
+    "bun-types": "1.5.0"
+  },
+  "peerDependencies": {
+    "typescript": ">=7.1.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.5.0"
+  }
+}

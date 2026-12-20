@@ -1,0 +1,54 @@
+export type ConfigFormat = "ts" | "mts" | "js" | "mjs" | "json" | "jsonc" | "toml";
+export type TopologyMode = "monolith" | "microservices";
+export type ArtifactTarget = "bundle" | "aot" | "docker" | "both";
+
+export interface HotSwapPolicy {
+  inferFromGraph: boolean;
+  forceRestart: string[];
+  forceHotSwap: string[];
+  singletonPatterns: string[];
+}
+
+export interface WorkspaceTaskConfig {
+  dependsOn?: string[];
+  inputs?: string[];
+  outputs?: string[];
+  cache?: boolean;
+  persistent?: boolean;
+}
+
+export interface TopologyServiceConfig {
+  workspace: string;
+  entry: string;
+  port?: number;
+  transport?: "http2" | "rpc" | "queue" | "in-process";
+  artifact?: ArtifactTarget;
+}
+
+export interface TopologyConfig {
+  mode: TopologyMode;
+  artifact: ArtifactTarget;
+  services: Record<string, TopologyServiceConfig>;
+  deployAdapters?: ("docker" | "standalone")[];
+}
+
+export interface ForgeConfig {
+  [key: string]: unknown;
+  root?: string;
+  mode?: "development" | "production";
+  envPrefix?: string[];
+  plugins?: unknown[];
+  hotSwap?: Partial<HotSwapPolicy>;
+  topology?: TopologyConfig;
+  tasks?: Record<string, WorkspaceTaskConfig>;
+  server?: {
+    host?: string;
+    port?: number;
+    http2?: boolean;
+    tls?: { cert: string; key: string };
+  };
+  cache?: {
+    enabled?: boolean;
+    dir?: string;
+  };
+}

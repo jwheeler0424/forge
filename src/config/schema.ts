@@ -1,0 +1,152 @@
+import type { ForgeConfig } from "./types.ts";
+
+export class ConfigValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigValidationError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function fail(file: string | undefined, key: string, message: string): never {
+  const source = file ? `${file}: ` : "";
+  throw new ConfigValidationError(`${source}${key}: ${message}`);
+}
+
+export function validateForgeConfig(input: unknown, file?: string): ForgeConfig {
+  if (!isRecord(input)) {
+    fail(file, "config", "expected an object");
+  }
+
+  if (input.mode !== undefined && input.mode !== "development" && input.mode !== "production") {
+    fail(file, "mode", 'expected "development" or "production"');
+  }
+
+  if (
+    input.envPrefix !== undefined &&
+    (!Array.isArray(input.envPrefix) || input.envPrefix.some((value) => typeof value !== "string"))
+  ) {
+    fail(file, "envPrefix", "expected an array of strings");
+  }
+
+  if (input.plugins !== undefined && !Array.isArray(input.plugins)) {
+    fail(file, "plugins", "expected an array");
+  }
+
+  if (input.hotSwap !== undefined) {
+    if (!isRecord(input.hotSwap)) {
+      fail(file, "hotSwap", "expected an object");
+    }
+    if (
+      input.hotSwap.inferFromGraph !== undefined &&
+      typeof input.hotSwap.inferFromGraph !== "boolean"
+    ) {
+      fail(file, "hotSwap.inferFromGraph", "expected a boolean");
+    }
+    for (const key of ["forceRestart", "forceHotSwap", "singletonPatterns"] as const) {
+      const value = input.hotSwap[key];
+      if (
+        value !== undefined &&
+        (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+      ) {
+        fail(file, `hotSwap.${key}`, "expected an array of strings");
+      }
+    }
+  }
+
+  if (input.tasks !== undefined) {
+    if (!isRecord(input.tasks)) {
+      fail(file, "tasks", "expected an object");
+    }
+
+    for (const [name, task] of Object.entries(input.tasks)) {
+      if (!isRecord(task)) {
+        fail(file, `tasks.${name}`, "expected an object");
+      }
+      for (const key of ["dependsOn", "inputs", "outputs"] as const) {
+        const value = task[key];
+        if (
+          value !== undefined &&
+          (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+        ) {
+          fail(file, `tasks.${name}.${key}`, "expected an array of strings");
+        }
+      }
+    }
+  }
+
+  if (input.server !== undefined) {
+    if (!isRecord(input.server)) {
+      fail(file, "server", "expected an object");
+    }
+    if (input.server.host !== undefined && typeof input.server.host !== "string") {
+      fail(file, "server.host", "expected a string");
+    }
+    if (
+      input.server.port !== undefined &&
+      (!Number.isInteger(input.server.port) || (input.server.port as number) < 0)
+    ) {
+      fail(file, "server.port", "expected a non-negative integer");
+    }
+    if (input.server.http2 !== undefined && typeof input.server.http2 !== "boolean") {
+      fail(file, "server.http2", "expected a boolean");
+    }
+    if (input.server.tls !== undefined) {
+      if (!isRecord(input.server.tls)) {
+        fail(file, "server.tls", "expected an object");
+      }
+      if (typeof input.server.tls.cert !== "string" || typeof input.server.tls.key !== "string") {
+        fail(file, "server.tls", 'expected string fields "cert" and "key"');
+      }
+    }
+  }
+
+  if (input.topology !== undefined) {
+    if (!isRecord(input.topology)) {
+      fail(file, "topology", "expected an object");
+    }
+    if (
+      input.topology.mode !== undefined &&
+      input.topology.mode !== "monolith" &&
+      input.topology.mode !== "microservices"
+    ) {
+      fail(file, "topology.mode", 'expected "monolith" or "microservices"');
+    }
+    if (
+      input.topology.artifact !== undefined &&
+      !["bundle", "aot", "docker", "both"].includes(input.topology.artifact as string)
+    ) {
+      fail(file, "topology.artifact", 'expected "bundle", "aot", "docker", or "both"');
+    }
+    if (input.topology.services !== undefined) {
+      if (!isRecord(input.topology.services)) {
+        fail(file, "topology.services", "expected an object");
+      }
+      for (const [name, service] of Object.entries(input.topology.services)) {
+        if (!isRecord(service)) {
+          fail(file, `topology.services.${name}`, "expected an object");
+        }
+        if (typeof service.workspace !== "string" || typeof service.entry !== "string") {
+          fail(file, `topology.services.${name}`, 'expected string fields "workspace" and "entry"');
+        }
+      }
+    }
+  }
+
+  if (input.cache !== undefined) {
+    if (!isRecord(input.cache)) {
+      fail(file, "cache", "expected an object");
+    }
+    if (input.cache.enabled !== undefined && typeof input.cache.enabled !== "boolean") {
+      fail(file, "cache.enabled", "expected a boolean");
+    }
+    if (input.cache.dir !== undefined && typeof input.cache.dir !== "string") {
+      fail(file, "cache.dir", "expected a string");
+    }
+  }
+
+  return input as unknown as ForgeConfig;
+}

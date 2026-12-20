@@ -1,0 +1,166 @@
+import type { ForgeConfig } from "../config/types.ts";
+import type {
+  ConfigEnv,
+  ForgePlugin,
+  PluginPhase,
+  ResolveArgs,
+  ResolveResult,
+  VitePluginLike,
+} from "./plugin-types.ts";
+import { adaptVitePlugin } from "./vite-adapter.ts";
+
+const nativeHookNames = [
+  "onConfig",
+  "onResolve",
+  "onLoad",
+  "onTransform",
+  "onDevServer",
+  "onRequest",
+  "onHotUpdate",
+  "detect",
+  "boundaries",
+];
+
+const viteHookNames = [
+  "config",
+  "configResolved",
+  "resolveId",
+  "load",
+  "transform",
+  "configureServer",
+  "handleHotUpdate",
+  "buildStart",
+  "generateBundle",
+  "writeBundle",
+  "transformIndexHtml",
+];
+
+export class ForgePluginHost {
+  private readonly plugins: ForgePlugin[] = [];
+
+  register(input: ForgePlugin | VitePluginLike): ForgePlugin {
+    const record = input as unknown as Record<string, unknown>;
+    const hasNative = nativeHookNames.some((name) =>
+      Object.prototype.hasOwnProperty.call(record, name),
+    );
+    const hasVite = viteHookNames.some((name) =>
+      Object.prototype.hasOwnProperty.call(record, name),
+    );
+
+    let normalized: ForgePlugin;
+
+    if (hasNative && hasVite) {
+      const native = input as ForgePlugin;
+      const vite = adaptVitePlugin(input as VitePluginLike);
+      normalized = {
+        ...native,
+        onConfigResolved: vite.onConfigResolved,
+        onBuildStart: vite.onBuildStart,
+        onGenerateBundle: vite.onGenerateBundle,
+        onWriteBundle: vite.onWriteBundle,
+        onTransformIndexHtml: vite.onTransformIndexHtml,
+        onConfig: async (config, env) => {
+          let result = await native.onConfig?.(config, env);
+          result = result ?? config;
+          return vite.onConfig?.(result, env);
+        },
+        onResolve: async (args) => {
+          const nativeResult = await native.onResolve?.(args);
+          return nativeResult ?? vite.onResolve?.(args) ?? null;
+        },
+      };
+    } else if (hasNative) {
+      normalized = input as ForgePlugin;
+    } else if (hasVite) {
+      normalized = adaptVitePlugin(input as VitePluginLike);
+    } else {
+      normalized = input as ForgePlugin;
+    }
+
+    normalized.enforce ??= "normal";
+    this.plugins.push(normalized);
+    return normalized;
+  }
+
+  registered(): readonly ForgePlugin[] {
+    return [...this.plugins];
+  }
+
+  private ordered(): ForgePlugin[] {
+    const rank: Record<PluginPhase, number> = { pre: 0, normal: 1, post: 2 };
+    return [...this.plugins].sort(
+      (left, right) => rank[left.enforce ?? "normal"] - rank[right.enforce ?? "normal"],
+    );
+  }
+
+  async runDetect(root: string): Promise<boolean> {
+    for (const plugin of this.ordered()) {
+      if (!plugin.detect) continue;
+      if (await plugin.detect({ root })) return true;
+    }
+    return false;
+  }
+
+  async runConfigResolved(config: ForgeConfig): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onConfigResolved?.(config);
+    }
+  }
+
+  async runBuildStart(options?: unknown): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onBuildStart?.(options);
+    }
+  }
+
+  async runGenerateBundle(options: unknown, bundle: unknown): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onGenerateBundle?.(options, bundle);
+    }
+  }
+
+  async runWriteBundle(options: unknown, bundle: unknown): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onWriteBundle?.(options, bundle);
+    }
+  }
+
+  async runTransformIndexHtml(html: string): Promise<string> {
+    let result = html;
+    for (const plugin of this.ordered()) {
+      const next = await plugin.onTransformIndexHtml?.(result);
+      if (typeof next === "string") result = next;
+    }
+    return result;
+  }
+
+  async runConfigHooks(config: ForgeConfig, env: ConfigEnv): Promise<ForgeConfig> {
+    let result = config;
+    for (const plugin of this.ordered()) {
+      const next = await plugin.onConfig?.(result, env);
+      if (next) result = next;
+    }
+    return result;
+  }
+
+  async runResolve(args: ResolveArgs): Promise<ResolveResult | null> {
+    for (const plugin of this.ordered()) {
+      const result = await plugin.onResolve?.(args);
+      if (result) return result;
+    }
+    return null;
+  }
+
+  async runTransform(id: string, code: string): Promise<string> {
+    let result = code;
+    for (const plugin of this.ordered()) {
+      const transformed = await plugin.onTransform?.({ id, code: result });
+      if (transformed && typeof transformed === "object" && "code" in transformed) {
+        result = String((transformed as { code: unknown }).code);
+      } else if (typeof transformed === "string") {
+        result = transformed;
+      }
+    }
+    return result;
+  }
+}

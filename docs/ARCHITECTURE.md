@@ -19,8 +19,10 @@
 
 ## 2. Package & Directory Layout
 
+The package is implemented at the repository root so it can be published directly as `@designersimage/forge`.
+
 ```text
-packages/forge/
+forge/                              # Published package root
 ├── package.json                    # 0 runtime deps; optional peer: typescript >= 7.1
 ├── bin/
 │   └── forge.ts                    # CLI entrypoint (dev, build, start, run, check, graph)

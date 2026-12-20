@@ -21,7 +21,7 @@ Forge unifies four core capabilities into a single developer experience:
 ## Quick Start
 
 ```bash
-# Start HTTP/2 dev server with inferred hot-swap / restart
+# Start the HTTP/1.1 dev server with HMR hot-swap / restart
 forge dev
 
 # Execute workspace DAG tasks with local content-addressed cache
@@ -54,7 +54,7 @@ Forge resolves configuration in order from highest to lowest precedence:
 ### Example `forge.config.ts`
 
 ```ts
-import type { ForgeConfig } from "forge";
+import type { ForgeConfig } from "@designersimage/forge";
 
 export default {
   mode: "development",
@@ -139,7 +139,7 @@ On every file change, Forge invalidates the bidirectional module graph, verifies
 ## Monorepo DAG, Topology Switching & Deployment Artifacts
 
 - **Workspace DAG:** Reads root `package.json` `workspaces`, detects cycles, and executes tasks in topological order with parallel workers.
-- **Local Cache (v1):** SHA-256 content-addressed caching via `Bun.CryptoHasher` stored under `.forge/cache/`. A self-hosted remote cache protocol (S3/R2/B2/HTTP) is reserved for v2 in `ARCHITECTURE_SPEC.md`.
+- **Local Cache (v1):** SHA-256 content-addressed caching via `Bun.CryptoHasher` stored under `.forge/cache/`. A self-hosted remote cache protocol (S3/R2/B2/HTTP) is reserved for v2 in [ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 - **Topology Compiler:**
   - `mode: "monolith"`: Emits a single `Bun.serve()` router entrypoint where inter-service calls resolve via in-process dispatch adapters.
   - `mode: "microservices"`: Emits isolated entrypoints per service plus `topology.manifest.json`, preserving configured transports (`http2`, `rpc`, `queue`).
@@ -152,17 +152,20 @@ On every file change, Forge invalidates the bidirectional module graph, verifies
 ## Project Layout
 
 ```text
-packages/forge/
+forge/                        # Published @designersimage/forge package
 ├── package.json              # 0 runtime deps; optional peer: typescript >= 7.1
 ├── bin/forge.ts              # CLI entrypoint
-└── src/
-    ├── config/               # Discovery, zero-dep JSONC/TOML parsers, merger, validator
-    ├── core/                 # Context, TS 7.1 bridge, plugin host, Vite adapter, boundary guard
-    ├── graph/                # Module graph, singleton analyzer, workspace DAG
-    ├── dev/                  # HTTP/2 dev server, HMR hub, hot-swap registry, restarter
-    ├── build/                # Bun.build orchestrator, topology compiler, artifacts, cache
-    ├── adapters/deploy/      # Docker & standalone AOT deployment adapters
-    └── plugins/              # First-party framework & router plugins
+├── src/
+│   ├── config/               # Discovery, zero-dep JSONC/TOML parsers, merger, validator
+│   ├── core/                 # Context, TS 7.1 bridge, plugin host, Vite adapter, boundary guard
+│   ├── graph/                # Module graph, singleton analyzer, workspace DAG
+│   ├── dev/                  # HTTP/2 dev server, HMR hub, hot-swap registry, restarter
+│   ├── build/                # Bun.build orchestrator, topology compiler, artifacts, cache
+│   ├── adapters/deploy/      # Docker & standalone AOT deployment adapters
+│   └── plugins/              # First-party framework & router plugins
+├── tests/                    # Package unit and integration tests
+├── docs/                     # Architecture and implementation documentation
+└── skills/                   # Repository-local agent skills
 ```
 
 ---
