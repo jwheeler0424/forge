@@ -1,4 +1,4 @@
-# Forge (`@designersimage/forge`)
+# Forge (`forge`)
 
 A zero-runtime-dependency build system, dev server, workspace task runner, and topology compiler built on **Bun v1.5+** with optional **TypeScript >= 7.1** snapshot/AST integration.
 
@@ -54,7 +54,7 @@ Forge resolves configuration in order from highest to lowest precedence:
 ### Example `forge.config.ts`
 
 ```ts
-import type { ForgeConfig } from "@designersimage/forge";
+import type { ForgeConfig } from "forge";
 
 export default {
   mode: "development",

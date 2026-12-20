@@ -1,6 +1,6 @@
 # Forge Architecture Specification (v1.0)
 
-**Package:** `@designersimage/forge` (CLI: `forge`)
+**Package:** `forge` (CLI: `forge`)
 **Runtime:** Bun v1.5+ (zero runtime `dependencies`; built-ins only)
 **Compiler Peer:** `typescript` >= 7.1 (optional `peerDependency` for `typescript/*` snapshot APIs)
 **Status:** Single Source of Truth (v1.0 Architecture)
@@ -239,14 +239,14 @@ Otherwise, **Hot-Swap** executes:
 
 Every framework plugin self-activates via `detect()` and owns its config discovery, virtual routes, boundary rules, and runtime pipeline:
 
-| Plugin | Auto-Detection Signals | Key Responsibilities |
-| :--- | :--- | :--- |
-| **`tanstack-router`** | `@tanstack/react-router` dep, `tsr.config.*`, route tree dir | Virtual route tree generation, code-splitting, loader HMR |
-| **`tanstack-start`** | `@tanstack/react-start` dep, `app.config.*`, `start` entry | SSR streaming, server functions (`createServerFn`), client/server boundary guard |
-| **`react-router`** | `react-router.config.*`, `@react-router/dev` dep | Framework-mode routes, loaders/actions, SSR streaming, route module hot-swap |
-| **`waku`** | `waku.config.*`, `waku` dep | RSC entry generation, `'use client'`/`'use server'` split, streaming flight payload |
-| **`nextjs`** | `next.config.{js,mjs,ts}`, `app/` or `pages/` dir | Full App Router + RSC + Server Actions + middleware + API routes + SSR streaming adapter |
-| **`rsc` (shared primitive)** | Used internally by `waku`, `nextjs`, `tanstack-start` | Flight serialization, React 19 streaming HTML, directive AST boundary enforcement |
+| Plugin                       | Auto-Detection Signals                                       | Key Responsibilities                                                                     |
+| :--------------------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------- |
+| **`tanstack-router`**        | `@tanstack/react-router` dep, `tsr.config.*`, route tree dir | Virtual route tree generation, code-splitting, loader HMR                                |
+| **`tanstack-start`**         | `@tanstack/react-start` dep, `app.config.*`, `start` entry   | SSR streaming, server functions (`createServerFn`), client/server boundary guard         |
+| **`react-router`**           | `react-router.config.*`, `@react-router/dev` dep             | Framework-mode routes, loaders/actions, SSR streaming, route module hot-swap             |
+| **`waku`**                   | `waku.config.*`, `waku` dep                                  | RSC entry generation, `'use client'`/`'use server'` split, streaming flight payload      |
+| **`nextjs`**                 | `next.config.{js,mjs,ts}`, `app/` or `pages/` dir            | Full App Router + RSC + Server Actions + middleware + API routes + SSR streaming adapter |
+| **`rsc` (shared primitive)** | Used internally by `waku`, `nextjs`, `tanstack-start`        | Flight serialization, React 19 streaming HTML, directive AST boundary enforcement        |
 
 ---
 

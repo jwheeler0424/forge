@@ -1,6 +1,6 @@
 # Forge Implementation Plan (v1.0)
 
-**Tracks:** `@designersimage/forge`
+**Tracks:** `forge`
 **Architecture Ref:** `ARCHITECTURE_SPEC.md`
 **Rule:** Each phase requires passing its **Exit Test Gate** before advancing.
 
