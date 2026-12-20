@@ -116,14 +116,14 @@ The plugin host inspects own property keys automatically—no wrapper function i
 
 ### First-Party Framework Plugins (v1 Targets)
 
-| Plugin | Auto-Detection Signals | Core Scope |
-| :--- | :--- | :--- |
-| **`rsc`** | Shared internal primitive | Flight serialization, React 19 streaming HTML, directive AST boundary checks |
-| **`tanstack-router`** | `@tanstack/react-router`, `tsr.config.*`, route tree dir | Virtual route tree generation, code-splitting, loader HMR |
-| **`tanstack-start`** | `@tanstack/react-start`, `app.config.*`, `start` entry | SSR streaming, server functions (`createServerFn`), client/server boundary guard |
-| **`react-router`** | `react-router.config.*`, `@react-router/dev` | Framework-mode routes, loaders/actions, SSR streaming, route hot-swap |
-| **`waku`** | `waku.config.*`, `waku` | RSC entry generation, `'use client'`/`'use server'` split, flight streaming |
-| **`nextjs`** | `next.config.{js,mjs,ts}`, `app/` or `pages/` dir | Full App Router, RSC, Server Actions, API routes, middleware, SSR streaming |
+| Plugin                | Auto-Detection Signals                                   | Core Scope                                                                       |
+| :-------------------- | :------------------------------------------------------- | :------------------------------------------------------------------------------- |
+| **`rsc`**             | Shared internal primitive                                | Flight serialization, React 19 streaming HTML, directive AST boundary checks     |
+| **`tanstack-router`** | `@tanstack/react-router`, `tsr.config.*`, route tree dir | Virtual route tree generation, code-splitting, loader HMR                        |
+| **`tanstack-start`**  | `@tanstack/react-start`, `app.config.*`, `start` entry   | SSR streaming, server functions (`createServerFn`), client/server boundary guard |
+| **`react-router`**    | `react-router.config.*`, `@react-router/dev`             | Framework-mode routes, loaders/actions, SSR streaming, route hot-swap            |
+| **`waku`**            | `waku.config.*`, `waku`                                  | RSC entry generation, `'use client'`/`'use server'` split, flight streaming      |
+| **`nextjs`**          | `next.config.{js,mjs,ts}`, `app/` or `pages/` dir        | Full App Router, RSC, Server Actions, API routes, middleware, SSR streaming      |
 
 ---
 
@@ -169,5 +169,5 @@ packages/forge/
 
 ## Documentation
 
-- [ARCHITECTURE_SPEC.md](./ARCHITECTURE_SPEC.md) — System boundaries, TypeScript interfaces, dev-server state machine, plugin matrix, and v2 remote cache protocol.
-- [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Checkbox-tracked v1 implementation plan (Phases 0–6) and exit test gates.
+- [ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System boundaries, TypeScript interfaces, dev-server state machine, plugin matrix, and v2 remote cache protocol.
+- [IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md) — Checkbox-tracked v1 implementation plan (Phases 0–6) and exit test gates.
