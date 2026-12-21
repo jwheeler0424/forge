@@ -1,0 +1,1138 @@
+use forge_start_compiler::{
+    BrowserCallerError, ServerFunctionCall, ServerFunctionLoweringError, ServerFunctionMethod,
+    SourceSpan, Syntax, UnsupportedServerFunction, analyze_server_functions, lower_browser_caller,
+    lower_many_server_functions, lower_many_server_functions_for_file, lower_server_provider,
+    lower_ssr_caller,
+};
+
+fn slice(source: &str, span: SourceSpan) -> &str {
+    &source[span.start as usize..span.end as usize]
+}
+
+#[test]
+fn lowers_multiple_actions_in_source_order_with_isolated_providers() {
+    let source = r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        import { firstSecret } from './first.server';
+        import { secondSecret } from './second.server';
+        export const first = make().handler(() => firstSecret('café'));
+        export const second = make({ method: 'POST' }).handler(() => secondSecret());
+    ";
+    let lowered = lower_many_server_functions(
+        source,
+        Syntax::Ts,
+        &[("second", "path_second"), ("first", "path_first")],
+        "src/actions.ts",
+    )
+    .unwrap();
+    assert!(lowered.browser.find("first").unwrap() < lowered.browser.find("second").unwrap());
+    assert!(lowered.ssr.find("first").unwrap() < lowered.ssr.find("second").unwrap());
+    assert!(!lowered.browser.contains("Secret"));
+    assert!(!lowered.ssr.contains("Secret"));
+    assert_eq!(lowered.providers.len(), 2);
+    assert_eq!(lowered.providers[0].binding, "first");
+    assert_eq!(lowered.providers[1].binding, "second");
+    assert!(lowered.providers[0].provider.code.contains("firstSecret"));
+    assert!(!lowered.providers[0].provider.code.contains("secondSecret"));
+    assert!(lowered.providers[1].provider.code.contains("secondSecret"));
+    assert!(!lowered.providers[1].provider.code.contains("firstSecret"));
+    assert!(lowered.browser.contains("path_first"));
+    assert!(lowered.browser.contains("path_second"));
+    analyze_server_functions(&lowered.browser, Syntax::Ts).unwrap();
+    analyze_server_functions(&lowered.ssr, Syntax::Ts).unwrap();
+}
+
+#[test]
+fn lower_many_file_ids_preserve_path_only_ids_for_single_actions() {
+    let source = "import { createServerFn } from '@tanstack/react-start'; export const one = createServerFn().handler(() => 1);";
+    for (filename, id) in [
+        ("f", "Zg"),
+        ("fo", "Zm8"),
+        ("foo", "Zm9v"),
+        ("foobar", "Zm9vYmFy"),
+        ("src/café.ts", "c3JjL2NhZsOpLnRz"),
+    ] {
+        let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, filename).unwrap();
+        assert_eq!(lowered.providers[0].id, id);
+        assert_eq!(
+            lowered.browser,
+            lower_browser_caller(source, Syntax::Ts, id.into()).unwrap()
+        );
+    }
+    assert_eq!(
+        lower_many_server_functions_for_file(source, Syntax::Ts, "bad\0path"),
+        Err(ServerFunctionLoweringError::UnsupportedModule)
+    );
+}
+
+#[test]
+fn lower_many_preserves_single_action_outputs_and_supplied_id() {
+    let source = "import { createServerFn } from '@tanstack/react-start'; export const one = createServerFn().handler(() => 1);";
+    let lowered =
+        lower_many_server_functions(source, Syntax::Ts, &[("one", "path_id")], "src/one.ts")
+            .unwrap();
+    assert_eq!(
+        lowered.browser,
+        lower_browser_caller(source, Syntax::Ts, "path_id".into()).unwrap()
+    );
+    assert_eq!(
+        lowered.ssr,
+        lower_ssr_caller(source, Syntax::Ts, "path_id").unwrap()
+    );
+    assert_eq!(lowered.providers[0].id, "path_id");
+    assert_eq!(
+        lowered.providers[0].provider,
+        lower_server_provider(source, Syntax::Ts, "path_id", "src/one.ts").unwrap()
+    );
+}
+
+#[test]
+fn lower_many_rejects_unproven_modules_and_mappings() {
+    let prefix = "import { createServerFn as make } from '@tanstack/react-start';";
+    let first = "export const first = make().handler(() => 1);";
+    let second = "export const second = make().handler(() => 2);";
+    let ids = [("first", "first_id"), ("second", "second_id")];
+    for source in [
+        format!("{prefix} {first} export const second = make().handler(() => first());"),
+        format!(
+            "{prefix} {first} export const second = make().validator(() => first()).handler(() => 2);"
+        ),
+        format!("{prefix} {first} {second} const extra = 1;"),
+        format!(
+            "{prefix} export const first = make().handler(() => 1), second = make().handler(() => 2);"
+        ),
+        format!("{prefix} import {{ secret }} from './secret.server'; {first} {second}"),
+        format!(
+            "{prefix} import {{ secret }} from './secret.server'; export const first = make().validator(() => secret()).handler(() => 1); {second}"
+        ),
+        format!(
+            "{prefix} import {{ secret }} from './secret.server'; export const first = make().handler(() => secret()); export const second = make().handler(() => eval('1'));"
+        ),
+        format!("{prefix} {first} export const second = make().handler(() => make());"),
+        format!(
+            "{prefix} {first} export const second = make().inputValidator((value) => value).handler(() => 2);"
+        ),
+        format!("{prefix} {first} {second} export {{ first as other }};"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions(&source, Syntax::Ts, &ids, "src/actions.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+    }
+    let source = format!("{prefix} {first} {second}");
+    for bad in [
+        vec![("first", "id")],
+        vec![("first", "id"), ("first", "other")],
+        vec![("first", "id"), ("second", "id")],
+        vec![("first", "id"), ("missing", "other")],
+    ] {
+        assert_eq!(
+            lower_many_server_functions(&source, Syntax::Ts, &bad, "src/actions.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+    }
+    assert_eq!(
+        lower_many_server_functions(
+            &source,
+            Syntax::Ts,
+            &[("first", "bad/id"), ("second", "ok")],
+            "src/actions.ts"
+        ),
+        Err(ServerFunctionLoweringError::InvalidFunctionId)
+    );
+}
+
+#[test]
+fn lower_many_preserves_import_order_and_shared_handler_imports() {
+    let source = "import { createServerFn as make } from '@tanstack/react-start';\n\
+        import { secret } from './secret.server';\n\
+        import type { Payload } from './types';\n\
+        export const first = make().validator((value: Payload) => value).handler(() => secret());\n\
+        export const second = make().handler(() => secret());";
+    let lowered = lower_many_server_functions(
+        source,
+        Syntax::Ts,
+        &[("first", "first_id"), ("second", "second_id")],
+        "src/actions.ts",
+    )
+    .unwrap();
+    for entry in &lowered.providers {
+        let code = &entry.provider.code;
+        assert!(
+            code.find("@tanstack/react-start';").unwrap() < code.find("./secret.server").unwrap()
+        );
+        assert!(code.find("./secret.server").unwrap() < code.find("./types").unwrap());
+        analyze_server_functions(code, Syntax::Ts).unwrap();
+    }
+    assert!(!lowered.browser.contains("secret"));
+    assert!(!lowered.ssr.contains("secret"));
+}
+
+#[test]
+fn server_targets_compose_server_middleware_with_validators() {
+    let import = "import { createServerFn as make, createMiddleware as middleware } from '@tanstack/react-start';";
+    let guard = "const guard = middleware({ type: 'function' }).server(async ({ next }) => next({ context: { marker: 'private-middleware' } }));";
+    let validator = "function normalize(value) { return 'private-validator:' + value.trim(); }";
+    for (declaration, chain) in [
+        (
+            "",
+            ".middleware([guard]).validator((value) => 'private-validator:' + value.trim())",
+        ),
+        (
+            "",
+            ".validator((value) => 'private-validator:' + value.trim()).middleware([guard])",
+        ),
+        (validator, ".middleware([guard]).validator(normalize)"),
+        (validator, ".validator(normalize).middleware([guard])"),
+    ] {
+        let source = format!(
+            "{import}\n{guard}\n{declaration}\nexport const lookup = make(){chain}.handler(({{ data, context }}) => context.marker + data);"
+        );
+        let browser = lower_browser_caller(&source, Syntax::Ts, "lookup".into()).unwrap();
+        let ssr = lower_ssr_caller(&source, Syntax::Ts, "lookup").unwrap();
+        let provider =
+            lower_server_provider(&source, Syntax::Ts, "lookup", "src/lookup.ts").unwrap();
+        for caller in [browser, ssr] {
+            assert!(!caller.contains("private-middleware"));
+            assert!(!caller.contains("private-validator"));
+        }
+        assert!(provider.code.contains(guard));
+        assert!(provider.code.contains("private-validator"));
+        assert!(provider.code.contains(chain));
+        analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+    }
+    let source = format!(
+        "{import}\n{guard}\n{validator}\nexport const lookup = make().middleware([guard]).validator(normalize).handler(({{ data }}) => data);"
+    );
+    for rejected in [
+        source.replace(".validator(normalize)", ".validator(other)"),
+        source.replace(".validator(normalize)", ".validator(...normalize)"),
+        source.replace(".validator(normalize)", ".inputValidator(normalize)"),
+        source.replace(
+            ".validator(normalize)",
+            ".validator(normalize).validator(normalize)",
+        ),
+        source.replace("}).server", "}).client(() => {}).server"),
+        source.replace(".middleware([guard])", ".middleware([other])"),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "lookup".into()),
+            Err(BrowserCallerError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&rejected, Syntax::Ts, "lookup"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_server_provider(&rejected, Syntax::Ts, "lookup", "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_compose_ordered_server_only_middleware() {
+    let import = "import { createServerFn as make, createMiddleware as middleware } from '@tanstack/react-start';";
+    let first = "const first = middleware({ type: 'function' }).server(async ({ next }) => next({ context: { marker: 'private-first' } }));";
+    let second = "const second = middleware({ type: 'function' }).server(async ({ context, next }) => next({ context: { marker: context.marker + 'private-second' } }));";
+    let source = format!(
+        "{import}\n{first}\n{second}\nexport const lookup = make().middleware([second, first]).validator((value) => value).handler(({{ data, context }}) => context.marker + data);"
+    );
+    let browser = lower_browser_caller(&source, Syntax::Ts, "lookup".into()).unwrap();
+    let ssr = lower_ssr_caller(&source, Syntax::Ts, "lookup").unwrap();
+    let provider = lower_server_provider(&source, Syntax::Ts, "lookup", "src/lookup.ts").unwrap();
+    for caller in [browser, ssr] {
+        assert!(!caller.contains("private-first"));
+        assert!(!caller.contains("private-second"));
+    }
+    assert!(provider.code.contains(first));
+    assert!(provider.code.contains(second));
+    assert!(
+        provider
+            .code
+            .contains(".middleware([second, first]).validator(")
+    );
+    for rejected in [
+        source.replace("[second, first]", "[first, first]"),
+        source.replace("[second, first]", "[first]"),
+        source.replace("[second, first]", "[first, other]"),
+        source.replace("[second, first]", "[first, ...second]"),
+        source.replace(
+            ".middleware([second, first])",
+            ".middleware([second]).middleware([first])",
+        ),
+        source.replace(
+            "}).server(async ({ context, next })",
+            "}).middleware([first]).server(async ({ context, next })",
+        ),
+        source.replace(
+            "}).server(async ({ context, next })",
+            "}).client(() => {}).server(async ({ context, next })",
+        ),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "lookup".into()),
+            Err(BrowserCallerError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&rejected, Syntax::Ts, "lookup"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_server_provider(&rejected, Syntax::Ts, "lookup", "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_accept_only_binding_checked_server_only_middleware() {
+    let import = "import { createServerFn as make, createMiddleware as middleware } from '@tanstack/react-start';";
+    let declaration = "const guard = middleware({ type: 'function' }).server(async ({ next }) => next({ context: { marker: 'private-middleware' } }));";
+    let action = "export const lookup = make().middleware([guard]).handler(({ context }) => context.marker);";
+    let source = format!("{import}\n{declaration}\n{action}");
+    let browser = lower_browser_caller(&source, Syntax::Ts, "lookup".into()).unwrap();
+    let ssr = lower_ssr_caller(&source, Syntax::Ts, "lookup").unwrap();
+    let provider = lower_server_provider(&source, Syntax::Ts, "lookup", "src/lookup.ts").unwrap();
+    assert!(!browser.contains("private-middleware"));
+    assert!(!ssr.contains("private-middleware"));
+    assert!(provider.code.contains(declaration));
+    assert!(
+        provider
+            .code
+            .contains(".middleware([guard]).handler(__forgeExtractedRpc,")
+    );
+    analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+
+    for rejected in [
+        source.replace("}).server", "}).client(() => {}).server"),
+        source.replace("}).server", "}).middleware([]).server"),
+        source.replace(".middleware([guard])", ".middleware([other])"),
+        source.replace(".middleware([guard])", ".middleware([...guard])"),
+        source.replace(".middleware([guard])", ".middleware([guard, guard])"),
+        source.replace("const guard = middleware(", "const guard = other("),
+        source.replace("{ type: 'function' }", "{ type: 'request' }"),
+        source.replace("{ type: 'function' }", "{ ...options, type: 'function' }"),
+        source.replace(
+            "createMiddleware as middleware",
+            "type createMiddleware as middleware",
+        ),
+        source.replace("const guard =", "let guard ="),
+        source.replace("const guard =", "export const guard ="),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "lookup".into()),
+            Err(BrowserCallerError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&rejected, Syntax::Ts, "lookup"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_server_provider(&rejected, Syntax::Ts, "lookup", "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_split_the_implementation_and_use_the_official_rpcs() {
+    for (options, method) in [("", "GET"), ("{ method: 'POST' }", "POST")] {
+        let handler = "async ({ data }: { data: string }) => /* keep */ <div>caf\u{e9}{data}</div>";
+        let source = format!(
+            "import {{ createServerFn as make }} from '@tanstack/react-start';\n\
+             export const lookup = make({options}).handler({handler});"
+        );
+        let id = "lookup-v1_A";
+        let provider = lower_server_provider(&source, Syntax::Tsx, id, "src/lookup.tsx").unwrap();
+        let ssr = lower_ssr_caller(&source, Syntax::Tsx, id).unwrap();
+        let browser = lower_browser_caller(&source, Syntax::Tsx, id.into()).unwrap();
+
+        assert_eq!(
+            ssr,
+            browser
+                .replace("client-rpc", "ssr-rpc")
+                .replace("createClientRpc", "createSsrRpc")
+        );
+        assert!(ssr.contains(&format!("method: \"{method}\"")));
+        assert!(!ssr.contains(handler));
+        assert!(!browser.contains(handler));
+        assert_eq!(provider.export_name, "lookup_createServerFn_handler");
+        assert!(provider.code.contains("@tanstack/react-start/server-rpc"));
+        assert!(provider.code.contains("createServerRpc"));
+        assert!(
+            provider.code.contains(
+                "{ id: \"lookup-v1_A\", name: \"lookup\", filename: \"src/lookup.tsx\" }"
+            )
+        );
+        assert!(provider.code.contains("lookup.__executeServer("));
+        assert!(provider.code.contains(&format!("make({options}).handler(")));
+        assert!(
+            provider
+                .code
+                .contains(&format!(".handler(__forgeExtractedRpc, {handler})"))
+        );
+        assert_eq!(provider.code.matches(handler).count(), 1);
+        assert!(!provider.code.contains("export const lookup"));
+        assert!(
+            provider
+                .code
+                .contains(&format!(" as {} }};", provider.export_name))
+        );
+        analyze_server_functions(&provider.code, Syntax::Tsx).unwrap();
+    }
+}
+
+#[test]
+fn server_targets_keep_inline_validators_only_in_the_provider() {
+    let prefix = "import { createServerFn as make } from '@tanstack/react-start';
+                  export const lookup = make({ method: 'POST' })";
+    let handler = "({ data }: { data: string }) => 'handler-only:' + data";
+    let caller_source = format!("{prefix}.handler(() => 0);");
+    let id = "lookup-v1_A";
+    let browser = lower_browser_caller(&caller_source, Syntax::Ts, id.into()).unwrap();
+    let ssr = lower_ssr_caller(&caller_source, Syntax::Ts, id).unwrap();
+
+    for validator in [
+        "async (value: string) => 'validator-only:' + value.trim()",
+        "function normalize(value: string) { return 'validator-only:' + value.trim(); }",
+    ] {
+        let source = format!("{prefix}.validator({validator}).handler({handler});");
+        assert_eq!(
+            lower_browser_caller(&source, Syntax::Ts, id.into()).unwrap(),
+            browser
+        );
+        assert_eq!(lower_ssr_caller(&source, Syntax::Ts, id).unwrap(), ssr);
+
+        let provider = lower_server_provider(&source, Syntax::Ts, id, "src/lookup.ts").unwrap();
+        assert_eq!(provider.export_name, "lookup_createServerFn_handler");
+        assert!(provider.code.contains("lookup.__executeServer(options)"));
+        assert!(provider.code.contains(&format!(
+            "make({{ method: 'POST' }}).validator({validator}).handler(__forgeExtractedRpc, {handler})"
+        )));
+        assert_eq!(provider.code.matches(validator).count(), 1);
+        assert_eq!(provider.code.matches(handler).count(), 1);
+        analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+    }
+}
+
+#[test]
+fn server_targets_keep_named_validators_only_in_the_provider() {
+    let import = "import { createServerFn as make } from '@tanstack/react-start';";
+    let baseline = format!("{import} export const lookup = make().handler(() => 0);");
+    let id = "lookup";
+    let browser = lower_browser_caller(&baseline, Syntax::Ts, id.into()).unwrap();
+    let ssr = lower_ssr_caller(&baseline, Syntax::Ts, id).unwrap();
+    let chain = "make().validator(normalize).handler(({ data }) => data);";
+
+    for validator in [
+        "function normalize(input: string) { return input.trim(); }",
+        "const normalize = async (input: string) => input.trim();",
+        "const normalize = function (input: string) { return input.trim(); };",
+    ] {
+        let source = format!("{import}\n{validator}\nexport const lookup = {chain}");
+        assert_eq!(
+            lower_browser_caller(&source, Syntax::Ts, id.into()).unwrap(),
+            browser
+        );
+        assert_eq!(lower_ssr_caller(&source, Syntax::Ts, id).unwrap(), ssr);
+
+        let provider = lower_server_provider(&source, Syntax::Ts, id, "src/lookup.ts").unwrap();
+        assert_eq!(provider.export_name, "lookup_createServerFn_handler");
+        assert_eq!(provider.code.matches(validator).count(), 1);
+        let declaration = provider.code.find(validator).unwrap();
+        let action = provider.code.find("const lookup = make()").unwrap();
+        assert!(declaration < action);
+        assert!(provider.code.contains("lookup.__executeServer(options)"));
+        assert!(
+            provider
+                .code
+                .contains(".validator(normalize).handler(__forgeExtractedRpc, ({ data }) => data)")
+        );
+        analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+    }
+}
+
+#[test]
+fn server_targets_provider_avoids_name_capture_and_quotes_metadata() {
+    let source = r"
+        import { createServerFn as __forgeServerRpc } from '@tanstack/react-start';
+        export const lookup = __forgeServerRpc().handler(function () {
+            return [__forgeServerRpc, \u005f_forgeExtractedRpc, lookup];
+        });
+    ";
+    let provider =
+        lower_server_provider(source, Syntax::Ts, "lookup", "dir\\quote\"\n\u{2028}.ts").unwrap();
+    assert!(
+        provider
+            .code
+            .contains("createServerRpc as __forgeServerRpc_")
+    );
+    assert!(
+        provider
+            .code
+            .contains("const __forgeExtractedRpc_ = __forgeServerRpc_(")
+    );
+    assert!(
+        provider
+            .code
+            .contains(r#"filename: "dir\\quote\"\u{a}\u{2028}.ts""#)
+    );
+    assert!(
+        provider
+            .code
+            .contains(r"return [__forgeServerRpc, \u005f_forgeExtractedRpc, lookup];")
+    );
+    analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+}
+
+#[test]
+fn server_targets_provider_rejects_direct_eval() {
+    let source = "import { createServerFn } from '@tanstack/react-start';
+                  export const lookup = createServerFn().handler(() => eval('1'));";
+    assert_eq!(
+        lower_server_provider(source, Syntax::Ts, "lookup", "src/lookup.ts"),
+        Err(ServerFunctionLoweringError::UnsupportedModule)
+    );
+}
+
+#[test]
+fn browser_caller_synthesizes_the_pinned_runtime_wrapper() {
+    for (options, method) in [("", "GET"), ("{ method: 'POST' }", "POST")] {
+        let source = format!(
+            "import {{ createServerFn as make }} from '@tanstack/react-start';\n\
+             export const lookup = make({options}).handler(() => 'server-only marker');"
+        );
+        let original = source.clone();
+        let output = lower_browser_caller(&source, Syntax::Ts, "lookup-v1_A".into()).unwrap();
+        assert_eq!(source, original);
+        assert_eq!(
+            output,
+            format!(
+                "import {{ createServerFn }} from \"@tanstack/react-start\";\n\
+                 import {{ createClientRpc }} from \"@tanstack/react-start/client-rpc\";\n\
+                 const caller = createServerFn({{ method: \"{method}\" }}).handler(createClientRpc(\"lookup-v1_A\"));\n\
+                 export {{ caller as lookup }};\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn server_targets_allow_isolated_modules_with_type_only_imports() {
+    let factory = "import { createServerFn as make } from '@tanstack/react-start';";
+    let declaration =
+        "export const lookup = make().handler(({ data }: { data: Payload }) => data);";
+    let baseline = format!("{factory}\n{declaration}");
+    let source = format!(
+        "import type {{ Payload }} from './private-types';\n\
+         {factory}\n\
+         import type * as Models from './private-models';\n\
+         {declaration}\n\
+         import type DefaultModel from './private-default';"
+    );
+    let id = "lookup";
+    assert_eq!(
+        lower_browser_caller(&source, Syntax::Ts, id.into()).unwrap(),
+        lower_browser_caller(&baseline, Syntax::Ts, id.into()).unwrap()
+    );
+    assert_eq!(
+        lower_ssr_caller(&source, Syntax::Ts, id).unwrap(),
+        lower_ssr_caller(&baseline, Syntax::Ts, id).unwrap()
+    );
+
+    let provider = lower_server_provider(&source, Syntax::Ts, id, "src/lookup.ts").unwrap();
+    for import in [
+        "import type { Payload } from './private-types';",
+        "import type * as Models from './private-models';",
+        "import type DefaultModel from './private-default';",
+        factory,
+    ] {
+        assert_eq!(provider.code.matches(import).count(), 1);
+    }
+    assert!(
+        provider
+            .code
+            .contains("({ data }: { data: Payload }) => data")
+    );
+    analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+}
+
+#[test]
+fn server_targets_keep_handler_only_server_imports_in_the_provider() {
+    let factory = "import { createServerFn as make } from '@tanstack/react-start';";
+    let baseline = format!("{factory}\nexport const lookup = make().handler(() => 0);");
+    let id = "lookup";
+    let browser = lower_browser_caller(&baseline, Syntax::Ts, id.into()).unwrap();
+    let ssr = lower_ssr_caller(&baseline, Syntax::Ts, id).unwrap();
+
+    for (specifier, before_factory) in [
+        ("./query.server", false),
+        ("../data/query.server.ts", true),
+        ("./query.server.tsx", false),
+        ("./query.server.js", false),
+    ] {
+        let server_import = format!("import {{ query /* keep */ as read }} from '{specifier}';");
+        let imports = if before_factory {
+            format!("{server_import}\n{factory}")
+        } else {
+            format!("{factory}\n{server_import}")
+        };
+        let handler = "async () => [await read(), await read()]";
+        let source = format!(
+            "{imports}\nexport const lookup = make().validator((read) => read).handler({handler});"
+        );
+
+        assert_eq!(
+            lower_browser_caller(&source, Syntax::Ts, id.into()),
+            Ok(browser.clone())
+        );
+        assert_eq!(lower_ssr_caller(&source, Syntax::Ts, id), Ok(ssr.clone()));
+        let provider = lower_server_provider(&source, Syntax::Ts, id, "src/lookup.ts").unwrap();
+        assert_eq!(provider.export_name, "lookup_createServerFn_handler");
+        assert!(provider.code.contains(&imports));
+        assert_eq!(provider.code.matches(&server_import).count(), 1);
+        assert!(
+            provider
+                .code
+                .contains(&format!(".handler(__forgeExtractedRpc, {handler})"))
+        );
+        analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+    }
+}
+
+#[test]
+fn server_targets_reject_unproven_server_imports() {
+    let factory = "import { createServerFn as make } from '@tanstack/react-start';";
+    let server_import = "import { read } from './query.server';";
+    let direct = "export const lookup = make().handler(() => read());";
+    for source in [
+        format!("{server_import} export const lookup = make().handler(() => 0);"),
+        format!("{server_import} export const lookup = make().handler((read) => read());"),
+        format!(
+            "{server_import} export const lookup = make().handler((): typeof read => () => 0);"
+        ),
+        format!(
+            "{server_import} export const lookup = make().validator(() => read()).handler(() => read());"
+        ),
+        format!(
+            "{server_import} const validate = () => read(); export const lookup = make().validator(validate).handler(() => read());"
+        ),
+        format!("import './query.server'; {direct}"),
+        format!("import {{}} from './query.server'; {direct}"),
+        format!("import {{ type Payload, read }} from './query.server'; {direct}"),
+        format!("import read from './query.server'; {direct}"),
+        format!("import * as read from './query.server'; {direct}"),
+        format!("import {{ read }} from 'query.server'; {direct}"),
+        format!("import {{ read }} from './query.server.json'; {direct}"),
+        format!("import {{ read }} from './query.server.ts?raw'; {direct}"),
+        format!("import {{ read }} from './query.server/helpers'; {direct}"),
+        format!("import {{ read }} from './query.server' with {{ type: 'json' }}; {direct}"),
+        format!(
+            "{server_import} import {{ other }} from './other.server'; export const lookup = make().handler(() => [read(), other()]);"
+        ),
+        "import { read, other } from './query.server'; export const lookup = make().handler(() => [read(), other()]);".to_owned(),
+    ] {
+        let source = format!("{factory}\n{source}");
+        let id = "lookup";
+        assert_eq!(
+            lower_browser_caller(&source, Syntax::Ts, id.into()),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&source, Syntax::Ts, id),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+        assert_eq!(
+            lower_server_provider(&source, Syntax::Ts, id, "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_reject_nonisolated_or_unsupported_modules() {
+    let import = "import { createServerFn as make } from '@tanstack/react-start';";
+    let direct = "export const lookup = make().handler(() => 1);";
+    for source in [
+        format!("{import} import './other'; {direct}"),
+        format!("{import} import {{}} from './other'; {direct}"),
+        format!("{import} import {{ type Payload }} from './other'; {direct}"),
+        format!("{import} const extra = 1; {direct}"),
+        format!("'use server'; {import} {direct}"),
+        format!("{import} {direct} export {{ lookup as alternate }};"),
+        format!("{import} {direct} export const extra = make().handler(() => 2);"),
+        format!("{import} export const lookup = make().handler(() => 1), extra = 2;"),
+        format!("{import} export const lookup = make().middleware([]).handler(() => 1);"),
+        format!(
+            "{import} export const lookup = make().validator(getValidator()).handler(() => 1);"
+        ),
+        format!("{import} export const lookup = make().validator(validate).handler(() => 1);"),
+        format!("{import} function validate(input: string) {{ return input; }} {direct}"),
+        format!(
+            "{import} const validate = (input: string) => input; export const lookup = make().validator(other).handler(() => 1);"
+        ),
+        format!(
+            "{import} const validate = getValidator(); export const lookup = make().validator(validate).handler(() => 1);"
+        ),
+        format!(
+            "{import} let validate = (input: string) => input; export const lookup = make().validator(validate).handler(() => 1);"
+        ),
+        format!(
+            "{import} declare function validate(input: string): string; export const lookup = make().validator(validate).handler(() => 1);"
+        ),
+        format!(
+            "{import} export function validate(input: string) {{ return input; }} export const lookup = make().validator(validate).handler(() => 1);"
+        ),
+        format!(
+            "{import} export const lookup = make().validator(validate).handler(() => 1); const validate = (input: string) => input;"
+        ),
+        format!("{import} export const lookup = make().validator().handler(() => 1);"),
+        format!("{import} export const lookup = make().validator(...validators).handler(() => 1);"),
+        format!(
+            "{import} export const lookup = make().validator((input) => input, () => 0).handler(() => 1);"
+        ),
+        format!(
+            "{import} export const lookup = make().validator<string>((input) => input).handler(() => 1);"
+        ),
+        format!(
+            "{import} export const lookup = make().validator((input) => input).validator((input) => input).handler(() => 1);"
+        ),
+        format!(
+            "{import} export const lookup = make().inputValidator((input) => input).handler(() => 1);"
+        ),
+        format!("{import} export const lookup = make().handler(() => make());"),
+        format!("{import} export const lookup = make<string>().handler(() => 1);"),
+        direct.into(),
+        format!(
+            "import {{ createServerFn as make, extra }} from '@tanstack/react-start'; {direct}"
+        ),
+    ] {
+        assert!(
+            matches!(
+                lower_browser_caller(&source, Syntax::Ts, "lookup".into()),
+                Err(BrowserCallerError::UnsupportedModule)
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&source, Syntax::Ts, "lookup"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+        assert_eq!(
+            lower_server_provider(&source, Syntax::Ts, "lookup", "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_require_a_url_safe_id_and_valid_source() {
+    let source = "import { createServerFn } from '@tanstack/react-start';\n\
+                  export const caller = createServerFn().handler(() => 1);";
+    for id in [
+        "",
+        "has space",
+        "path/part",
+        "query?key",
+        "quoted\"id",
+        "..",
+    ] {
+        assert!(matches!(
+            lower_browser_caller(source, Syntax::Ts, id.into()),
+            Err(BrowserCallerError::InvalidFunctionId)
+        ));
+        assert_eq!(
+            lower_ssr_caller(source, Syntax::Ts, id),
+            Err(ServerFunctionLoweringError::InvalidFunctionId)
+        );
+        assert_eq!(
+            lower_server_provider(source, Syntax::Ts, id, "src/caller.ts"),
+            Err(ServerFunctionLoweringError::InvalidFunctionId)
+        );
+    }
+    assert!(matches!(
+        lower_browser_caller("export const =", Syntax::Ts, "caller".into()),
+        Err(BrowserCallerError::Syntax(_))
+    ));
+    assert!(matches!(
+        lower_ssr_caller("export const =", Syntax::Ts, "caller"),
+        Err(ServerFunctionLoweringError::Syntax(_))
+    ));
+    assert!(matches!(
+        lower_server_provider("export const =", Syntax::Ts, "caller", "src/caller.ts"),
+        Err(ServerFunctionLoweringError::Syntax(_))
+    ));
+}
+
+#[test]
+fn plans_direct_exported_const_chains_with_owned_names_and_ast_spans() {
+    let source = r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        import * as start from '@tanstack/react-start';
+        const label = 'caf\u{e9}';
+        export const first = make().handler(async () => label),
+            second = start['createServerFn']({ 'method': 'POST' })
+                .inputValidator((input: string) => input.trim())
+                .handler(function ({ data }) { return data; });
+        export const third = make({ method: 'GET' }).validator(validate).handler(() => 3);
+    "
+    .replace("\\u{e9}", "\u{e9}");
+    let analysis = analyze_server_functions(&source, Syntax::Ts).unwrap();
+    assert_eq!(analysis.calls.len(), 3);
+    assert_eq!(analysis.inspections.len(), 3);
+    for (inspection, call) in analysis.inspections.iter().zip(&analysis.calls) {
+        assert_eq!(inspection.factory_span, call.call_span);
+    }
+    let first = analysis.inspections[0].outcome.as_ref().unwrap();
+    let second = analysis.inspections[1].outcome.as_ref().unwrap();
+    let third = analysis.inspections[2].outcome.as_ref().unwrap();
+    assert_eq!(first.method, ServerFunctionMethod::Get);
+    assert_eq!(second.method, ServerFunctionMethod::Post);
+    assert_eq!(third.method, ServerFunctionMethod::Get);
+    assert_eq!(first.validator_span, None);
+    assert_eq!(slice(&source, first.handler_span), "async () => label");
+    assert_eq!(slice(&source, second.binding_span), "second");
+    assert_eq!(
+        slice(&source, second.initializer_span),
+        "start['createServerFn']({ 'method': 'POST' })\n                .inputValidator((input: string) => input.trim())\n                .handler(function ({ data }) { return data; })"
+    );
+    assert_eq!(
+        slice(&source, second.validator_span.unwrap()),
+        "(input: string) => input.trim()"
+    );
+    assert_eq!(
+        slice(&source, second.handler_span),
+        "function ({ data }) { return data; }"
+    );
+    assert_eq!(slice(&source, third.validator_span.unwrap()), "validate");
+    drop(source);
+    assert_eq!(first.export_name, "first");
+    assert_eq!(second.export_name, "second");
+    assert_eq!(third.export_name, "third");
+}
+
+#[test]
+fn classifies_unsupported_factory_options() {
+    use UnsupportedServerFunction as Unsupported;
+
+    assert_unsupported(&[
+        (
+            "export const fn = make(opts).handler(() => 0);",
+            Unsupported::UnsupportedOptions,
+        ),
+        (
+            "export const fn = make({ ...opts, method: 'GET' }).handler(() => 0);",
+            Unsupported::UnsupportedOptions,
+        ),
+        (
+            "export const fn = make({ ['method']: 'GET' }).handler(() => 0);",
+            Unsupported::UnsupportedOptions,
+        ),
+        (
+            "export const fn = make({ get method() { return 'GET' } }).handler(() => 0);",
+            Unsupported::UnsupportedOptions,
+        ),
+        (
+            "export const fn = make({ method: 'GET', ...opts }).handler(() => 0);",
+            Unsupported::UnsupportedOptions,
+        ),
+        (
+            "export const fn = make({ method: verb }).handler(() => 0);",
+            Unsupported::UnsupportedMethod,
+        ),
+        (
+            "export const fn = make({ method: 'PUT' }).handler(() => 0);",
+            Unsupported::UnsupportedMethod,
+        ),
+    ]);
+}
+
+#[test]
+fn classifies_unsupported_fluent_chains() {
+    use UnsupportedServerFunction as Unsupported;
+
+    assert_unsupported(&[
+        (
+            "export const fn = make().middleware([]).handler(() => 0);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make()['handler'](() => 0);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make()?.handler(() => 0);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make?.().handler(() => 0);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make().validator(v).inputValidator(v).handler(() => 0);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make().handler(() => 0).validator(v);",
+            Unsupported::UnsupportedChain,
+        ),
+        (
+            "export const fn = make().inputValidator(v);",
+            Unsupported::MissingHandler,
+        ),
+        (
+            "export const fn = make().handler(callback);",
+            Unsupported::UnsupportedHandler,
+        ),
+        (
+            "export const fn = make().handler(...callbacks);",
+            Unsupported::UnsupportedHandler,
+        ),
+        (
+            "export const fn = make().validator().handler(() => 0);",
+            Unsupported::UnsupportedValidator,
+        ),
+        (
+            "export const fn = make().validator(...args).handler(() => 0);",
+            Unsupported::UnsupportedValidator,
+        ),
+    ]);
+}
+
+#[test]
+fn classifies_unsupported_bindings() {
+    use UnsupportedServerFunction as Unsupported;
+
+    assert_unsupported(&[
+        (
+            "const fn = make().handler(() => 0); export { fn };",
+            Unsupported::UnsupportedBinding,
+        ),
+        (
+            "export default make().handler(() => 0);",
+            Unsupported::UnsupportedBinding,
+        ),
+        (
+            "export let fn = make().handler(() => 0);",
+            Unsupported::UnsupportedBinding,
+        ),
+        (
+            "export const { fn } = make().handler(() => 0);",
+            Unsupported::UnsupportedBinding,
+        ),
+        (
+            "export const fn = wrap(make().handler(() => 0));",
+            Unsupported::UnsupportedBinding,
+        ),
+        (
+            "export const fn = wrap[make()](() => 0);",
+            Unsupported::UnsupportedBinding,
+        ),
+    ]);
+}
+
+fn assert_unsupported(cases: &[(&str, UnsupportedServerFunction)]) {
+    for &(declaration, expected) in cases {
+        let source = format!(
+            "import {{ createServerFn as make }} from '@tanstack/react-start'; {declaration}"
+        );
+        let analysis = analyze_server_functions(&source, Syntax::Ts).unwrap();
+        assert_eq!(analysis.calls.len(), 1, "{declaration}");
+        assert_eq!(analysis.inspections.len(), 1, "{declaration}");
+        assert_eq!(
+            analysis.inspections[0].outcome,
+            Err(expected),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn only_the_resolved_factory_on_the_initializer_chain_gets_a_plan() {
+    let source = r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        import * as start from '@tanstack/react-start';
+        import { createServerFn as fake } from 'elsewhere';
+        import type { createServerFn as typeOnly } from '@tanstack/react-start';
+        export const first = make({}).handler(() => {
+            const nested = start.createServerFn().handler(() => 1);
+            function shadowed(make: any, start: any) {
+                return [make().handler(() => 2), start.createServerFn().handler(() => 3)];
+            }
+            return <div>{nested}</div>;
+        });
+        export const second = fake().handler(() => 4);
+        export const third = typeOnly().handler(() => 5);
+    ";
+    let analysis = analyze_server_functions(source, Syntax::Tsx).unwrap();
+    assert_eq!(analysis.calls.len(), 2);
+    assert_eq!(analysis.inspections.len(), 2);
+    assert_eq!(
+        analysis.inspections[0]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .export_name,
+        "first"
+    );
+    assert_eq!(
+        analysis.inspections[0].outcome.as_ref().unwrap().method,
+        ServerFunctionMethod::Get
+    );
+    assert_eq!(
+        analysis.inspections[1].outcome,
+        Err(UnsupportedServerFunction::UnsupportedBinding)
+    );
+}
+
+#[test]
+fn resolves_named_imports_and_only_their_lexically_bound_calls() {
+    let source = r"
+        import { createServerFn, createServerFn as make } from '@tanstack/react-start';
+        import { other as fake } from '@tanstack/react-start';
+        import { createServerFn as wrong } from '@tanstack/react-start/server';
+        import defaultFactory from '@tanstack/react-start';
+        const label = '\u{1f680}';
+        export const first = createServerFn({ method: 'GET' }).handler(() => label);
+        export const second = make<number>();
+        const value = make;
+        const indirect = value();
+        function shadowed(make: () => void) { make(); }
+        { createServerFn(); const createServerFn = () => {}; }
+        function inherited() { return make('nested'); }
+        fake(); wrong(); defaultFactory(); unrelated.createServerFn();
+    "
+    .replace("\\u{1f680}", "\u{1f680}");
+
+    let analysis = analyze_server_functions(&source, Syntax::Ts).unwrap();
+    let summary: Vec<_> = analysis
+        .calls
+        .iter()
+        .map(|call| {
+            (
+                call.local_name.as_str(),
+                slice(&source, call.import_span),
+                slice(&source, call.callee_span),
+                slice(&source, call.call_span),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "createServerFn",
+                "createServerFn",
+                "createServerFn",
+                "createServerFn({ method: 'GET' })",
+            ),
+            ("make", "createServerFn as make", "make", "make<number>()"),
+            ("make", "createServerFn as make", "make", "make('nested')"),
+        ]
+    );
+}
+
+#[test]
+fn ignores_declaration_and_specifier_type_only_imports() {
+    let source = r"
+        import type { createServerFn as declarationType } from '@tanstack/react-start';
+        import { type createServerFn as specifierType } from '@tanstack/react-start';
+        import type * as typeNamespace from '@tanstack/react-start';
+        declarationType(); specifierType(); typeNamespace.createServerFn();
+    ";
+    let analysis = analyze_server_functions(source, Syntax::Ts).unwrap();
+    assert_eq!(analysis.calls, [] as [ServerFunctionCall; 0]);
+}
+
+#[test]
+fn resolves_static_namespace_calls_in_tsx_and_returns_owned_data() {
+    let analysis = {
+        let source = String::from(
+            r"
+            import * as start from '@tanstack/react-start';
+            import * as wrong from 'elsewhere';
+            const property = 'createServerFn';
+            const view = <div>{start.createServerFn()}</div>;
+            start['createServerFn'](); start[property](); start.other();
+            function shadowed(start: any) { start.createServerFn(); }
+            wrong.createServerFn();
+        ",
+        );
+        let analysis = analyze_server_functions(&source, Syntax::Tsx).unwrap();
+        let calls: Vec<_> = analysis
+            .calls
+            .iter()
+            .map(|call| {
+                (
+                    slice(&source, call.callee_span),
+                    slice(&source, call.import_span),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("start.createServerFn", "* as start"),
+                ("start['createServerFn']", "* as start")
+            ]
+        );
+        analysis
+    };
+    assert!(analysis.calls.iter().all(|call| call.local_name == "start"));
+}
+
+#[test]
+fn returns_owned_parse_errors_instead_of_partial_results() {
+    let source = "import { createServerFn } from '@tanstack/react-start'; createServerFn(); const broken = ;";
+    let error = analyze_server_functions(source, Syntax::Ts).unwrap_err();
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.is_empty())
+    );
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.spans)
+            .any(|span| {
+                span.start as usize >= source.find("broken").unwrap()
+                    && span.start <= span.end
+                    && span.end as usize <= source.len()
+            })
+    );
+}
+
+#[test]
+fn rejects_syntax_errors_reported_by_semantic_analysis() {
+    let source = "import { createServerFn } from '@tanstack/react-start'; createServerFn(); break;";
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::ts()).parse();
+    assert!(parsed.diagnostics.is_empty());
+
+    let error = analyze_server_functions(source, Syntax::Ts).unwrap_err();
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.spans)
+            .any(|span| { slice(source, *span).starts_with("break") })
+    );
+}

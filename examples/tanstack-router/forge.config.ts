@@ -1,5 +1,7 @@
+import { tanstackRouterPlugin } from "../../src/plugins/tanstack-router.ts";
+
 export default {
   mode: "development",
-  server: { port: 4102 },
-  plugins: [{ name: "tanstack-router" }],
+  server: { html: "index.html", port: 4102 },
+  plugins: [tanstackRouterPlugin],
 };

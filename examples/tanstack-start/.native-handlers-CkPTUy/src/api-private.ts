@@ -1,0 +1,1 @@
+globalThis.__forgeApiPrivateMarker = "forge-api-private-side-effect";

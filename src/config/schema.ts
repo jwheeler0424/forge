@@ -71,6 +71,45 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     }
   }
 
+  if (input.reactCompiler !== undefined && typeof input.reactCompiler !== "boolean") {
+    fail(file, "reactCompiler", "expected a boolean");
+  }
+
+  if (input.tanstackStart !== undefined) {
+    if (!isRecord(input.tanstackStart)) {
+      fail(file, "tanstackStart", "expected an object");
+    }
+    const { rustCompiler, serverFunctionDirectory, serverFunctionModules } = input.tanstackStart;
+    if (rustCompiler !== undefined && (typeof rustCompiler !== "string" || !rustCompiler.trim())) {
+      fail(file, "tanstackStart.rustCompiler", "expected a non-empty path");
+    }
+    if (serverFunctionDirectory !== undefined) {
+      if (typeof serverFunctionDirectory !== "string" || !serverFunctionDirectory.trim()) {
+        fail(file, "tanstackStart.serverFunctionDirectory", "expected a non-empty path");
+      }
+      if (rustCompiler === undefined) {
+        fail(file, "tanstackStart.rustCompiler", "required when serverFunctionDirectory is set");
+      }
+    }
+    if (serverFunctionModules !== undefined) {
+      if (!Array.isArray(serverFunctionModules)) {
+        fail(file, "tanstackStart.serverFunctionModules", "expected an array of non-empty paths");
+      }
+      for (const [index, path] of serverFunctionModules.entries()) {
+        if (typeof path !== "string" || !path.trim()) {
+          fail(file, `tanstackStart.serverFunctionModules.${index}`, "expected a non-empty path");
+        }
+      }
+      if (serverFunctionModules.length && rustCompiler === undefined) {
+        fail(
+          file,
+          "tanstackStart.rustCompiler",
+          "required when serverFunctionModules is non-empty",
+        );
+      }
+    }
+  }
+
   if (input.tasks !== undefined) {
     if (!isRecord(input.tasks)) {
       fail(file, "tasks", "expected an object");

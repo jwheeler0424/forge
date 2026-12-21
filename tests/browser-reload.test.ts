@@ -1,0 +1,174 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+
+import { BrowserReload } from "../src/dev/browser-reload.ts";
+import { ForgeDevServer } from "../src/dev/server.ts";
+
+function nextSnapshot(socket: WebSocket): Promise<ReturnType<BrowserReload["snapshot"]>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.removeEventListener("message", onMessage);
+      reject(new Error("Timed out waiting for browser reload snapshot"));
+    }, 2500);
+    function onMessage({ data }: MessageEvent<string>) {
+      clearTimeout(timer);
+      resolve(JSON.parse(data));
+    }
+    socket.addEventListener("message", onMessage, { once: true });
+  });
+}
+
+test("serves a reload client only when browser reload is enabled", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-browser-reload-"));
+  try {
+    for (const browserReload of [undefined, new BrowserReload()]) {
+      const dev = new ForgeDevServer({ config: { server: { port: 0 } }, root, browserReload });
+      try {
+        const { url } = await dev.start();
+        const client = await fetch(new URL("/_forge/browser-reload.js", url));
+        expect(client.status).toBe(browserReload ? 200 : 404);
+      } finally {
+        await dev.stop(true);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("keeps the last good build on rename, then publishes recovery to reconnecting tabs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-browser-reload-"));
+  const entry = join(root, "index.html");
+  const source = join(root, "entry.js");
+  const moved = join(root, "moved.js");
+  const browserReload = new BrowserReload();
+  async function buildPage() {
+    const result = await Bun.build({ entrypoints: [entry], target: "browser", throw: false });
+    const page = result.outputs.find((output) => output.type.startsWith("text/html"));
+    if (!result.success || !page) throw new Error("Browser build failed");
+    return page;
+  }
+
+  let page: Blob;
+  const dev = new ForgeDevServer({
+    config: { server: { port: 0 } },
+    root,
+    browserReload,
+    async fetch() {
+      return new Response(await browserReload.injectHtml(page), {
+        headers: { "content-type": "text/html" },
+      });
+    },
+    async onChange(paths) {
+      try {
+        page = await buildPage();
+        return { type: "update", paths };
+      } catch (error) {
+        return { type: "error", paths, message: (error as Error).message };
+      }
+    },
+  });
+  const sockets: WebSocket[] = [];
+
+  try {
+    await Bun.write(
+      entry,
+      '<!doctype html><title>Forge fixture</title><script type="module" src="./entry.js"></script>',
+    );
+    await Bun.write(source, 'console.log("initial build");');
+    page = await buildPage();
+    const { url } = await dev.start();
+    const socketUrl = new URL("/_hmr?client=forge-browser-reload", url);
+    expect((await fetch(socketUrl, { headers: { Origin: "https://other.test" } })).status).toBe(
+      403,
+    );
+    socketUrl.protocol = "ws:";
+    function connect() {
+      const socket = new WebSocket(socketUrl);
+      sockets.push(socket);
+      return socket;
+    }
+
+    const socket = connect();
+    const initial = await nextSnapshot(socket);
+    const initialHtml = await (await fetch(url)).text();
+    expect(initialHtml).toContain(`/_forge/browser-reload.js?v=${initial.version}`);
+
+    const failed = nextSnapshot(socket);
+    await rename(source, moved);
+    expect(await failed).toEqual({ ...initial, error: "Browser build failed" });
+    expect(await (await fetch(url)).text()).toBe(initialHtml);
+
+    socket.close();
+    const duringError = connect();
+    expect(await nextSnapshot(duringError)).toEqual({ ...initial, error: "Browser build failed" });
+    const recovered = nextSnapshot(duringError);
+    await rename(moved, source);
+    const successful = await recovered;
+    expect(successful.version).not.toBe(initial.version);
+    expect(successful.error).toBeUndefined();
+    expect(await nextSnapshot(connect())).toEqual(successful);
+    expect(await (await fetch(url)).text()).toContain(
+      `/_forge/browser-reload.js?v=${successful.version}`,
+    );
+  } finally {
+    for (const socket of sockets) socket.close();
+    await dev.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the served client reports errors and reloads once after missing a successful build", async () => {
+  const origin = "https://forge.test";
+  const browserReload = new BrowserReload();
+  const { version } = browserReload.snapshot();
+  const sockets: EventTarget[] = [];
+  const retries: Array<() => void> = [];
+  const errors: string[] = [];
+  let reloads = 0;
+  class BrowserSocket extends EventTarget {
+    constructor(url: URL) {
+      super();
+      expect(url.href).toBe("wss://forge.test/_hmr?client=forge-browser-reload");
+      sockets.push(this);
+    }
+  }
+
+  runInNewContext(await browserReload.serveClient("GET").text(), {
+    URL,
+    WebSocket: BrowserSocket,
+    document: { currentScript: { src: `${origin}/_forge/browser-reload.js?v=${version}` } },
+    location: { href: origin, protocol: "https:", reload: () => reloads++ },
+    console: { error: (message: string) => errors.push(message) },
+    setTimeout: (callback: () => void) => retries.push(callback),
+  });
+  function send(socket: EventTarget) {
+    socket.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify(browserReload.snapshot()) }),
+    );
+  }
+
+  send(sockets[0]!);
+  browserReload.record({ type: "error", message: "Browser build failed" });
+  send(sockets[0]!);
+  send(sockets[0]!);
+  expect(errors).toEqual(["[Forge] Browser build failed"]);
+  expect(reloads).toBe(0);
+
+  sockets[0]!.dispatchEvent(new Event("close"));
+  retries.shift()?.();
+  send(sockets[1]!);
+  expect(reloads).toBe(0);
+
+  sockets[1]!.dispatchEvent(new Event("close"));
+  browserReload.record({ type: "update" });
+  retries.shift()?.();
+  send(sockets[2]!);
+  send(sockets[2]!);
+  sockets[2]!.dispatchEvent(new Event("close"));
+  expect(reloads).toBe(1);
+  expect(retries).toHaveLength(0);
+});

@@ -1,5 +1,5 @@
 # Forge Framework Examples
 
-Each example is a fixture for Forge configuration or framework primitives. A fixture is not a standalone application or proof that Forge runs the framework's compiler. See the [framework compatibility matrix](../docs/FRAMEWORK_PARITY.md) before migrating a real project.
+Each framework should have a self-contained app with its own dependency manifest, lockfile, and conformance suite. Install dependencies from the example directory, not from Forge's root. The [TanStack Router example](./tanstack-router/README.md) passes its native build and real-runtime checks. [TanStack Start](./tanstack-start/README.md) has an isolated install but remains a compiler fixture until Forge can build and run it. Neither a fixture nor an unrun app counts as support.
 
-See `docs/FRAMEWORK_PARITY.md` for the support matrix and acceptance requirements.
+See the [framework compatibility matrix](../docs/FRAMEWORK_PARITY.md) and [testing requirements](../docs/TESTING.md#framework-testing).

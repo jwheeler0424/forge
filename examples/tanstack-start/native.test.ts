@@ -1,0 +1,298 @@
+import { expect, test } from "bun:test";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { buildTanStackStart } from "../../src/plugins/tanstack-start.ts";
+
+test("Forge CLI builds and serves the Start app in dev and production", async () => {
+  const root = import.meta.dir;
+  const cli = join(root, "../../bin/forge.ts");
+  const build = Bun.spawn([process.execPath, "--no-install", cli, "build"], {
+    cwd: root,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  expect(await build.exited).toBe(0);
+  for (const command of ["dev", "start"]) {
+    const child = Bun.spawn([process.execPath, "--no-install", cli, command], {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const reader = child.stdout.getReader();
+    const deadline = AbortSignal.timeout(2500);
+    const cancel = () => child.kill();
+    deadline.addEventListener("abort", cancel, { once: true });
+    try {
+      const { value } = await reader.read();
+      const url = new TextDecoder().decode(value).match(/http:\/\/\S+/)?.[0];
+      expect(url).toBeDefined();
+      const page = await fetch(new URL("/posts/first", url), { signal: deadline });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("Post: first");
+    } finally {
+      deadline.removeEventListener("abort", cancel);
+      child.kill();
+      await reader.cancel();
+      await child.exited;
+    }
+  }
+}, 10000);
+
+test("Forge Start dev swaps successful rebuilds and retains the last working page on errors", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-test-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(
+      join(root, "forge.config.ts"),
+      `
+      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      export default { server: { port: 0 }, plugins: [tanstackStartPlugin] };
+    `,
+    );
+    const child = Bun.spawn(
+      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "inherit",
+      },
+    );
+    const reader = child.stdout.getReader();
+    const deadline = AbortSignal.timeout(6000);
+    const terminate = () => child.kill();
+    deadline.addEventListener("abort", terminate, { once: true });
+    let socket: WebSocket | undefined;
+    try {
+      const { value } = await reader.read();
+      const url = new TextDecoder().decode(value).match(/http:\/\/\S+/)?.[0];
+      expect(url).toBeDefined();
+      const page = new URL("/posts/first", url);
+      const visit = async () => (await fetch(page, { signal: deadline })).text();
+      const initialHtml = await visit();
+      expect(initialHtml).toContain("Post: first");
+      const reloadScript = /src="(\/_forge\/browser-reload\.js\?v=[^"]+)"/;
+      const initialScript = initialHtml.match(reloadScript)?.[1];
+      expect(initialScript).toBeDefined();
+      expect((await fetch(new URL(initialScript!, page), { signal: deadline })).status).toBe(200);
+      const endpoint = new URL("/_hmr", page);
+      endpoint.protocol = "ws:";
+      const connection = new WebSocket(endpoint);
+      socket = connection;
+      const next = (type: "open" | "message") =>
+        new Promise<Event>((resolve, reject) => {
+          if (deadline.aborted) {
+            reject(deadline.reason);
+            return;
+          }
+          const abort = () => reject(deadline.reason);
+          deadline.addEventListener("abort", abort, { once: true });
+          connection.addEventListener(
+            type,
+            (event) => {
+              deadline.removeEventListener("abort", abort);
+              resolve(event);
+            },
+            { once: true },
+          );
+        });
+      await next("open");
+      const route = join(root, "src/routes/posts.$postId.tsx");
+      const original = await Bun.file(route).text();
+      const failed = next("message");
+      await Bun.write(route, "export const = ;");
+      expect(JSON.parse(((await failed) as MessageEvent).data).type).toBe("error");
+      const retained = await visit();
+      expect(retained).toContain("Post: first");
+      expect(retained.match(reloadScript)?.[1]).toBe(initialScript);
+      const rebuilt = next("message");
+      await Bun.write(route, original.replace("Post:", "Updated post:"));
+      expect(JSON.parse(((await rebuilt) as MessageEvent).data).type).toBe("update");
+      const updated = await visit();
+      expect(updated).toContain("Updated post: first");
+      expect(updated.match(reloadScript)?.[1]).toBeDefined();
+      expect(updated.match(reloadScript)?.[1]).not.toBe(initialScript);
+    } finally {
+      socket?.close();
+      deadline.removeEventListener("abort", terminate);
+      child.kill();
+      await reader.cancel();
+      await child.exited;
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("enables React Compiler memoization in both Start targets only when opted in", async () => {
+  const root = import.meta.dir;
+  const scratch = await mkdtemp(join(root, ".native-test-"));
+  try {
+    const disabled = await buildTanStackStart({
+      root,
+      outdir: join(scratch, "off"),
+      reactCompiler: false,
+    });
+    const enabled = await buildTanStackStart({
+      root,
+      outdir: join(scratch, "on"),
+      reactCompiler: true,
+    });
+    for (const key of ["clientEntry", "serverEntry"] as const) {
+      expect(await Bun.file(disabled[key]).text()).not.toContain("react/compiler-runtime.js");
+      expect(await Bun.file(enabled[key]).text()).toContain("react/compiler-runtime.js");
+    }
+    const { default: handler } = await import(pathToFileURL(enabled.serverEntry).href);
+    const response = await handler.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("TanStack Start + Forge");
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("builds and serves a real TanStack Start document and browser entry", async () => {
+  const root = import.meta.dir;
+  const outdir = await mkdtemp(join(root, ".native-test-"));
+  try {
+    const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({ root, outdir });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const response = await handler.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/html");
+    const html = await response.text();
+    expect(html).toContain("TanStack Start + Forge");
+    expect(html).toContain(clientUrl);
+    expect(await Bun.file(clientEntry).text()).toContain("hydrateRoot");
+    expect(html).toContain('data-hydrated="false"');
+    const stylesheetUrl = html.match(/href="(\/_forge\/start\/[^"/]+\.css)"/)?.[1];
+    expect(stylesheetUrl).toBeDefined();
+    const stylesheet = await handler.fetch(new Request(`http://localhost${stylesheetUrl}`));
+    expect(stylesheet.headers.get("content-type")).toContain("text/css");
+    expect(await stylesheet.text()).toContain("--forge-start-color");
+  } finally {
+    await rm(outdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatches loader requests and a custom server entry without publishing its code", async () => {
+  const root = import.meta.dir;
+  const outdir = await mkdtemp(join(root, ".native-test-"));
+  try {
+    const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({ root, outdir });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const visit = (path: string) => handler.fetch(new Request(`http://localhost${path}`));
+    const [first, second, missing, info, asset, missingAsset] = await Promise.all([
+      visit("/posts/first"),
+      visit("/posts/second"),
+      visit("/missing"),
+      visit("/api/runtime"),
+      visit(clientUrl),
+      visit("/_forge/start/missing.js"),
+    ]);
+    expect(await first.text()).toContain("Post: first");
+    expect(await second.text()).toContain("Post: second");
+    expect(missing.status).toBe(404);
+    expect(await info.json()).toEqual({ runtime: "forge-start-server-only" });
+    expect(asset.status).toBe(200);
+    const browser = await Bun.file(clientEntry).text();
+    expect(await asset.text()).toBe(browser);
+    expect(browser).not.toContain("forge-start-server-only");
+    expect(browser).not.toContain("node:async_hooks");
+    expect(missingAsset.status).toBe(404);
+  } finally {
+    await rm(outdir, { recursive: true, force: true });
+  }
+});
+
+test("serves a custom Start hydrator without executing it on the server", async () => {
+  const example = import.meta.dir;
+  const root = await mkdtemp(join(example, ".native-test-"));
+  try {
+    await cp(join(example, "src"), join(root, "src"), { recursive: true });
+    await cp(join(example, "package.json"), join(root, "package.json"));
+    await Bun.write(
+      join(root, "src/client-marker.ts"),
+      'export const marker = "forge-custom-hydrator";',
+    );
+    await Bun.write(
+      join(root, "src/client.tsx"),
+      `import { StartClient } from "@tanstack/react-start/client";
+import { hydrateRoot } from "react-dom/client";
+import { marker } from "./client-marker";
+window.performance.mark(marker);
+hydrateRoot(document, <StartClient />);`,
+    );
+
+    const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+    });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const page = await handler.fetch(new Request("http://localhost/posts/first"));
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain("Post: first");
+    expect(html).toContain(clientUrl);
+    expect(html).not.toContain("forge-custom-hydrator");
+    const asset = await handler.fetch(new Request(`http://localhost${clientUrl}`));
+    expect(asset.status).toBe(200);
+    const browser = await asset.text();
+    expect(browser).toBe(await Bun.file(clientEntry).text());
+    expect(browser).toContain("forge-custom-hydrator");
+    expect(browser).toContain("hydrateRoot");
+    expect(browser).not.toContain("forge-start-server-only");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("rejects server functions and server-only modules before writing a browser bundle", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-test-"));
+  try {
+    const outdir = join(root, "dist");
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const router = join(root, "src/router.tsx");
+    await Bun.write(
+      router,
+      'import { createServerFn as serverFunction } from "@tanstack/react-start"; export const getRouter = serverFunction;',
+    );
+    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
+      "unsupported server or environment transform",
+    );
+    await Bun.write(router, 'export { getRouter } from "./data.server";');
+    await Bun.write(
+      join(root, "src/data.server.ts"),
+      'export function getRouter() { return "not-public"; }',
+    );
+    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
+      "server-only file in the browser graph",
+    );
+    await Bun.write(
+      router,
+      'export const getRouter = () => ({ ["server"] /* route handlers */: {} });',
+    );
+    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
+      "unsupported server or environment transform",
+    );
+    await Bun.write(router, "export const getRouter = () => ({});");
+    await Bun.write(
+      join(root, "src/server.ts"),
+      'import { createServerFn } from "@tanstack/react-start"; export default { fetch: createServerFn() };',
+    );
+    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
+      "unsupported server or environment transform",
+    );
+    await Bun.write(join(root, "src/client.tsx"), 'import "./data.server";');
+    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
+      "server-only file in the browser graph",
+    );
+    expect(await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: root }))).not.toContain(
+      "dist/server.mjs",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

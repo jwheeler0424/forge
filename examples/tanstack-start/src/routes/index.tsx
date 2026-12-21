@@ -1,4 +1,12 @@
-"use client";
-export default function Page() {
-  return <h1>TanStack Start + Forge</h1>;
+import { createFileRoute } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+
+import "./home.css";
+
+export const Route = createFileRoute("/")({ component: Page });
+
+function Page() {
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => setHydrated(true), []);
+  return <h1 data-hydrated={hydrated}>TanStack Start + Forge</h1>;
 }

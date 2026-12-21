@@ -2,7 +2,10 @@ import { watch, type FSWatcher } from "node:fs";
 
 import type { ForgeConfig } from "../config/types.ts";
 import type { Server } from "bun";
+import { browserReloadClientPath, type BrowserReload } from "./browser-reload.ts";
 import { HmrHub, type HmrPayload } from "./hmr-hub.ts";
+
+type DevSocketData = { id: string; browserReload?: boolean };
 
 export interface ForgeDevServerOptions {
   config: ForgeConfig;
@@ -10,21 +13,23 @@ export interface ForgeDevServerOptions {
   fetch?: (request: Request) => Response | Promise<Response>;
   onChange?: (files: string[]) => Promise<HmrPayload> | HmrPayload;
   allowedOrigins?: readonly string[];
+  browserReload?: BrowserReload;
 }
 
 export class ForgeDevServer {
   readonly hmr = new HmrHub();
-  private server?: Server<{ id: string }>;
+  private server?: Server<DevSocketData>;
   private watcher?: FSWatcher;
 
   constructor(private readonly options: ForgeDevServerOptions) {}
 
-  async start(): Promise<Server<{ id: string }>> {
+  async start(): Promise<Server<DevSocketData>> {
     const root = this.options.root ?? process.cwd();
     const port = this.options.config.server?.port ?? 3000;
     const host = this.options.config.server?.host ?? "127.0.0.1";
+    const browserReload = this.options.browserReload;
 
-    this.server = Bun.serve<{ id: string }>({
+    this.server = Bun.serve<DevSocketData>({
       hostname: host,
       port,
       http1: true,
@@ -32,13 +37,20 @@ export class ForgeDevServer {
       development: true,
       fetch: (request, server) => {
         const url = new URL(request.url);
+        if (browserReload && url.pathname === browserReloadClientPath) {
+          return browserReload.serveClient(request.method);
+        }
         if (url.pathname === "/_hmr") {
+          const reloadClient =
+            !!browserReload && url.searchParams.get("client") === "forge-browser-reload";
           const origin = request.headers.get("origin");
-          if (origin && !this.isAllowedOrigin(origin)) {
+          if (origin && !this.isAllowedOrigin(origin, reloadClient ? url.origin : undefined)) {
             return new Response("Forbidden", { status: 403 });
           }
 
-          const upgraded = server.upgrade(request, { data: { id: crypto.randomUUID() } });
+          const upgraded = server.upgrade(request, {
+            data: { id: crypto.randomUUID(), browserReload: reloadClient },
+          });
           return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
         }
 
@@ -46,7 +58,13 @@ export class ForgeDevServer {
       },
       websocket: {
         open: (socket) => {
-          this.hmr.addClient(socket.data.id, (payload) => socket.send(JSON.stringify(payload)));
+          if (socket.data.browserReload && browserReload) {
+            const send = () => socket.send(JSON.stringify(browserReload.snapshot()));
+            this.hmr.addClient(socket.data.id, send);
+            send();
+          } else {
+            this.hmr.addClient(socket.data.id, (payload) => socket.send(JSON.stringify(payload)));
+          }
         },
         close: (socket) => {
           this.hmr.removeClient(socket.data.id);
@@ -69,7 +87,10 @@ export class ForgeDevServer {
           const changed = [...pendingFiles];
           pendingFiles = new Set<string>();
           const payload = await this.options.onChange?.(changed);
-          if (payload) this.hmr.broadcast(payload);
+          if (payload) {
+            browserReload?.record(payload);
+            this.hmr.broadcast(payload);
+          }
         }, 25);
       });
       this.watcher.on("error", () => {
@@ -90,9 +111,9 @@ export class ForgeDevServer {
     this.server = undefined;
   }
 
-  private isAllowedOrigin(origin: string): boolean {
+  private isAllowedOrigin(origin: string, requestOrigin?: string): boolean {
     if (!this.options.allowedOrigins || this.options.allowedOrigins.length === 0) {
-      const serverOrigin = this.server?.url.origin;
+      const serverOrigin = requestOrigin ?? this.server?.url.origin;
       return !serverOrigin || origin === serverOrigin;
     }
     return this.options.allowedOrigins.includes(origin);

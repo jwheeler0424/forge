@@ -1,7 +1,8 @@
 import type { BuildConfig, BuildOutput, BunPlugin } from "bun";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 
-import type { ForgePluginHost } from "../core/plugin-host.ts";
+import { ForgePluginHost } from "../core/plugin-host.ts";
+import { loadReactCompiler } from "./react-compiler.ts";
 
 export interface ForgeBuildOptions {
   entrypoints: string[];
@@ -9,14 +10,20 @@ export interface ForgeBuildOptions {
   target?: "bun" | "browser" | "node";
   development?: boolean;
   splitting?: boolean;
+  publicPath?: string;
   dts?: boolean;
   metafile?: boolean;
   write?: boolean;
   root?: string;
   pluginHost?: ForgePluginHost;
+  reactCompiler?: boolean;
 }
 
-function compilerBridge(host: ForgePluginHost, root: string): BunPlugin {
+function compilerBridge(
+  host: ForgePluginHost,
+  root: string,
+  react?: Awaited<ReturnType<typeof loadReactCompiler>>,
+): BunPlugin {
   const namespace = "forge-virtual";
   const loaders = new Map([
     [".js", "js"],
@@ -59,7 +66,8 @@ function compilerBridge(host: ForgePluginHost, root: string): BunPlugin {
         if (!loader) return undefined;
         const loaded = await host.runLoad(path);
         const source = loaded ?? (await Bun.file(path).text());
-        const contents = await host.runTransform(path, source);
+        const compiled = loaded === null && react ? await react(path, source) : source;
+        const contents = await host.runTransform(path, compiled);
         if (loaded === null && contents === source) return undefined;
         return { contents, loader, resolveDir: dirname(path) };
       });
@@ -68,16 +76,18 @@ function compilerBridge(host: ForgePluginHost, root: string): BunPlugin {
 }
 
 export async function buildProject(options: ForgeBuildOptions): Promise<BuildOutput> {
+  const root = options.root ?? process.cwd();
+  const react = options.reactCompiler ? await loadReactCompiler(root) : undefined;
+  const host = options.pluginHost ?? (react ? new ForgePluginHost() : undefined);
   return Bun.build({
     entrypoints: options.entrypoints,
     outdir: options.write === false ? undefined : options.outdir,
     target: options.target ?? "bun",
     development: options.development ?? false,
     splitting: options.splitting ?? false,
+    publicPath: options.publicPath,
     dts: options.dts,
     metafile: options.metafile,
-    plugins: options.pluginHost
-      ? [compilerBridge(options.pluginHost, options.root ?? process.cwd())]
-      : undefined,
+    plugins: host ? [compilerBridge(host, root, react)] : undefined,
   } satisfies BuildConfig);
 }

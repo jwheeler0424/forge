@@ -1,3 +1,23 @@
 # TanStack Start on Forge
 
-This is a plugin fixture, not a runnable TanStack Start application. Forge does not compile Start's client and server bundles or transform its server functions. In an existing Start app, keep its compiler and configure [framework scripts](../../docs/CONFIGURATION.md#framework-scripts) to run that toolchain through Forge.
+From this directory, install the example's locked dependencies and run Forge:
+
+```sh
+bun install --frozen-lockfile
+bun run dev
+```
+
+For a production build and server, stop dev first, then run:
+
+```sh
+bun run build
+bun run start
+```
+
+Open `http://127.0.0.1:4103/`, `/posts/hello`, or `/api/runtime`. Run `bun run test` for the installed-runtime integration tests, including the Forge CLI build and HTTP serving in dev and production.
+
+The Forge config opts into the native Start plugin. Forge links the file route tree for `src/router`, builds separate browser and Bun targets, and feeds the browser JS and CSS URLs to Start's streaming server renderer. The generated `dist/server.mjs` can be imported as a default `{ fetch }` handler; deploy it with `dist/public`. A custom `src/server` can handle HTTP requests and pass page requests to `@tanstack/react-start/server-entry` as shown here.
+
+Verified with Bun 1.5.0, `@tanstack/react-start` 1.170.1, and React 19.3.1. A custom `src/client` may replace Forge's built-in hydration entry. `bun --no-install test ./browser-conformance.spec.ts ./browser-chunks.spec.ts` verifies hydration, automatic dev reload, and lazy browser chunk loading with an installed Chrome. During dev, edits under `src/` rebuild both targets and reload the page on success. A failed compile keeps the working page and reports the error through the reload client.
+
+This is not full Start compiler parity. Server functions, file-route `server` handlers, environment-specific function transforms, RSC, custom plugin adapters, and Vite/Rsbuild configuration are not supported. The build rejects known unsupported syntax and server-only browser imports. Keep private code out of shared route loaders and loader output. Prerendering, automatic route splitting, and per-route preload manifests remain open.

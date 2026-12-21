@@ -2,8 +2,8 @@ import { FrameworkRegistry } from "./registry.ts";
 
 const dependencySignals: Record<string, readonly string[]> = {
   vite: ["vite"],
-  "tanstack-router": ["@tanstack/react-router", "@tanstack/vue-router"],
-  "tanstack-start": ["@tanstack/react-start", "@tanstack/vue-start"],
+  "tanstack-router": ["@tanstack/react-router", "@tanstack/vue-router", "@tanstack/solid-router"],
+  "tanstack-start": ["@tanstack/react-start", "@tanstack/vue-start", "@tanstack/solid-start"],
   "react-router": ["react-router", "react-router-dom", "@react-router/dev"],
   waku: ["waku"],
   nextjs: ["next"],

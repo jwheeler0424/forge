@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { describe, expect, test } from "bun:test";
 
 import { main, mainAsync } from "../bin/forge.ts";
+import { validateForgeConfig } from "../src/config/schema.ts";
 
 describe("Forge CLI", () => {
   test("prints the version", () => {
@@ -142,6 +143,78 @@ describe("Forge CLI", () => {
     expect(await mainAsync(["build", "--config", path])).toBe(0);
   });
 
+  test("validates opt-in Start compiler configuration", () => {
+    expect(validateForgeConfig({}).tanstackStart).toBeUndefined();
+    const tanstackStart = {
+      rustCompiler: "tools/compiler",
+      serverFunctionModules: ["src/action.ts"],
+    };
+    expect(validateForgeConfig({ tanstackStart }).tanstackStart).toEqual(tanstackStart);
+    expect(
+      validateForgeConfig({ tanstackStart: { serverFunctionModules: [] } }).tanstackStart,
+    ).toEqual({ serverFunctionModules: [] });
+
+    for (const [options, key] of [
+      [false, "tanstackStart"],
+      [{ rustCompiler: " " }, "tanstackStart.rustCompiler"],
+      [{ rustCompiler: 1 }, "tanstackStart.rustCompiler"],
+      [{ serverFunctionModules: "src/action.ts" }, "tanstackStart.serverFunctionModules"],
+      [{ serverFunctionModules: [""] }, "tanstackStart.serverFunctionModules.0"],
+      [{ serverFunctionModules: [1] }, "tanstackStart.serverFunctionModules.0"],
+      [{ serverFunctionModules: ["src/action.ts"] }, "tanstackStart.rustCompiler"],
+    ] as const) {
+      expect(() => validateForgeConfig({ tanstackStart: options }, "forge.json")).toThrow(
+        `forge.json: ${key}:`,
+      );
+    }
+  });
+
+  test("forwards the configured Start compiler to native build and dev but not start", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-start-compiler-"));
+    try {
+      const config = join(root, "forge.config.ts");
+      await Bun.write(
+        config,
+        `import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../src/plugins/tanstack-start.ts"))};
+        export default {
+          plugins: [tanstackStartPlugin],
+          server: { port: 0 },
+          tanstackStart: { rustCompiler: "missing-compiler", serverFunctionModules: ["src/action.ts"] },
+        };`,
+      );
+
+      const cli = [process.execPath, "--no-install", join(import.meta.dir, "../bin/forge.ts")];
+      for (const command of ["build", "dev"]) {
+        const child = Bun.spawn([...cli, command, "--config", config], { stderr: "pipe" });
+        const stderr = await new Response(child.stderr).text();
+        expect(await child.exited).toBe(1);
+        expect(stderr).toContain(
+          `Could not start the Forge Rust compiler: ${join(root, "missing-compiler")}`,
+        );
+      }
+
+      await Bun.write(
+        join(root, "dist/server.mjs"),
+        'export default { fetch: () => new Response("emitted Start artifact") };',
+      );
+      const signal = AbortSignal.timeout(3000);
+      const child = Bun.spawn([...cli, "start", "--config", config], { stdout: "pipe", signal });
+      const reader = child.stdout.getReader();
+      try {
+        const { value } = await reader.read();
+        const url = new TextDecoder().decode(value).match(/http:\/\/\S+/)?.[0];
+        if (!url) throw new Error("Forge Start did not report a listening URL");
+        expect(await (await fetch(url, { signal })).text()).toBe("emitted Start artifact");
+      } finally {
+        child.kill();
+        await reader.cancel();
+        await child.exited;
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("composes imported plugins in a Forge-owned build", async () => {
     const root = await mkdtemp(join(tmpdir(), "forge-plugin-build-"));
     try {
@@ -224,6 +297,14 @@ describe("Forge CLI", () => {
       expect(asset.status).toBe(200);
       expect(await asset.text()).toContain("after-transform");
       expect((await fetch(new URL("/forge.config.ts", url))).status).toBe(404);
+      const deepLink = new URL("/posts/first", url);
+      const navigation = { headers: { Accept: "text/html" } };
+      const deepPage = await fetch(deepLink, navigation);
+      expect(deepPage.status).toBe(200);
+      const deepScript = (await deepPage.text()).match(/<script[^>]+src="([^"]+)"/)?.[1];
+      expect(deepScript).toBeDefined();
+      expect((await fetch(new URL(deepScript!, deepLink))).status).toBe(200);
+      expect((await fetch(new URL("/missing.js", url), navigation)).status).toBe(404);
 
       const socketUrl = new URL("/_hmr", url);
       socketUrl.protocol = "ws:";
@@ -259,6 +340,35 @@ describe("Forge CLI", () => {
       child.kill();
       await reader.cancel();
       await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("requires an app-local React Compiler only when enabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-react-compiler-"));
+    const config = join(root, "forge.json");
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (message) => errors.push(String(message));
+    try {
+      await Bun.write(
+        join(root, "index.html"),
+        '<script type="module" src="./src/app.tsx"></script>',
+      );
+      await Bun.write(join(root, "src/app.tsx"), 'console.log("original source");');
+      await Bun.write(
+        config,
+        JSON.stringify({ server: { html: "index.html" }, reactCompiler: true }),
+      );
+      expect(await mainAsync(["build", "--config", config])).toBe(1);
+      expect(errors.join("\n")).toContain("oxc-transform-react");
+      await Bun.write(
+        config,
+        JSON.stringify({ server: { html: "index.html" }, reactCompiler: false }),
+      );
+      expect(await mainAsync(["build", "--config", config])).toBe(0);
+    } finally {
+      console.error = originalError;
       await rm(root, { recursive: true, force: true });
     }
   });

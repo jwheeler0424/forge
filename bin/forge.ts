@@ -1,11 +1,17 @@
 #!/usr/bin/env bun
 
-import { dirname, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { rmSync, watch, type FSWatcher } from "node:fs";
+import { tmpdir } from "node:os";
 
 import { FORGE_VERSION } from "../src/index.ts";
 import { loadForgeConfig } from "../src/config/loader.ts";
 import { createTypeScriptBridge } from "../src/core/ts-bridge.ts";
 import { ForgeDevServer } from "../src/dev/server.ts";
+import { buildTanStackStart, tanstackStartPlugin } from "../src/plugins/tanstack-start.ts";
+import { tanstackRouterWatchDirectories } from "../src/plugins/tanstack-router.ts";
+import { BrowserReload } from "../src/dev/browser-reload.ts";
 import { detectFrameworks } from "../src/frameworks/detection.ts";
 import { WorkspaceDag } from "../src/graph/workspace-dag.ts";
 import { WorkspaceTaskRunner } from "../src/graph/task-runner.ts";
@@ -14,6 +20,7 @@ import { buildProject } from "../src/build/bundler.ts";
 import { ForgePluginHost } from "../src/core/plugin-host.ts";
 import type { ForgePlugin } from "../src/core/plugin-types.ts";
 import { TopologyCompiler } from "../src/build/topology-compiler.ts";
+import { runTopology } from "../src/build/topology-runtime.ts";
 import { convertViteConfig } from "../src/migration/vite.ts";
 import { convertTurboJson } from "../src/migration/turborepo.ts";
 import { pathToFileURL } from "node:url";
@@ -42,15 +49,18 @@ function buildBrowserEntry(
   entry: string,
   pluginHost?: ForgePluginHost,
   development = false,
+  reactCompiler = false,
 ) {
   return buildProject({
     entrypoints: [resolve(root, entry)],
     outdir: resolve(root, "dist"),
     target: "browser",
     development,
+    publicPath: development ? "/" : undefined,
     write: !development,
     root,
     pluginHost,
+    reactCompiler,
   });
 }
 
@@ -140,6 +150,116 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
     const rest = args.slice(1);
     const projectRoot = explicitConfigPath ? dirname(resolve(explicitConfigPath)) : process.cwd();
 
+    const nativeStart = config.plugins?.includes(tanstackStartPlugin);
+    const appLifecycle = command === "dev" || command === "build" || command === "start";
+    if (
+      appLifecycle &&
+      !nativeStart &&
+      (config.tanstackStart?.serverFunctionDirectory !== undefined ||
+        config.tanstackStart?.serverFunctionModules?.length)
+    ) {
+      console.error("Native Start server functions require the tanstackStartPlugin");
+      return 1;
+    }
+
+    if (nativeStart && appLifecycle) {
+      try {
+        if (
+          config.frameworkScripts?.[command] ||
+          config.server?.html ||
+          config.server?.entry ||
+          config.topology
+        ) {
+          throw new Error(
+            "Native TanStack Start cannot be combined with a framework script, manual entry, or topology",
+          );
+        }
+        const outdir = resolve(projectRoot, "dist");
+        const buildStart = (outputDir: string) =>
+          buildTanStackStart({
+            root: projectRoot,
+            outdir: outputDir,
+            rustCompiler: config.tanstackStart?.rustCompiler,
+            serverFunctionModules: config.tanstackStart?.serverFunctionModules,
+            serverFunctionDirectory: config.tanstackStart?.serverFunctionDirectory,
+            reactCompiler: config.reactCompiler,
+          });
+        if (command === "dev") {
+          const scratch = await mkdtemp(resolve(tmpdir(), "forge-start-dev-"));
+          const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+          const buildGeneration = async () => {
+            const generation = await mkdtemp(resolve(scratch, "generation-"));
+            try {
+              const { serverEntry } = await buildStart(generation);
+              const { default: handler } = await import(pathToFileURL(serverEntry).href);
+              const fetch: (request: Request) => Promise<Response> | Response =
+                handler.fetch.bind(handler);
+              return fetch;
+            } catch (error) {
+              await rm(generation, { recursive: true, force: true });
+              throw error;
+            }
+          };
+          try {
+            let current = await buildGeneration();
+            let pending = Promise.resolve();
+            const browserReload = new BrowserReload();
+            const server = await new ForgeDevServer({
+              config,
+              root: resolve(projectRoot, "src"),
+              browserReload,
+              async fetch(request) {
+                const { version } = browserReload.snapshot();
+                const response = await current(request);
+                return request.method === "HEAD"
+                  ? response
+                  : browserReload.injectResponse(response, version);
+              },
+              async onChange(paths) {
+                const rebuild = pending.then(async () => {
+                  current = await buildGeneration();
+                });
+                pending = rebuild.catch(() => {});
+                try {
+                  await rebuild;
+                  return { type: "update", paths: paths.map((path) => `src/${path}`) };
+                } catch (error) {
+                  return {
+                    type: "error",
+                    message: error instanceof Error ? error.message : String(error),
+                  };
+                }
+              },
+            }).start();
+            process.once("exit", cleanup);
+            console.log(`Forge dev server listening at ${server.url}`);
+            return 0;
+          } catch (error) {
+            cleanup();
+            throw error;
+          }
+        }
+        const serverEntry =
+          command === "start"
+            ? resolve(outdir, "server.mjs")
+            : (await buildStart(outdir)).serverEntry;
+        if (command === "build") return 0;
+        if (!(await Bun.file(serverEntry).exists()))
+          throw new Error("Run forge build before forge start");
+        const { default: handler } = await import(pathToFileURL(serverEntry).href);
+        const server = Bun.serve({
+          hostname: config.server?.host ?? "127.0.0.1",
+          port: config.server?.port ?? 3000,
+          fetch: handler.fetch.bind(handler),
+        });
+        console.log(`Forge ${command} server listening at ${server.url}`);
+        return 0;
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        return 1;
+      }
+    }
+
     if (command === "dev" || command === "build" || command === "start") {
       const scriptName = config.frameworkScripts?.[command];
       if (scriptName) {
@@ -180,7 +300,13 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           const entry = config.server.html;
           const pluginHost = configuredPlugins(config.plugins);
           const buildBrowser = async () => {
-            const browser = await buildBrowserEntry(projectRoot, entry, pluginHost, true);
+            const browser = await buildBrowserEntry(
+              projectRoot,
+              entry,
+              pluginHost,
+              true,
+              config.reactCompiler,
+            );
             if (!browser.success) throw new Error("Forge browser build failed");
             const assets = new Map(
               browser.outputs.map((output) => [
@@ -194,38 +320,119 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           };
           let current = await buildBrowser();
           let pending = Promise.resolve();
-          const server = await new ForgeDevServer({
+          const browserReload = new BrowserReload();
+          const externalWatchers = new Map<string, FSWatcher>();
+          let externalFiles = new Set<string>();
+          let externalTimer: ReturnType<typeof setTimeout> | undefined;
+          const inside = (parent: string, child: string) => {
+            const path = relative(parent, child);
+            return (
+              path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+            );
+          };
+          const syncExternalWatchers = () => {
+            const directories = tanstackRouterWatchDirectories(projectRoot)
+              .filter((directory) => !inside(projectRoot, directory))
+              .sort((left, right) => left.length - right.length)
+              .filter(
+                (directory, index, all) =>
+                  !all.slice(0, index).some((parent) => inside(parent, directory)),
+              );
+            for (const [directory, watcher] of externalWatchers) {
+              if (!directories.includes(directory)) {
+                watcher.close();
+                externalWatchers.delete(directory);
+              }
+            }
+            externalFiles = new Set(
+              [...externalFiles].filter((path) =>
+                directories.some((directory) => inside(directory, resolve(projectRoot, path))),
+              ),
+            );
+            if (!externalFiles.size && externalTimer) {
+              clearTimeout(externalTimer);
+              externalTimer = undefined;
+            }
+            for (const directory of directories) {
+              if (externalWatchers.has(directory)) continue;
+              try {
+                const watcher = watch(directory, { recursive: true }, (_event, filename) => {
+                  if (!filename || externalWatchers.get(directory) !== watcher) return;
+                  const path = resolve(directory, filename);
+                  if (!inside(directory, path) || inside(projectRoot, path)) return;
+                  externalFiles.add(relative(projectRoot, path).replaceAll("\\", "/"));
+                  if (externalTimer) clearTimeout(externalTimer);
+                  externalTimer = setTimeout(async () => {
+                    externalTimer = undefined;
+                    const changed = [...externalFiles];
+                    externalFiles = new Set<string>();
+                    const payload = await onChange(changed);
+                    browserReload.record(payload);
+                    devServer.hmr.broadcast(payload);
+                  }, 25);
+                });
+                watcher.on("error", () => {
+                  watcher.close();
+                  if (externalWatchers.get(directory) === watcher)
+                    externalWatchers.delete(directory);
+                });
+                externalWatchers.set(directory, watcher);
+              } catch {}
+            }
+          };
+          const onChange = async (paths: string[]) => {
+            const rebuild = pending.then(buildBrowser);
+            pending = rebuild.then(
+              () => {},
+              () => {},
+            );
+            try {
+              current = await rebuild;
+              syncExternalWatchers();
+              return { type: "update" as const, paths };
+            } catch (error) {
+              return {
+                type: "error" as const,
+                paths,
+                message: error instanceof Error ? error.message : String(error),
+              };
+            }
+          };
+          const devServer = new ForgeDevServer({
             config,
             root: projectRoot,
-            async onChange(paths) {
-              const rebuild = pending.then(buildBrowser);
-              pending = rebuild.then(
-                () => {},
-                () => {},
-              );
-              try {
-                current = await rebuild;
-                return { type: "update", paths };
-              } catch (error) {
-                return {
-                  type: "error",
-                  paths,
-                  message: error instanceof Error ? error.message : String(error),
-                };
-              }
-            },
-            fetch(request) {
+            browserReload,
+            onChange,
+            async fetch(request) {
               if (request.method !== "GET" && request.method !== "HEAD") {
                 return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
               }
               const pathname = new URL(request.url).pathname;
-              const asset = pathname === "/" ? current.page : current.assets.get(pathname);
+              const wantsHtml = request.headers
+                .get("accept")
+                ?.split(",")
+                .some((value) => value.trim().split(";", 1)[0] === "text/html");
+              const asset =
+                current.assets.get(pathname) ??
+                (pathname === "/" || (wantsHtml && !extname(pathname)) ? current.page : undefined);
               if (!asset) return new Response("Not Found", { status: 404 });
-              return new Response(request.method === "HEAD" ? null : asset, {
+              const body =
+                request.method === "HEAD"
+                  ? null
+                  : asset.type.startsWith("text/html")
+                    ? await browserReload.injectHtml(asset)
+                    : asset;
+              return new Response(body, {
                 headers: { "content-type": asset.type, "cache-control": "no-store" },
               });
             },
-          }).start();
+          });
+          const server = await devServer.start();
+          syncExternalWatchers();
+          process.once("exit", () => {
+            if (externalTimer) clearTimeout(externalTimer);
+            for (const watcher of externalWatchers.values()) watcher.close();
+          });
           console.log(`Forge dev server listening at ${server.url}`);
           return 0;
         }
@@ -267,8 +474,18 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               "Browser HTML builds cannot yet be combined with a server entry or topology",
             );
           }
-          const browser = await buildBrowserEntry(projectRoot, config.server.html, pluginHost);
+          const browser = await buildBrowserEntry(
+            projectRoot,
+            config.server.html,
+            pluginHost,
+            false,
+            config.reactCompiler,
+          );
           return browser.success ? 0 : 1;
+        }
+        if (config.topology?.mode === "microservices") {
+          await new TopologyCompiler(projectRoot).build(config.topology, pluginHost);
+          return 0;
         }
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
@@ -289,6 +506,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
         development: config.mode === "development",
         root: projectRoot,
         pluginHost,
+        reactCompiler: config.reactCompiler,
       });
       if (!result.success) {
         console.error("Forge build failed");
@@ -303,6 +521,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             outdir: resolve(projectRoot, "dist"),
             root: projectRoot,
             pluginHost,
+            reactCompiler: config.reactCompiler,
           });
           if (!monolith.success) return 1;
         }
@@ -311,6 +530,22 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
     }
 
     if (command === "start") {
+      if (config.topology?.mode === "microservices") {
+        const shutdown = new AbortController();
+        const stop = () => shutdown.abort();
+        process.on("SIGINT", stop);
+        process.on("SIGTERM", stop);
+        try {
+          await runTopology(projectRoot, { services: rest, signal: shutdown.signal });
+          return 0;
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : String(error));
+          return 1;
+        } finally {
+          process.off("SIGINT", stop);
+          process.off("SIGTERM", stop);
+        }
+      }
       const candidates = [`${projectRoot}/dist/monolith.js`, `${projectRoot}/dist/index.js`];
       const entry = candidates.find((path) => Bun.file(path).size > 0);
       if (!entry) {

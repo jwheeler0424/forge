@@ -4,7 +4,13 @@
 
 Registration covers detection, plugin primitives, and fixtures. The routing, SSR, and server-component columns describe the frameworks, not native Forge compilation or verified application parity. None of the registered frameworks gains a compiler by being detected or by naming its plugin.
 
-Run the app's existing framework toolchain using [framework scripts](./CONFIGURATION.md#framework-scripts). For TanStack Start, keep the supported compiler already in use (for example Rsbuild in a non-Vite app). Forge does not generate Start's client/server bundles, virtual modules, or server-function transforms. Use `server.entry` only for modules that already work as Bun fetch handlers, not for uncompiled framework entrypoints.
+## TanStack Support Gates
+
+- **Router:** Native generation covers directory and filename filters, JSON/TS/JS generator configs, common bracket escapes, virtual routes, physical mounts, paired companions, and standalone lazy, loader, and component companions. The [React fixture](../examples/tanstack-router/README.md) checks browser navigation and rebuilds when virtual configuration or externally mounted files change. [Solid and Vue conformance](../examples/tanstack-router-non-react/conformance.spec.ts) checks generated types and runtime behavior; Vue SFC companions are not supported.
+- **React Start:** The [React fixture](../examples/tanstack-start/README.md) verifies SSR, hydration, dev reload, and matched-route JavaScript and CSS hints derived from Bun's outputs. Bun can also include lazy-route styles in its entry stylesheet; URL deduplication does not guarantee disjoint CSS contents. The [Rust compiler](../crates/forge-start-compiler/README.md) supports explicitly selected GET/POST actions, including multiple direct exports and caller aliases through app re-exports, ordered server-only function middleware in isolated modules, and static file-route handlers. General package graph lowering, arbitrary/client middleware, dynamic file-route handler options, and native Flight remain open.
+- **Other Start runtimes:** Forge's [Vue](../examples/tanstack-start-vue/runtime.test.ts) and [Solid](../examples/tanstack-start-solid/runtime.test.ts) fixtures verify SSR and hydration with pinned packages. The Rust action and route-handler transforms are React-only. These checks do not establish non-React server functions, Vue SFC support, or compatibility with other runtime versions.
+
+Existing apps should keep their current toolchain until these gates pass. [Framework scripts](./CONFIGURATION.md#framework-scripts) are a compatibility option, not native Forge support.
 
 | Framework       | Routing                 | SSR      | RSC/Server Components             | Example                    |
 | --------------- | ----------------------- | -------- | --------------------------------- | -------------------------- |
@@ -30,7 +36,7 @@ Run the app's existing framework toolchain using [framework scripts](./CONFIGURA
 
 ## React Server Components
 
-The shared RSC primitive inspects directive placement, extracts Server Actions, tracks `.server.*` and `.client.*` imports, and emits streamed flight records. Framework plugins consume the primitive so Next.js, Waku, TanStack Start, and other RSC-capable integrations use the same boundary rules.
+The shared RSC primitive can classify directives and module boundaries, but its records are not a React Flight implementation. Native Start still needs a compatible Flight browser decoder, separate RSC compilation, and client-reference manifests. A server-side codec round trip alone does not qualify native RSC.
 
 ## Vite Plugin Compatibility
 

@@ -20,6 +20,50 @@ export interface WorkspaceTaskRunnerOptions {
 
 export type TaskExecutor = (node: TaskNode) => void | Promise<void>;
 
+function planTasks(byId: ReadonlyMap<string, TaskNode>) {
+  const prerequisites = new Map<string, string[]>();
+  const remaining = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  const ready: string[] = [];
+
+  for (const [id, node] of byId) {
+    const dependencies = [...new Set(node.dependsOn)].sort();
+    prerequisites.set(id, dependencies);
+    remaining.set(id, dependencies.length);
+    if (dependencies.length === 0) ready.push(id);
+    for (const dependency of dependencies) {
+      if (!byId.has(dependency)) {
+        throw new Error(`Unknown workspace task dependency: ${dependency}`);
+      }
+      const downstream = dependents.get(dependency);
+      if (downstream) downstream.push(id);
+      else dependents.set(dependency, [id]);
+    }
+  }
+
+  const unchecked = new Map(remaining);
+  const reachable = [...ready];
+  for (const id of reachable) {
+    for (const dependent of dependents.get(id) ?? []) {
+      const count = unchecked.get(dependent)! - 1;
+      unchecked.set(dependent, count);
+      if (count === 0) reachable.push(dependent);
+    }
+  }
+
+  if (reachable.length !== byId.size) {
+    let id = [...unchecked].find(([, count]) => count > 0)![0];
+    const visited = new Set<string>();
+    while (!visited.has(id)) {
+      visited.add(id);
+      id = prerequisites.get(id)!.find((dependency) => unchecked.get(dependency)! > 0)!;
+    }
+    throw new Error(`Workspace task cycle detected at ${id}`);
+  }
+
+  return { prerequisites, remaining, dependents, ready };
+}
+
 export class WorkspaceTaskRunner {
   constructor(private readonly options: WorkspaceTaskRunnerOptions) {}
 
@@ -31,75 +75,83 @@ export class WorkspaceTaskRunner {
       byId.set(id, node);
     }
 
-    const state = new Map<string, "pending" | "running" | "done">();
-    const running = new Map<string, Promise<void>>();
-    for (const id of byId.keys()) state.set(id, "pending");
+    const { prerequisites, remaining, dependents, ready } = planTasks(byId);
+    const cacheKeys = new Map<string, string>();
+    const limit = Math.max(1, Math.floor(this.options.parallelism ?? 1) || 1);
+    ready.sort().reverse();
 
-    const visit = async (id: string, chain: Set<string>): Promise<void> => {
-      const node = byId.get(id);
-      if (!node) throw new Error(`Unknown workspace task dependency: ${id}`);
-      if (state.get(id) === "done") return;
-      if (chain.has(id)) {
-        throw new Error(`Workspace task cycle detected at ${id}`);
-      }
-      if (state.get(id) === "running") {
-        await running.get(id);
-        return;
-      }
+    await new Promise<void>((resolve, reject) => {
+      let active = 0;
+      let failure: { reason: unknown } | undefined;
 
-      chain.add(id);
-      for (const dependency of node.dependsOn ?? []) {
-        await visit(dependency, chain);
-      }
-      chain.delete(id);
+      const execute = async (id: string) => {
+        try {
+          const dependencyKeys = prerequisites
+            .get(id)!
+            .map((dependency) => cacheKeys.get(dependency));
+          const key = await this.runCached(byId.get(id)!, executor, dependencyKeys);
+          if (key !== undefined) cacheKeys.set(id, key);
+          if (!failure) {
+            const previousSize = ready.length;
+            for (const dependent of dependents.get(id) ?? []) {
+              const count = remaining.get(dependent)! - 1;
+              remaining.set(dependent, count);
+              if (count === 0) ready.push(dependent);
+            }
+            if (ready.length !== previousSize) ready.sort().reverse();
+          }
+        } catch (reason) {
+          failure ??= { reason };
+        }
+        active--;
+        dispatch();
+      };
 
-      if (state.get(id) === "done") return;
-      const active = running.get(id);
-      if (active) return active;
+      const dispatch = () => {
+        while (!failure && active < limit && ready.length > 0) {
+          active++;
+          void execute(ready.pop()!);
+        }
+        if (active === 0) {
+          if (failure) reject(failure.reason);
+          else resolve();
+        }
+      };
 
-      state.set(id, "running");
-      const execution = this.runCached(node, executor);
-      running.set(id, execution);
-      await execution;
-      running.delete(id);
-      state.set(id, "done");
-    };
-
-    const roots = [...byId.keys()];
-    const limit = Math.max(1, this.options.parallelism ?? 1);
-    let cursor = 0;
-
-    const worker = async () => {
-      while (cursor < roots.length) {
-        const id = roots[cursor++];
-        if (id) await visit(id, new Set());
-      }
-    };
-
-    await Promise.all(Array.from({ length: Math.min(limit, roots.length) }, () => worker()));
+      dispatch();
+    });
   }
 
-  private async runCached(node: TaskNode, executor: TaskExecutor): Promise<void> {
-    if (node.persistent || node.cache === false) {
+  private async runCached(
+    node: TaskNode,
+    executor: TaskExecutor,
+    dependencyKeys: readonly (string | undefined)[],
+  ): Promise<string | undefined> {
+    if (node.persistent || node.cache === false || dependencyKeys.includes(undefined)) {
       await executor(node);
-      return;
+      return undefined;
     }
 
     const packageRoot = node.root ?? this.options.root;
     const inputPaths = await this.resolveInputs(packageRoot, node.inputs);
-    const key = await this.options.cache.computeKey({
+    const ownKey = await this.options.cache.computeKey({
       task: `${node.name}:${node.task}`,
       inputs: inputPaths,
       env: node.env,
       toolVersion: Bun.version,
     });
+    const key = dependencyKeys.length
+      ? new Bun.CryptoHasher("sha256")
+          .update(JSON.stringify([ownKey, dependencyKeys]))
+          .digest("hex")
+      : ownKey;
 
     const cached = await this.options.cache.restore(key);
     if (cached) {
       for (const [path, content] of Object.entries(cached)) {
         await Bun.write(`${packageRoot}/${path}`, content);
       }
-      return;
+      return key;
     }
 
     await executor(node);
@@ -112,6 +164,7 @@ export class WorkspaceTaskRunner {
       }
     }
     await this.options.cache.save(key, files);
+    return key;
   }
 
   private async resolveInputs(root: string, patterns?: readonly string[]): Promise<string[]> {

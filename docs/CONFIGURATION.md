@@ -67,6 +67,19 @@ The current development server uses HTTP/1.1 and WebSocket HMR. Configure `http2
 
 For a browser-only app, set `server.html` to its HTML entry instead of `server.entry`. `forge dev` serves plugin-built output from memory and emits rebuild results on `/_hmr`. `forge build` writes browser output to `dist/`. Automatic browser refresh and paired browser/server builds are not wired up yet.
 
+## React Compiler
+
+Set `reactCompiler: true` in your Forge config to opt into Oxc's [experimental React Compiler](https://oxc.rs/docs/guide/usage/transformer/react-compiler.html) for React 19. Install `oxc-transform-react` as a development dependency in the app. Forge does not install it or require it when the option is omitted or `false`.
+
+```ts
+export default {
+  reactCompiler: true,
+  server: { html: "index.html" },
+};
+```
+
+Forge compiles application JS, JSX, TS, and TSX before JSX lowering in native browser and monolith builds, and in both browser and SSR bundles for native TanStack Start. It does not transform dependency source, generated server-function modules, or plugin-loaded virtual modules. Microservices builds, delegated framework scripts, and direct, unbundled `server.entry` development use their existing pipeline instead.
+
 ## Framework Scripts
 
 ```json

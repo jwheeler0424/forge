@@ -1,0 +1,253 @@
+use std::{
+    fmt::Write as _,
+    io::Write as _,
+    process::{Command, Output, Stdio},
+};
+
+use forge_start_compiler::{
+    Syntax, analyze_server_functions, lower_browser_caller, lower_many_server_functions,
+    lower_route_handler, lower_server_provider, lower_ssr_caller,
+};
+
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-start-compiler"));
+    command.args(args);
+    command
+}
+
+fn run(args: &[&str], source: &[u8]) -> Output {
+    let mut child = command(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(source).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn reports_abi_without_reading_stdin() {
+    let mut child = command(&["--abi"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"FORGE_START_COMPILER 1\n");
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn lower_many_frames_utf8_fields_and_providers_in_source_order() {
+    let source = "import { createServerFn } from '@tanstack/react-start';\n\
+        export const first = createServerFn().handler(() => 'café');\n\
+        export const second = createServerFn().handler(() => 2);";
+    let lowered = lower_many_server_functions(
+        source,
+        Syntax::Ts,
+        &[
+            ("second", "c3JjL2NhZsOpLnRzAHNlY29uZA"),
+            ("first", "c3JjL2NhZsOpLnRzAGZpcnN0"),
+        ],
+        "src/café.ts",
+    )
+    .unwrap();
+    let output = run(&["lower-many-v1", "ts", "src/café.ts"], source.as_bytes());
+    let mut expected = format!(
+        "FORGE_START_LOWER_MANY 1\n{} {} {}\n{}{}",
+        lowered.browser.len(),
+        lowered.ssr.len(),
+        lowered.providers.len(),
+        lowered.browser,
+        lowered.ssr
+    );
+    for entry in lowered.providers {
+        write!(
+            expected,
+            "{} {} {} {}\n{}{}{}{}",
+            entry.binding.len(),
+            entry.id.len(),
+            entry.provider.export_name.len(),
+            entry.provider.code.len(),
+            entry.binding,
+            entry.id,
+            entry.provider.export_name,
+            entry.provider.code
+        )
+        .unwrap();
+    }
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn lower_many_fails_without_partial_stdout() {
+    let source = b"import { createServerFn } from '@tanstack/react-start'; export const first = createServerFn().handler(() => 1); export const second = createServerFn().handler(() => first());";
+    for (args, code) in [
+        (vec!["lower-many-v1", "ts"], 2),
+        (vec!["lower-many-v1", "ts", "src/a.ts", "first"], 2),
+        (vec!["lower-many-v1", "ts", "src/a.ts"], 1),
+    ] {
+        let output = run(&args, source);
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, b"");
+        assert_ne!(output.stderr, b"");
+    }
+}
+
+#[test]
+fn legacy_lower_and_route_frames_remain_unchanged() {
+    let source = "import { createServerFn } from '@tanstack/react-start'; export const one = createServerFn().handler(() => 'café');";
+    let browser = lower_browser_caller(source, Syntax::Ts, "path_id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "path_id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "path_id", "src/a.ts").unwrap();
+    let expected = format!(
+        "FORGE_START_LOWER 1\n{} {} {} {}\n{}{}{}{}",
+        browser.len(),
+        ssr.len(),
+        provider.export_name.len(),
+        provider.code.len(),
+        browser,
+        ssr,
+        provider.export_name,
+        provider.code
+    );
+    let output = run(
+        &["lower-v1", "ts", "path_id", "src/a.ts"],
+        source.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, expected.as_bytes());
+
+    let source = "import { createFileRoute } from '@tanstack/react-router'; export const Route = createFileRoute('/api')({ server: { handlers: { GET: () => 'private' } } });";
+    let (browser, guard) = lower_route_handler(source, Syntax::Ts).unwrap();
+    let expected = format!(
+        "FORGE_START_ROUTE 1\n{} {}\n{}{}",
+        browser.len(),
+        guard.len(),
+        browser,
+        guard
+    );
+    let output = run(&["route-v1", "ts"], source.as_bytes());
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn frames_calls_in_source_order_with_utf8_byte_lengths_and_offsets() {
+    let name = "caf\u{e9}";
+    let specifier = format!("createServerFn as {name}");
+    let first_call = format!("{name}()");
+    let second_call = format!("{name}(1)");
+    let source = format!(
+        "import {{ {specifier} }} from '@tanstack/react-start'; const view = <div>{{{first_call}}}</div>; {second_call};"
+    );
+    let output = run(&["tsx"], source.as_bytes());
+    let mut expected = String::from("FORGE_START_COMPILER 1\nOK 2\n");
+    let import_start = source.find(&specifier).unwrap();
+    for call in [&first_call, &second_call] {
+        let call_start = source.find(call).unwrap();
+        write!(
+            expected,
+            "{} {} {} {} {} {} {}\n{name}\n",
+            import_start,
+            import_start + specifier.len(),
+            call_start,
+            call_start + name.len(),
+            call_start,
+            call_start + call.len(),
+            name.len(),
+        )
+        .unwrap();
+    }
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert_eq!(output.stderr, b"");
+    assert_eq!(run(&["ts"], source.as_bytes()).status.code(), Some(1));
+}
+
+#[test]
+fn frames_syntax_diagnostics_without_partial_calls() {
+    let prefix = "import { createServerFn } from '@tanstack/react-start'; createServerFn();";
+    for suffix in [" const broken = ;", " break;"] {
+        let source = format!("{prefix}{suffix}");
+        let error = analyze_server_functions(&source, Syntax::Ts).unwrap_err();
+        let mut expected = format!("FORGE_START_COMPILER 1\nERR {}\n", error.diagnostics.len());
+        for diagnostic in error.diagnostics {
+            write!(
+                expected,
+                "{} {}\n{}\n",
+                diagnostic.spans.len(),
+                diagnostic.message.len(),
+                diagnostic.message,
+            )
+            .unwrap();
+            for span in diagnostic.spans {
+                writeln!(expected, "{} {}", span.start, span.end).unwrap();
+            }
+        }
+        let output = run(&["ts"], source.as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+#[test]
+fn rejects_invalid_arguments_without_stdout() {
+    for args in [
+        [].as_slice(),
+        ["js"].as_slice(),
+        ["ts", "extra"].as_slice(),
+        ["--abi", "ts"].as_slice(),
+    ] {
+        let output = run(args, b"");
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, b"");
+        assert!(output.stderr.starts_with(b"usage:"));
+    }
+}
+
+#[test]
+fn rejects_invalid_utf8_without_stdout() {
+    let output = run(&["ts"], b"// \xff");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"");
+    assert!(output.stderr.ends_with(b"stdin is not valid UTF-8\n"));
+}
+
+#[test]
+fn accepts_the_exact_limit_and_rejects_one_more_byte() {
+    let source = vec![b' '; MAX_SOURCE_BYTES + 1];
+    let output = run(&["ts"], &source[..MAX_SOURCE_BYTES]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"FORGE_START_COMPILER 1\nOK 0\n");
+    assert_eq!(output.stderr, b"");
+
+    let output = run(&["ts"], &source);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"");
+    assert!(output.stderr.ends_with(b"stdin exceeds 4194304 bytes\n"));
+}
+
+#[test]
+fn reports_a_closed_stdout_pipe_as_an_io_error() {
+    let mut child = command(&["ts"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take().unwrap());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stderr, b"could not write stdout\n");
+}

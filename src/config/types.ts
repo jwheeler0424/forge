@@ -38,9 +38,16 @@ export interface ForgeConfig {
   mode?: "development" | "production";
   envPrefix?: string[];
   plugins?: unknown[];
+  reactCompiler?: boolean;
   hotSwap?: Partial<HotSwapPolicy>;
   topology?: TopologyConfig;
   frameworkScripts?: Partial<Record<"dev" | "build" | "start", string>>;
+  tanstackStart?: {
+    rustCompiler?: string;
+    serverFunctionModules?: readonly string[];
+    /** Opt in direct *.functions.ts and *.functions.tsx children of a dedicated src subdirectory. */
+    serverFunctionDirectory?: string;
+  };
   tasks?: Record<string, WorkspaceTaskConfig>;
   server?: {
     html?: string;

@@ -41,11 +41,9 @@ describe("Framework parity matrix", () => {
     expect(plugins.length).toBeGreaterThanOrEqual(19);
   });
 
-  test("example suite includes the major framework fixtures", async () => {
+  test("fixture-only examples fail startup instead of reporting false framework support", async () => {
     for (const name of [
       "vite-react",
-      "tanstack-router",
-      "tanstack-start",
       "react-router",
       "waku",
       "nextjs",
@@ -79,6 +77,16 @@ describe("Framework parity matrix", () => {
     expect(await Bun.file("./examples/nextjs/app/page.tsx").exists()).toBe(true);
     expect(await Bun.file("./examples/nextjs/app/server-actions.ts").exists()).toBe(true);
     expect(await Bun.file("./examples/nextjs/app/api/hello/route.ts").exists()).toBe(true);
+  });
+
+  test("the TanStack Router app opts into explicit real-runtime conformance", async () => {
+    const root = "./examples/tanstack-router";
+    const manifest = await Bun.file(`${root}/package.json`).json();
+    expect(manifest.scripts["test:conformance"]).toBe(
+      "bun --no-install test ./conformance.spec.ts",
+    );
+    expect(await Bun.file(`${root}/conformance.spec.ts`).exists()).toBe(true);
+    expect(await Bun.file(`${root}/index.html`).exists()).toBe(true);
   });
 
   test("detects dependencies in a framework package manifest", async () => {
