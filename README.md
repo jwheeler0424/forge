@@ -32,9 +32,54 @@ bunx github:jwheeler0424/forge#v0.7.0 --version
 bunx github:jwheeler0424/forge#<commit-sha> --version
 ```
 
-GitHub installation runs the package's `forge` executable directly from the repository. A GitHub release or published npm package is not required for these commands.
+GitHub installation runs the package's `forge` executable directly from the repository. For public repositories, no release or npm publication is required. Private repositories must be accessible to the current GitHub credentials/session, and should be tested with `git ls-remote origin` before using `bunx`.
 
-### Published npm package
+After pushing a `v*` tag, `.github/workflows/release.yml` runs the test/type gates and attaches the packed package tarball to the GitHub release.
+
+### Project-local package
+
+```bash
+bun add @designersimage/forge
+forge --version
+bunx forge --version
+```
+
+Or install this repository directly in a project:
+
+```bash
+bun add github:jwheeler0424/forge
+bunx forge --version
+```
+
+### Global package
+
+For a package published to npm:
+
+```bash
+bun add -g @designersimage/forge
+forge --version
+```
+
+For the public GitHub repository:
+
+```bash
+bun add -g github:jwheeler0424/forge
+forge --version
+```
+
+For local development, register the package once and link it globally:
+
+```bash
+cd /path/to/forge
+bun link
+
+cd /path/to/project
+bun link @designersimage/forge
+```
+
+`bun link` maps the package to the local Forge checkout, so source edits are immediately available to linked projects. To stop using the link, use `bun unlink @designersimage/forge` in the project.
+
+### npm package fallback
 
 ```bash
 bun add @designersimage/forge

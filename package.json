@@ -23,6 +23,10 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
     "dev": "bun run ./bin/forge.ts dev",
     "build": "bun build ./bin/forge.ts --outdir ./dist --target bun",
@@ -31,7 +35,9 @@
     "test:unit": "bun test --check ./tests",
     "test:e2e": "bun test --check ./tests/vite-turborepo-e2e.test.ts ./tests/framework-matrix.test.ts ./tests/release-e2e.test.ts",
     "test:all": "bun test --check ./tests",
-    "forge": "bun run ./bin/forge.ts"
+    "forge": "bun run ./bin/forge.ts",
+    "link:global": "bun link",
+    "unlink:global": "bun unlink @designersimage/forge"
   },
   "devDependencies": {
     "bun-types": "1.5.0"
