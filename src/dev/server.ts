@@ -7,6 +7,7 @@ import { HmrHub, type HmrPayload } from "./hmr-hub.ts";
 export interface ForgeDevServerOptions {
   config: ForgeConfig;
   root?: string;
+  fetch?: (request: Request) => Response | Promise<Response>;
   onChange?: (files: string[]) => Promise<HmrPayload> | HmrPayload;
   allowedOrigins?: readonly string[];
 }
@@ -41,9 +42,7 @@ export class ForgeDevServer {
           return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
         }
 
-        return new Response("Forge dev server", {
-          headers: { "content-type": "text/plain; charset=utf-8" },
-        });
+        return this.options.fetch?.(request) ?? new Response("Not Found", { status: 404 });
       },
       websocket: {
         open: (socket) => {

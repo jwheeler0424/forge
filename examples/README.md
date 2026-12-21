@@ -1,5 +1,5 @@
 # Forge Framework Examples
 
-Each example demonstrates Forge configuration and a runnable framework pattern. Framework packages are declared in each example package manifest and are installed only inside that example, keeping the Forge package runtime dependency-free.
+Each example is a fixture for Forge configuration or framework primitives. A fixture is not a standalone application or proof that Forge runs the framework's compiler. See the [framework compatibility matrix](../docs/FRAMEWORK_PARITY.md) before migrating a real project.
 
 See `docs/FRAMEWORK_PARITY.md` for the support matrix and acceptance requirements.

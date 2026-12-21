@@ -51,6 +51,7 @@ import type { ForgeConfig } from "@designersimage/forge";
 export default {
   mode: "development",
   server: {
+    entry: "src/server.ts",
     host: "127.0.0.1",
     port: 3000,
   },
@@ -75,6 +76,8 @@ export default {
 ```
 
 ## Run
+
+Add the fetch handler shown in the [quick start](./QUICKSTART.md#3-start-development), or map your existing compiler via [framework scripts](./CONFIGURATION.md#framework-scripts).
 
 ```bash
 forge dev

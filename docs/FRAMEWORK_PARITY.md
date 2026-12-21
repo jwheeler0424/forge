@@ -2,6 +2,10 @@
 
 ## Registered Frameworks
 
+Registration covers detection, plugin primitives, and fixtures. The routing, SSR, and server-component columns describe the frameworks, not native Forge compilation or verified application parity. None of the registered frameworks gains a compiler by being detected or by naming its plugin.
+
+Run the app's existing framework toolchain using [framework scripts](./CONFIGURATION.md#framework-scripts). For TanStack Start, keep the supported compiler already in use (for example Rsbuild in a non-Vite app). Forge does not generate Start's client/server bundles, virtual modules, or server-function transforms. Use `server.entry` only for modules that already work as Bun fetch handlers, not for uncompiled framework entrypoints.
+
 | Framework       | Routing                 | SSR      | RSC/Server Components             | Example                    |
 | --------------- | ----------------------- | -------- | --------------------------------- | -------------------------- |
 | Vite            | Config/plugins          | Yes      | No                                | `examples/vite-react`      |

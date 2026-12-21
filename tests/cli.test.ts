@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
 
 import { describe, expect, test } from "bun:test";
 
@@ -52,6 +53,73 @@ describe("Forge CLI", () => {
     expect(await mainAsync(["run", "build", "--config", `${dir}/forge.json`])).toBe(0);
   });
 
+  test("runs check-types through workspace dependencies without that script", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-check-types-"));
+    try {
+      await Bun.write(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+      const config = join(root, "forge.json");
+      await Bun.write(config, JSON.stringify({ tasks: { "check-types": { cache: false } } }));
+      const packages = [
+        {
+          name: "app",
+          dependencies: { bridge: "*" },
+          scripts: { "check-types": "bun run check.ts" },
+        },
+        { name: "bridge", dependencies: { types: "*" } },
+        { name: "types", scripts: { "check-types": "bun run check.ts" } },
+      ];
+      for (const pkg of packages) {
+        await Bun.write(join(root, "packages", pkg.name, "package.json"), JSON.stringify(pkg));
+      }
+      await Bun.write(join(root, "packages/types/check.ts"), 'await Bun.write("checked", "ok");');
+      await Bun.write(
+        join(root, "packages/app/check.ts"),
+        'if (!(await Bun.file("../types/checked").exists())) throw new Error("Types not checked");\nawait Bun.write("checked", "ok");',
+      );
+
+      expect(await mainAsync(["run", "check-types", "--config", config])).toBe(0);
+      expect(await Bun.file(join(root, "packages/app/checked")).exists()).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("delegates framework lifecycle commands to project scripts", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-framework-"));
+    try {
+      const config = join(root, "forge.json");
+      const scripts = {
+        "app:build": "bun run build.ts",
+        "app:dev": "bun run build.ts",
+        "app:start": "bun run build.ts",
+      };
+      await Bun.write(
+        join(root, "package.json"),
+        JSON.stringify({
+          dependencies: { "@tanstack/react-start": "*" },
+          scripts,
+        }),
+      );
+      await Bun.write(
+        config,
+        JSON.stringify({
+          frameworkScripts: { build: "app:build", dev: "app:dev", start: "app:start" },
+        }),
+      );
+      await Bun.write(
+        join(root, "build.ts"),
+        'await Bun.write("invoked", Bun.argv[2] ?? "");\nprocess.exitCode = Number(Bun.argv[3] ?? 0);',
+      );
+
+      for (const command of ["build", "dev", "start"]) {
+        expect(await mainAsync([command, command, "7", "--config", config])).toBe(7);
+        expect(await Bun.file(join(root, "invoked")).text()).toBe(command);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("loads an explicit --config file", async () => {
     const dir = join(tmpdir(), `forge-cli-${crypto.randomUUID()}`);
     await Bun.write(`${dir}/entry.ts`, `export default { server: true };`);
@@ -72,5 +140,173 @@ describe("Forge CLI", () => {
     );
 
     expect(await mainAsync(["build", "--config", path])).toBe(0);
+  });
+
+  test("composes imported plugins in a Forge-owned build", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-plugin-build-"));
+    try {
+      const config = join(root, "forge.config.ts");
+      await Bun.write(
+        join(root, "entry.ts"),
+        'import result from "virtual:message"; console.log(result); export default () => new Response(result);',
+      );
+      await Bun.write(
+        join(root, "plugins.ts"),
+        `
+        export const messages = () => ({
+          name: "messages",
+          onResolve: ({ id }) => id === "virtual:message" ? { id: "\\0message" } : null,
+          onLoad: ({ id }) => id === "\\0message" ? { code: 'export default "initial";' } : null,
+        });
+        export const transform = (name, enforce, from, to) => ({
+          name, enforce,
+          onTransform: ({ id, code }) => id === "\\0message" ? code.replace(from, to) : null,
+        });
+      `,
+      );
+      await Bun.write(
+        config,
+        `
+        import { messages, transform } from "./plugins.ts";
+        export default {
+          plugins: [transform("second", "post", "intermediate", "composed"), messages(),
+            transform("first", "pre", "initial", "intermediate")],
+          topology: { mode: "monolith", artifact: "bundle", services: {
+            app: { workspace: ".", entry: "entry.ts" },
+          } },
+        };
+      `,
+      );
+
+      expect(await mainAsync(["build", "--config", config])).toBe(0);
+      const child = Bun.spawn([process.execPath, join(root, "dist/entry.js")], { stdout: "pipe" });
+      expect((await new Response(child.stdout).text()).trim()).toBe("composed");
+      expect(await child.exited).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("serves browser HTML and plugin-built assets through forge dev", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-browser-dev-"));
+    const config = join(root, "forge.config.ts");
+    await Bun.write(
+      config,
+      `export default {
+      server: { html: "index.html", port: 0 },
+      plugins: [{ name: "browser-message", onTransform({ id, code }) {
+        return id.endsWith("main.ts") ? code.replace("before-transform", "after-transform") : null;
+      } }],
+    };`,
+    );
+    await Bun.write(
+      join(root, "index.html"),
+      '<h1>Forge browser app</h1><script type="module" src="./main.ts"></script>',
+    );
+    await Bun.write(join(root, "main.ts"), 'document.title = "before-transform";');
+    const child = Bun.spawn([process.execPath, "./bin/forge.ts", "dev", "--config", config], {
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const reader = child.stdout.getReader();
+    let socket: WebSocket | undefined;
+    try {
+      const { value } = await reader.read();
+      const url = new TextDecoder().decode(value).match(/http:\/\/\S+/)?.[0];
+      expect(url).toBeDefined();
+      const response = await fetch(url!);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("Forge browser app");
+      const script = html.match(/<script[^>]+src="([^"]+)"/)?.[1];
+      expect(script).toBeDefined();
+      const asset = await fetch(new URL(script!, url));
+      expect(asset.status).toBe(200);
+      expect(await asset.text()).toContain("after-transform");
+      expect((await fetch(new URL("/forge.config.ts", url))).status).toBe(404);
+
+      const socketUrl = new URL("/_hmr", url);
+      socketUrl.protocol = "ws:";
+      const connection = new WebSocket(socketUrl);
+      socket = connection;
+      const nextEvent = (type: "open" | "message") =>
+        new Promise<Event>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${type}`)), 1500);
+          connection.addEventListener(
+            type,
+            (event) => {
+              clearTimeout(timer);
+              resolve(event);
+            },
+            { once: true },
+          );
+        });
+      await nextEvent("open");
+      const failedBuild = nextEvent("message");
+      await Bun.write(join(root, "main.ts"), "export const = ;");
+      expect(JSON.parse(((await failedBuild) as MessageEvent).data).type).toBe("error");
+      expect(await (await fetch(new URL(script!, url))).text()).toContain("after-transform");
+
+      const rebuilt = nextEvent("message");
+      await Bun.write(join(root, "main.ts"), 'document.title = "recovered";');
+      const payload = JSON.parse(((await rebuilt) as MessageEvent).data);
+      expect(payload.type).toBe("update");
+      const nextHtml = await (await fetch(url!)).text();
+      const nextScript = nextHtml.match(/<script[^>]+src="([^"]+)"/)?.[1];
+      expect(await (await fetch(new URL(nextScript!, url))).text()).toContain("recovered");
+    } finally {
+      socket?.close();
+      child.kill();
+      await reader.cancel();
+      await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("builds a browser HTML project without a service topology", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-browser-build-"));
+    try {
+      const config = join(root, "forge.json");
+      await Bun.write(config, JSON.stringify({ server: { html: "index.html" } }));
+      await Bun.write(join(root, "index.html"), '<script type="module" src="./main.ts"></script>');
+      await Bun.write(join(root, "main.ts"), 'document.title = "production browser";');
+      expect(await mainAsync(["build", "--config", config])).toBe(0);
+      const html = await Bun.file(join(root, "dist/index.html")).text();
+      const script = html.match(/<script[^>]+src="([^"]+)"/)?.[1];
+      expect(script).toBeDefined();
+      expect(await Bun.file(join(root, "dist", script!)).text()).toContain("production browser");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("serves a native application through forge dev", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-dev-app-"));
+    const config = join(root, "forge.json");
+    await Bun.write(config, JSON.stringify({ server: { entry: "app.ts", port: 0 } }));
+    await Bun.write(
+      join(root, "app.ts"),
+      "export default { fetch: (request: Request) => new Response(new URL(request.url).pathname, { status: 201 }) };",
+    );
+    const child = Bun.spawn([process.execPath, "./bin/forge.ts", "dev", "--config", config], {
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const reader = child.stdout.getReader();
+    try {
+      const { value } = await reader.read();
+      expect(value).toBeDefined();
+      const output = new TextDecoder().decode(value);
+      const url = output.match(/http:\/\/\S+/)?.[0];
+      expect(url).toBeDefined();
+      const response = await fetch(new URL("/app-route", url));
+      expect(response.status).toBe(201);
+      expect(await response.text()).toBe("/app-route");
+    } finally {
+      child.kill();
+      await reader.cancel();
+      await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

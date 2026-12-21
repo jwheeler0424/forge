@@ -171,6 +171,22 @@ export class ForgePluginHost {
     return null;
   }
 
+  async runLoad(id: string): Promise<string | null> {
+    for (const plugin of this.ordered()) {
+      const loaded = await plugin.onLoad?.({ id });
+      if (typeof loaded === "string") return loaded;
+      if (
+        loaded &&
+        typeof loaded === "object" &&
+        "code" in loaded &&
+        typeof loaded.code === "string"
+      ) {
+        return loaded.code;
+      }
+    }
+    return null;
+  }
+
   async runTransform(id: string, code: string): Promise<string> {
     let result = code;
     for (const plugin of this.ordered()) {

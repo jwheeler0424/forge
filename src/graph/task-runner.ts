@@ -53,6 +53,10 @@ export class WorkspaceTaskRunner {
       }
       chain.delete(id);
 
+      if (state.get(id) === "done") return;
+      const active = running.get(id);
+      if (active) return active;
+
       state.set(id, "running");
       const execution = this.runCached(node, executor);
       running.set(id, execution);
@@ -76,7 +80,7 @@ export class WorkspaceTaskRunner {
   }
 
   private async runCached(node: TaskNode, executor: TaskExecutor): Promise<void> {
-    if (node.cache === false) {
+    if (node.persistent || node.cache === false) {
       await executor(node);
       return;
     }

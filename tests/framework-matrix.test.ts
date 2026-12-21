@@ -6,6 +6,7 @@ import { createFrameworkPlugins } from "../src/frameworks/plugins.ts";
 import { detectFrameworks } from "../src/frameworks/detection.ts";
 import { ResourceBudget } from "../src/performance/resource-budget.ts";
 import { FrameworkRouteManifest } from "../src/plugins/route-manifest.ts";
+import { mainAsync } from "../bin/forge.ts";
 
 describe("Framework parity matrix", () => {
   test("registers major framework integrations", () => {
@@ -62,7 +63,17 @@ describe("Framework parity matrix", () => {
       "preact",
       "lit",
     ]) {
-      expect(await Bun.file(`./examples/${name}/forge.config.ts`).exists(), name).toBe(true);
+      const config = `./examples/${name}/forge.config.ts`;
+      expect(await Bun.file(config).exists(), name).toBe(true);
+      const errors: string[] = [];
+      const originalError = console.error;
+      console.error = (message) => errors.push(String(message));
+      try {
+        expect(await mainAsync(["dev", "--config", config]), name).toBe(1);
+      } finally {
+        console.error = originalError;
+      }
+      expect(errors.join("\n"), name).toContain("No application entry for forge dev");
     }
 
     expect(await Bun.file("./examples/nextjs/app/page.tsx").exists()).toBe(true);

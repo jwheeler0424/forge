@@ -27,6 +27,7 @@ import type { ForgeConfig } from "@designersimage/forge";
 export default {
   mode: "development",
   server: {
+    entry: "src/server.ts",
     host: "127.0.0.1",
     port: 3000,
   },
@@ -50,11 +51,19 @@ export default {
 
 ## 3. Start Development
 
+Add the application handler at `src/server.ts`:
+
+```ts
+export default function fetch() {
+  return new Response("Hello from Forge");
+}
+```
+
 ```bash
 forge dev
 ```
 
-The server listens on HTTP/1.1 and exposes WebSocket HMR at `/_hmr`.
+The server serves the application on HTTP/1.1. For projects that need a framework compiler, configure [framework scripts](./CONFIGURATION.md#framework-scripts) instead.
 
 ## 4. Run a Workspace Task
 

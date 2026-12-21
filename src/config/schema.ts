@@ -57,6 +57,20 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     }
   }
 
+  if (input.frameworkScripts !== undefined) {
+    if (!isRecord(input.frameworkScripts)) {
+      fail(file, "frameworkScripts", "expected an object");
+    }
+    for (const [command, script] of Object.entries(input.frameworkScripts)) {
+      if (!["dev", "build", "start"].includes(command)) {
+        fail(file, `frameworkScripts.${command}`, "unknown lifecycle command");
+      }
+      if (typeof script !== "string" || !script.trim() || script.startsWith("-")) {
+        fail(file, `frameworkScripts.${command}`, "expected a package script name");
+      }
+    }
+  }
+
   if (input.tasks !== undefined) {
     if (!isRecord(input.tasks)) {
       fail(file, "tasks", "expected an object");
@@ -81,6 +95,18 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
   if (input.server !== undefined) {
     if (!isRecord(input.server)) {
       fail(file, "server", "expected an object");
+    }
+    if (
+      input.server.html !== undefined &&
+      (typeof input.server.html !== "string" || !input.server.html.trim())
+    ) {
+      fail(file, "server.html", "expected a non-empty path");
+    }
+    if (
+      input.server.entry !== undefined &&
+      (typeof input.server.entry !== "string" || !input.server.entry.trim())
+    ) {
+      fail(file, "server.entry", "expected a non-empty path");
     }
     if (input.server.host !== undefined && typeof input.server.host !== "string") {
       fail(file, "server.host", "expected a string");

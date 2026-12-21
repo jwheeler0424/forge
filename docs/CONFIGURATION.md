@@ -31,8 +31,11 @@ interface ForgeConfig {
   plugins?: unknown[];
   hotSwap?: Partial<HotSwapPolicy>;
   topology?: TopologyConfig;
+  frameworkScripts?: Partial<Record<"dev" | "build" | "start", string>>;
   tasks?: Record<string, WorkspaceTaskConfig>;
   server?: {
+    html?: string;
+    entry?: string;
     host?: string;
     port?: number;
     http2?: boolean;
@@ -51,6 +54,7 @@ Unknown extension keys are allowed, but known fields are validated.
 
 ```ts
 server: {
+  entry: "src/server.ts",
   host: "127.0.0.1",
   port: 3000,
   http2: false,
@@ -58,6 +62,24 @@ server: {
 ```
 
 The current development server uses HTTP/1.1 and WebSocket HMR. Configure `http2` only for future/explicit topology-adapter integration, not as a current guarantee of HTTP/2 dev WebSockets.
+
+`entry` resolves from the project directory and must default-export either a request handler or an object with a `fetch(request)` method. The module must not start its own server. This serves native Bun applications; it does not compile framework source or hot-reload the entry.
+
+For a browser-only app, set `server.html` to its HTML entry instead of `server.entry`. `forge dev` serves plugin-built output from memory and emits rebuild results on `/_hmr`. `forge build` writes browser output to `dist/`. Automatic browser refresh and paired browser/server builds are not wired up yet.
+
+## Framework Scripts
+
+```json
+{
+  "frameworkScripts": {
+    "dev": "app:dev",
+    "build": "app:build",
+    "start": "app:start"
+  }
+}
+```
+
+Each value names an existing script in the app's `package.json`. With that mapping, Forge runs the script from the app directory, forwards command arguments, and returns its exit code. Keep the framework's compiler and configuration in place, and do not point the scripts back to Forge. Map `start` only if the framework provides a standalone start command. See the [framework compatibility matrix](./FRAMEWORK_PARITY.md).
 
 ## Hot Swap
 

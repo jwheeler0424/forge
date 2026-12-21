@@ -40,8 +40,11 @@ export interface ForgeConfig {
   plugins?: unknown[];
   hotSwap?: Partial<HotSwapPolicy>;
   topology?: TopologyConfig;
+  frameworkScripts?: Partial<Record<"dev" | "build" | "start", string>>;
   tasks?: Record<string, WorkspaceTaskConfig>;
   server?: {
+    html?: string;
+    entry?: string;
     host?: string;
     port?: number;
     http2?: boolean;

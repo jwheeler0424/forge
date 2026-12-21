@@ -116,6 +116,7 @@ describe("Release CLI production E2E", () => {
 
     expect(await mainAsync(["build", "--config", join(dir, "forge.json")])).toBe(0);
     expect(await Bun.file(join(dir, "dist", "monolith.ts")).exists()).toBe(true);
+    expect(await Bun.file(join(dir, "dist", "monolith.js")).exists()).toBe(true);
   });
 
   test("graph command reads a real workspace and returns success", async () => {

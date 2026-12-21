@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "bun:test";
 
 import { TopologyCompiler } from "../src/build/topology-compiler.ts";
@@ -11,7 +12,13 @@ describe("Step 0.4.0 runnable topology", () => {
   test("emits a runnable monolith entrypoint", async () => {
     const root = join(tmpdir(), `forge-monolith-${crypto.randomUUID()}`);
     await Bun.write(`${root}/services/web.ts`, `export default () => new Response("web")`);
-    await Bun.write(`${root}/services/api.ts`, `export default () => new Response("api")`);
+    await Bun.write(
+      `${root}/services/api.ts`,
+      `export default {
+      prefix: "api",
+      async fetch(request) { return new Response(this.prefix + ":" + await request.text(), { status: 201 }); },
+    };`,
+    );
 
     const compiler = new TopologyCompiler(root);
     await compiler.emit({
@@ -33,12 +40,18 @@ describe("Step 0.4.0 runnable topology", () => {
       },
     });
 
-    const monolith = await Bun.file(`${root}/dist/monolith.ts`).text();
-    expect(monolith).toContain("Bun.serve");
-    expect(monolith).toContain("/web");
-    expect(monolith).toContain("/api");
-
-    await rm(root, { recursive: true, force: true });
+    try {
+      const { default: app } = await import(pathToFileURL(join(root, "dist/monolith.ts")).href);
+      const response = await app.fetch(
+        new Request("http://localhost/api/items", { method: "POST", body: "item" }),
+      );
+      expect(response.status).toBe(201);
+      expect(await response.text()).toBe("api:item");
+      expect(await (await app.fetch(new Request("http://localhost/web"))).text()).toBe("web");
+      expect((await app.fetch(new Request("http://localhost/apix"))).status).toBe(404);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("emits runnable microservice entries and transport adapters", async () => {
@@ -62,6 +75,8 @@ describe("Step 0.4.0 runnable topology", () => {
 
     expect(await Bun.file(`${root}/dist/api/entry.ts`).exists()).toBe(true);
     expect(await Bun.file(`${root}/dist/topology.manifest.json`).exists()).toBe(true);
+    const { default: app } = await import(pathToFileURL(join(root, "dist/api/entry.ts")).href);
+    expect(await (await app.fetch(new Request("http://localhost/"))).text()).toBe("api");
 
     const transport = new TransportAdapters();
     expect(transport.describe("http2")).toContain("HTTP/2");

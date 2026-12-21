@@ -36,6 +36,8 @@ export default {
 } satisfies ForgePlugin;
 ```
 
+Import the plugin in your Forge config and add it to `plugins`. For a native topology build, `forge build` runs `onResolve`, `onLoad`, and `onTransform` through Forge's plugin host. A resolved virtual module must have a loader; that loader currently returns JavaScript as a string or `{ code }`. On-disk transforms currently cover JavaScript and TypeScript files, including JSX and TSX. This bridge does not wire dev/HMR, config hooks, or bundle lifecycle hooks into the CLI.
+
 ## Vite-Compatible Plugin
 
 ```ts

@@ -88,8 +88,10 @@ bunx forge --version
 
 ## Quick Start
 
+Configure a [native application entry](./docs/QUICKSTART.md) or [framework scripts](./docs/CONFIGURATION.md#framework-scripts) before starting development.
+
 ```bash
-# Start the development server and HMR watcher
+# Serve the configured application
 forge dev
 
 # Run a task across workspace dependencies
@@ -238,7 +240,7 @@ forge/
 ├── bin/forge.ts              # Public CLI entrypoint
 ├── src/                      # Config, plugins, graph, dev, build, framework, and migration APIs
 ├── tests/                    # Unit, edge, framework, Vite/Turborepo, and release E2E suites
-├── examples/                 # 19 runnable framework fixture packages
+├── examples/                 # 19 framework integration fixtures
 ├── docs/                     # Architecture, migration, benchmark, and support documentation
 ├── package.json              # 0 runtime dependencies; optional TypeScript peer
 └── bunfig.toml               # Bun test configuration
@@ -248,7 +250,7 @@ forge/
 
 ## Framework Examples
 
-Runnable and fixture examples cover Vite React, TanStack Router/Start, React Router, Waku, Next.js RSC, Vue/Nuxt, Svelte/SvelteKit, Solid/SolidStart, Astro, Remix, Angular, Qwik/Qwik City, Preact, and Lit under [examples/README.md](./examples/README.md).
+The [examples](./examples/README.md) are integration fixtures, not proof that Forge compiles full applications. Use [framework scripts](./docs/CONFIGURATION.md#framework-scripts) to keep running your framework's compiler through Forge, or configure `server.entry` to serve a native Bun fetch handler.
 
 See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
 

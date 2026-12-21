@@ -41,19 +41,13 @@ forge -h
 
 ## `forge dev`
 
-Starts an HTTP/1.1 Bun server with WebSocket HMR.
+Runs `frameworkScripts.dev` when set. Otherwise, serves a native Fetch handler configured with `server.entry` or browser output built from `server.html` over HTTP/1.1. Without an entry, the command exits with an error instead of serving a placeholder page.
 
-It watches the project root and:
-
-- Coalesces file changes
-- Invalidates module graph state
-- Verifies client/server boundaries
-- Applies hot-swap or restart policy
-- Broadcasts HMR payloads
+The native server exposes `/_hmr` for WebSocket connections. Browser builds publish update or error events after edits and retain the last successful output if a rebuild fails. Forge does not yet inject a browser refresh client or reload native Fetch entry modules. A delegated framework dev server manages its own HMR.
 
 ## `forge build`
 
-Builds every configured topology service entrypoint and emits topology output.
+Runs `frameworkScripts.build` when set. Otherwise, bundles a browser-only `server.html` entry or builds the configured topology service entrypoints and emits topology output.
 
 ```bash
 forge build
@@ -68,7 +62,7 @@ No build entrypoints found in topology configuration
 
 ## `forge start`
 
-Starts `dist/monolith.js` or `dist/index.js`, whichever exists first.
+Runs `frameworkScripts.start` when set. Otherwise, starts `dist/monolith.js` or `dist/index.js`, whichever exists first.
 
 ```bash
 forge start
@@ -86,6 +80,7 @@ Behavior:
 
 - Discovers root workspaces
 - Reads package scripts
+- Skips packages without the requested script while preserving order through their dependencies
 - Executes task dependencies in topological order
 - Runs package scripts in package directories
 - Uses content-addressed cache for cacheable tasks

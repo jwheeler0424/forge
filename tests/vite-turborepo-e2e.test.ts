@@ -144,7 +144,7 @@ describe("Vite compatibility edge coverage", () => {
     expect(response.status).toBe(403);
 
     const http = await fetch(started.url);
-    expect(http.status).toBe(200);
+    expect(http.status).toBe(404);
     await server.stop();
   });
 });
@@ -225,15 +225,39 @@ describe("Turborepo compatibility edge coverage", () => {
     });
     let executions = 0;
 
-    await runner.run([{ name: "web", task: "dev", persistent: true, cache: false }], async () => {
+    await runner.run([{ name: "web", task: "dev", persistent: true }], async () => {
       executions += 1;
     });
 
-    await runner.run([{ name: "web", task: "dev", persistent: true, cache: false }], async () => {
+    await runner.run([{ name: "web", task: "dev", persistent: true }], async () => {
       executions += 1;
     });
 
     expect(executions).toBe(2);
+  });
+
+  test("parallel branches execute a shared task only once after its prerequisite", async () => {
+    const dir = await tempDir("shared-task");
+    const runner = new WorkspaceTaskRunner({
+      root: dir,
+      cache: new ContentCache(`${dir}/cache`),
+      parallelism: 2,
+    });
+    const executed: string[] = [];
+    await runner.run(
+      [
+        { name: "web", task: "build", dependsOn: ["shared:build"], cache: false },
+        { name: "api", task: "build", dependsOn: ["shared:build"], cache: false },
+        { name: "shared", task: "build", dependsOn: ["types:build"], cache: false },
+        { name: "types", task: "build", cache: false },
+      ],
+      async (node) => {
+        if (node.name === "types") await Bun.sleep(5);
+        executed.push(node.name);
+      },
+    );
+    expect(executed.slice(0, 2)).toEqual(["types", "shared"]);
+    expect(executed.slice(2).sort()).toEqual(["api", "web"]);
   });
 
   test("bounded parallelism executes independent tasks without exceeding the limit", async () => {
@@ -278,7 +302,7 @@ describe("Turborepo compatibility edge coverage", () => {
       },
     });
 
-    expect(await Bun.file(`${dir}/dist/monolith.ts`).text()).toContain("Bun.serve");
+    expect(await Bun.file(`${dir}/dist/monolith.ts`).text()).toContain("export default");
 
     await compiler.emit({
       mode: "microservices",
