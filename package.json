@@ -2,6 +2,14 @@
   "name": "@designersimage/forge",
   "version": "0.7.0",
   "description": "A Bun-native build system, development server, workspace task runner, and topology compiler.",
+  "homepage": "https://github.com/jwheeler0424/forge#readme",
+  "bugs": {
+    "url": "https://github.com/jwheeler0424/forge/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jwheeler0424/forge.git"
+  },
   "bin": {
     "forge": "./bin/forge.ts"
   },
@@ -38,5 +46,6 @@
   },
   "engines": {
     "bun": ">=1.5.0"
-  }
+  },
+  "packageManager": "bun@1.5.0"
 }

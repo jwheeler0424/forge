@@ -16,8 +16,29 @@ Forge uses Bun `>= 1.5` APIs and has no runtime dependencies. TypeScript `>= 7.1
 
 ## Install
 
+### From GitHub with bunx
+
+```bash
+bunx github:jwheeler0424/forge --version
+bunx github:jwheeler0424/forge migrate --from turborepo --output forge.config.json
+bunx github:jwheeler0424/forge dev
+```
+
+Pin a branch, tag, or commit when reproducibility matters:
+
+```bash
+bunx github:jwheeler0424/forge#main --version
+bunx github:jwheeler0424/forge#v0.7.0 --version
+bunx github:jwheeler0424/forge#<commit-sha> --version
+```
+
+GitHub installation runs the package's `forge` executable directly from the repository. A GitHub release or published npm package is not required for these commands.
+
+### Published npm package
+
 ```bash
 bun add @designersimage/forge
+bunx forge --version
 ```
 
 ## Quick Start
