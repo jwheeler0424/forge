@@ -9,6 +9,7 @@ export interface TaskNode {
   cache?: boolean;
   persistent?: boolean;
   env?: Record<string, string | undefined>;
+  root?: string;
 }
 
 export interface WorkspaceTaskRunnerOptions {
@@ -80,25 +81,71 @@ export class WorkspaceTaskRunner {
       return;
     }
 
+    const packageRoot = node.root ?? this.options.root;
+    const inputPaths = await this.resolveInputs(packageRoot, node.inputs);
     const key = await this.options.cache.computeKey({
       task: `${node.name}:${node.task}`,
-      inputs: node.inputs ?? [node.name, node.task],
+      inputs: inputPaths,
       env: node.env,
       toolVersion: Bun.version,
     });
 
     const cached = await this.options.cache.restore(key);
-    if (cached) return;
+    if (cached) {
+      for (const [path, content] of Object.entries(cached)) {
+        await Bun.write(`${packageRoot}/${path}`, content);
+      }
+      return;
+    }
 
     await executor(node);
 
     const files: Record<string, string> = {};
     for (const output of node.outputs ?? []) {
       const glob = new Bun.Glob(output);
-      for await (const file of glob.scan({ cwd: this.options.root, onlyFiles: true })) {
-        files[file.replaceAll("\\", "/")] = await Bun.file(`${this.options.root}/${file}`).text();
+      for await (const file of glob.scan({ cwd: packageRoot, onlyFiles: true })) {
+        files[file.replaceAll("\\", "/")] = await Bun.file(`${packageRoot}/${file}`).text();
       }
     }
     await this.options.cache.save(key, files);
+  }
+
+  private async resolveInputs(root: string, patterns?: readonly string[]): Promise<string[]> {
+    try {
+      if (!patterns || patterns.length === 0) {
+        const paths: string[] = [];
+        for (const pattern of [
+          "package.json",
+          "src/**",
+          "app/**",
+          "pages/**",
+          "bunfig.toml",
+          "forge.config.*",
+        ]) {
+          const glob = new Bun.Glob(pattern);
+          for await (const file of glob.scan({ cwd: root, onlyFiles: true })) {
+            paths.push(`${root}/${file}`.replaceAll("\\", "/"));
+          }
+        }
+        return [...new Set(paths)].sort();
+      }
+
+      const paths: string[] = [];
+      for (const pattern of patterns) {
+        const absolute = pattern.startsWith("/") || /^[A-Za-z]:[\\/]/.test(pattern);
+        if (absolute) {
+          paths.push(pattern);
+          continue;
+        }
+        const glob = new Bun.Glob(pattern);
+        for await (const file of glob.scan({ cwd: root, onlyFiles: true })) {
+          paths.push(`${root}/${file}`.replaceAll("\\", "/"));
+        }
+      }
+      return [...new Set(paths)].sort();
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("ENOENT")) return [];
+      throw error;
+    }
   }
 }

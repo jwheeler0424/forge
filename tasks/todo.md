@@ -23,6 +23,12 @@ Source roadmap: docs/IMPLEMENTATION_STEPS.md
 ## Step 0.6.0: Hardening (complete)
 - [x] Add benchmark, migration, fuzzing, CI matrix, package smoke tests, and docs gates.
 
+## Step 0.7.0: Framework Matrix and Examples (complete)
+- [x] Register 19 framework integrations.
+- [x] Add framework example package/config/source fixtures.
+- [x] Add RSC directive, Server Action, and server/client import analysis.
+- [x] Add 10,000-route heap-budget coverage.
+
 ## Step 1.0.0: Release
 - [ ] Run final release gate and update package version.
 

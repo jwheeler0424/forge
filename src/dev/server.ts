@@ -58,11 +58,19 @@ export class ForgeDevServer {
       },
     });
 
-    this.watcher = watch(root, { recursive: true }, async (_event, filename) => {
+    let pendingFiles = new Set<string>();
+    let watchTimer: ReturnType<typeof setTimeout> | undefined;
+
+    this.watcher = watch(root, { recursive: true }, (_event, filename) => {
       if (!filename) return;
-      const changed = [filename.replaceAll("\\", "/")];
-      const payload = await this.options.onChange?.(changed);
-      if (payload) this.hmr.broadcast(payload);
+      pendingFiles.add(filename.replaceAll("\\", "/"));
+      if (watchTimer) clearTimeout(watchTimer);
+      watchTimer = setTimeout(async () => {
+        const changed = [...pendingFiles];
+        pendingFiles = new Set<string>();
+        const payload = await this.options.onChange?.(changed);
+        if (payload) this.hmr.broadcast(payload);
+      }, 25);
     });
 
     return this.server;

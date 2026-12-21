@@ -1,4 +1,4 @@
-export const FORGE_VERSION = "0.6.0";
+export const FORGE_VERSION = "0.7.0";
 
 export { createForgeContext } from "./core/context.ts";
 export type { ForgeContext, ForgeContextOptions } from "./core/context.ts";
@@ -36,6 +36,12 @@ export { StandaloneDeployAdapter } from "./adapters/deploy/standalone.ts";
 export { TransportAdapters } from "./adapters/transport.ts";
 export type { ForgeTransport } from "./adapters/transport.ts";
 export { RscPrimitive } from "./plugins/rsc.ts";
+export { FrameworkRegistry } from "./frameworks/registry.ts";
+export type { FrameworkDescriptor } from "./frameworks/registry.ts";
+export { detectFrameworks } from "./frameworks/detection.ts";
+export { createFrameworkPlugin, createFrameworkPlugins } from "./frameworks/plugins.ts";
+export { ResourceBudget } from "./performance/resource-budget.ts";
+export type { ResourceSnapshot } from "./performance/resource-budget.ts";
 export { FrameworkRouteManifest } from "./plugins/route-manifest.ts";
 export { convertViteConfig } from "./migration/vite.ts";
 export type { ViteMigrationInput } from "./migration/vite.ts";

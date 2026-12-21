@@ -170,6 +170,12 @@ forge/                        # Published @designersimage/forge package
 
 ---
 
+## Framework Examples
+
+Runnable and fixture examples cover Vite React, TanStack Router/Start, React Router, Waku, Next.js RSC, Vue/Nuxt, Svelte/SvelteKit, Solid/SolidStart, Astro, Remix, Angular, Qwik/Qwik City, Preact, and Lit under [examples](./examples).
+
+See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
+
 ## Documentation
 
 - [ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System boundaries, TypeScript interfaces, dev-server state machine, plugin matrix, and v2 remote cache protocol.

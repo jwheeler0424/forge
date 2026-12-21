@@ -1,0 +1,14 @@
+{
+  "name": "forge-example-remix",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@remix-run/dev": "*",
+    "@remix-run/react": "*",
+    "react": "*",
+    "react-dom": "*"
+  }
+}

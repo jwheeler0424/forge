@@ -1,6 +1,6 @@
 {
   "name": "@designersimage/forge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A Bun-native build system, development server, workspace task runner, and topology compiler.",
   "bin": {
     "forge": "./bin/forge.ts"
@@ -20,6 +20,9 @@
     "build": "bun build ./bin/forge.ts --outdir ./dist --target bun",
     "check": "bun --check",
     "test": "bun test --check",
+    "test:unit": "bun test --check ./tests",
+    "test:e2e": "bun test --check ./tests/vite-turborepo-e2e.test.ts ./tests/framework-matrix.test.ts ./tests/release-e2e.test.ts",
+    "test:all": "bun test --check ./tests",
     "forge": "bun run ./bin/forge.ts"
   },
   "devDependencies": {

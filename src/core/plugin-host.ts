@@ -1,4 +1,5 @@
 import type { ForgeConfig } from "../config/types.ts";
+import { mergeForgeConfigs } from "../config/merger.ts";
 import type {
   ConfigEnv,
   ForgePlugin,
@@ -67,6 +68,25 @@ export class ForgePluginHost {
         onResolve: async (args) => {
           const nativeResult = await native.onResolve?.(args);
           return nativeResult ?? vite.onResolve?.(args) ?? null;
+        },
+        onLoad: async (args) => {
+          const nativeResult = await native.onLoad?.(args);
+          if (nativeResult) return nativeResult;
+          return vite.onLoad?.(args) ?? null;
+        },
+        onTransform: async (args) => {
+          const nativeResult = await native.onTransform?.(args);
+          const nativeCode =
+            nativeResult && typeof nativeResult === "object" && "code" in nativeResult
+              ? String(nativeResult.code)
+              : typeof nativeResult === "string"
+                ? nativeResult
+                : args.code;
+          const viteResult = await vite.onTransform?.({ id: args.id, code: nativeCode });
+          if (viteResult && typeof viteResult === "object" && "code" in viteResult)
+            return viteResult;
+          if (typeof viteResult === "string") return viteResult;
+          return nativeResult ?? null;
         },
       };
     } else if (hasNative) {
@@ -138,7 +158,7 @@ export class ForgePluginHost {
     let result = config;
     for (const plugin of this.ordered()) {
       const next = await plugin.onConfig?.(result, env);
-      if (next) result = next;
+      if (next) result = mergeForgeConfigs(result, next);
     }
     return result;
   }

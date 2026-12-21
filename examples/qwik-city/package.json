@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-qwik-city",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@builder.io/qwik": "*",
+    "@builder.io/qwik-city": "*",
+    "vite": "*"
+  }
+}

@@ -8,6 +8,7 @@
 - `0.4.x`: runnable topology and deployment artifacts
 - `0.5.x`: framework depth and RSC integration
 - `0.6.x`: release hardening and benchmark baselines
+- `0.7.x`: full framework matrix and example fixtures
 - `1.0.0`: verified public release
 
 ## Step 0.2.0: Correctness and CLI (complete)
@@ -135,7 +136,7 @@
 
 ### Release Gate
 
-- All 0.2.0–0.6.0 acceptance criteria pass.
+- All 0.2.0–0.7.0 acceptance criteria pass.
 - No documented placeholder behavior remains in CLI or framework/plugin entrypoints.
 - Every implementation-plan checkbox has a matching executable test or integration fixture.
 - README, architecture, quickstart, and plugin docs match the shipped API.

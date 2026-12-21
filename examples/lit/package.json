@@ -1,0 +1,12 @@
+{
+  "name": "forge-example-lit",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "lit": "*",
+    "vite": "*"
+  }
+}

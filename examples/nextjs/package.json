@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-nextjs",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "next": "*",
+    "react": "*",
+    "react-dom": "*"
+  }
+}

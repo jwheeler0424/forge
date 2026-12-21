@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-tanstack-router",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "*",
+    "react": "*",
+    "react-dom": "*"
+  }
+}

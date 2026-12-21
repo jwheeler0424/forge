@@ -173,6 +173,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               )
               .map((dependency) => `${dependency}:${task}`),
             cache: config.tasks?.[task]?.cache !== false,
+            root: pkg.root,
             inputs: config.tasks?.[task]?.inputs,
             outputs: config.tasks?.[task]?.outputs,
           });

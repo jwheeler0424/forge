@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-solid-start",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@solidjs/start": "*",
+    "solid-js": "*",
+    "vite": "*"
+  }
+}

@@ -45,10 +45,10 @@ describe("Step 0.6.0 hardening and migration", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("package metadata identifies 0.6.0 and remains dependency-free at runtime", async () => {
+  test("package metadata remains dependency-free at runtime", async () => {
     const packageJson = await Bun.file("./package.json").json();
     expect(packageJson.name).toBe("@designersimage/forge");
-    expect(packageJson.version).toBe("0.6.0");
+    expect(packageJson.version).toBe("0.7.0");
     expect(packageJson.dependencies).toBeUndefined();
   });
 });
