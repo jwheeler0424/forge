@@ -1,43 +1,60 @@
-# Forge (`forge`)
+# Forge (`@designersimage/forge`)
 
-A zero-runtime-dependency build system, dev server, workspace task runner, and topology compiler built on **Bun v1.5+** with optional **TypeScript >= 7.1** snapshot/AST integration.
+Forge is a Bun-native build system, development server, workspace task runner, topology compiler, and deployment tool. Version `0.7.0` combines Vite-style development, Turborepo-style task orchestration, framework-aware boundaries, hot swapping, and monolith/microservice artifact generation in one package.
 
-Forge unifies four core capabilities into a single developer experience:
-- **Vite-like dev/build pipeline** with a clean Bun-native plugin API and **auto-detected Vite hook compatibility**.
-- **Turborepo-parity workspace DAG** with local content-addressed caching (v1) and a reserved remote-cache protocol (v2).
-- **Smart dev-server hot-swapping vs. full restarts**, inferred from import-graph reachability to stateful singletons and plugin-declared client/server boundaries.
-- **Single-graph topology switching** between a `monolith` build and `microservices` outputs, with configurable JS bundles, `bun compile --aot` binaries, and Docker/standalone deployment adapters.
+Forge uses Bun `>= 1.5` APIs and has no runtime dependencies. TypeScript `>= 7.1` is an optional peer for snapshot/AST integration.
 
----
+## Package Contract
 
-## Requirements & Package Contract
+- CLI binary: `forge`
+- Commands: `dev`, `build`, `start`, `run`, `check`, `graph`, `migrate`
+- Native plugin hooks plus auto-detected Vite-compatible hooks
+- HTTP/1.1 development with WebSocket HMR and hot-swap/restart decisions
+- Workspace DAG scheduling with content-addressed task caching
+- Monolith and microservice topology compilation
+- Docker, standalone, bundle, declaration, and AOT artifact adapters
 
-- **Runtime:** Bun `>= 1.5` (zero entries in `dependencies`; built-in APIs only).
-- **TypeScript peer:** Optional `peerDependencies` entry for `typescript >= 7.1` to enable `typescript/sync`, `typescript/async`, `typescript/fs`, and `typescript/ast` bridges alongside `bun check`.
-- **CLI binary:** `forge` (`dev`, `build`, `start`, `run`, `check`, `graph`).
+## Install
 
----
+```bash
+bun add @designersimage/forge
+```
 
 ## Quick Start
 
 ```bash
-# Start the HTTP/1.1 dev server with HMR hot-swap / restart
+# Start the development server and HMR watcher
 forge dev
 
-# Execute workspace DAG tasks with local content-addressed cache
+# Run a task across workspace dependencies
 forge run build
 
-# Run production build across the active topology (monolith or microservices)
+# Build the configured topology
 forge build
 
-# Type & client/server boundary verification
+# Run the built entrypoint
+forge start
+
+# Type-check and verify client/server boundaries
 forge check
 
-# Inspect workspace and module dependency graph
+# Inspect the workspace graph
 forge graph
 
-# Run built output
-forge start
+# Convert existing configuration
+forge migrate --from vite --output forge.config.json
+forge migrate --from turborepo --output forge.config.json
+```
+
+The package scripts are:
+
+```bash
+bun run test
+bun run test:unit
+bun run test:e2e
+bun run test:all
+bun run build
+bun run check
 ```
 
 ---
@@ -61,7 +78,7 @@ export default {
   server: {
     host: "127.0.0.1",
     port: 3000,
-    http2: true,
+    http2: false,
   },
   hotSwap: {
     inferFromGraph: true,
@@ -114,16 +131,15 @@ Forge core is framework-agnostic. Plugins can author against Forge's **native Bu
 
 The plugin host inspects own property keys automatically—no wrapper function is required—and routes Vite hooks through the compatibility adapter with deterministic `pre` → `normal` → `post` phase ordering.
 
-### First-Party Framework Plugins (v1 Targets)
+## Framework Matrix
 
-| Plugin                | Auto-Detection Signals                                   | Core Scope                                                                       |
-| :-------------------- | :------------------------------------------------------- | :------------------------------------------------------------------------------- |
-| **`rsc`**             | Shared internal primitive                                | Flight serialization, React 19 streaming HTML, directive AST boundary checks     |
-| **`tanstack-router`** | `@tanstack/react-router`, `tsr.config.*`, route tree dir | Virtual route tree generation, code-splitting, loader HMR                        |
-| **`tanstack-start`**  | `@tanstack/react-start`, `app.config.*`, `start` entry   | SSR streaming, server functions (`createServerFn`), client/server boundary guard |
-| **`react-router`**    | `react-router.config.*`, `@react-router/dev`             | Framework-mode routes, loaders/actions, SSR streaming, route hot-swap            |
-| **`waku`**            | `waku.config.*`, `waku`                                  | RSC entry generation, `'use client'`/`'use server'` split, flight streaming      |
-| **`nextjs`**          | `next.config.{js,mjs,ts}`, `app/` or `pages/` dir        | Full App Router, RSC, Server Actions, API routes, middleware, SSR streaming      |
+Forge registers framework integrations for Vite, TanStack Router, TanStack Start, React Router, Waku, Next.js, Vue, Nuxt, Svelte, SvelteKit, Solid, SolidStart, Astro, Remix, Angular, Qwik, Qwik City, Preact, and Lit.
+
+The shared RSC primitive inspects directive placement, server actions, and server/client imports. Framework plugins consume one route-manifest abstraction and expose native virtual-entry hooks.
+
+See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for the support matrix and boundaries.
+
+Universal third-party plugin compatibility remains a future expansion area. The current compatibility layer covers documented Vite hook surfaces and the registered framework set.
 
 ---
 
@@ -152,20 +168,14 @@ On every file change, Forge invalidates the bidirectional module graph, verifies
 ## Project Layout
 
 ```text
-forge/                        # Published @designersimage/forge package
-├── package.json              # 0 runtime deps; optional peer: typescript >= 7.1
-├── bin/forge.ts              # CLI entrypoint
-├── src/
-│   ├── config/               # Discovery, zero-dep JSONC/TOML parsers, merger, validator
-│   ├── core/                 # Context, TS 7.1 bridge, plugin host, Vite adapter, boundary guard
-│   ├── graph/                # Module graph, singleton analyzer, workspace DAG
-│   ├── dev/                  # HTTP/2 dev server, HMR hub, hot-swap registry, restarter
-│   ├── build/                # Bun.build orchestrator, topology compiler, artifacts, cache
-│   ├── adapters/deploy/      # Docker & standalone AOT deployment adapters
-│   └── plugins/              # First-party framework & router plugins
-├── tests/                    # Package unit and integration tests
-├── docs/                     # Architecture and implementation documentation
-└── skills/                   # Repository-local agent skills
+forge/
+├── bin/forge.ts              # Public CLI entrypoint
+├── src/                      # Config, plugins, graph, dev, build, framework, and migration APIs
+├── tests/                    # Unit, edge, framework, Vite/Turborepo, and release E2E suites
+├── examples/                 # 19 runnable framework fixture packages
+├── docs/                     # Architecture, migration, benchmark, and support documentation
+├── package.json              # 0 runtime dependencies; optional TypeScript peer
+└── bunfig.toml               # Bun test configuration
 ```
 
 ---
@@ -178,5 +188,10 @@ See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and
 
 ## Documentation
 
-- [ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System boundaries, TypeScript interfaces, dev-server state machine, plugin matrix, and v2 remote cache protocol.
-- [IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md) — Checkbox-tracked v1 implementation plan (Phases 0–6) and exit test gates.
+- [ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System boundaries and package architecture.
+- [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) — Framework support matrix and RSC boundaries.
+- [QUICKSTART.md](./docs/QUICKSTART.md) — Install, configure, and run Forge.
+- [PLUGIN_AUTHORING.md](./docs/PLUGIN_AUTHORING.md) — Native and Vite-compatible plugin authoring.
+- [MIGRATION.md](./docs/MIGRATION.md) — Vite and Turborepo migration commands and compatibility.
+- [TEST_COVERAGE.md](./docs/TEST_COVERAGE.md) — Unit, edge, and E2E coverage.
+- [BENCHMARKS.md](./docs/BENCHMARKS.md) — Benchmark recorder and reporting rules.
