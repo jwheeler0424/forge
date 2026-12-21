@@ -3,13 +3,13 @@
 **Package:** `forge` (CLI: `forge`)
 **Runtime:** Bun v1.5+ (zero runtime `dependencies`; built-ins only)
 **Compiler Peer:** `typescript` >= 7.1 (optional `peerDependency` for `typescript/*` snapshot APIs)
-**Status:** Single Source of Truth (v1.0 Architecture)
+**Status:** Architecture reference for the v0.7 compatibility implementation; v1.0 release remains gated by full runtime integration.
 
 ---
 
 ## 1. Design Principles & Hard Constraints
 
-1. **Zero Runtime Dependencies:** Core package `package.json` contains **zero** `dependencies`. All bundling, HTTP/2 serving, hashing, compression, watching, AST inspection, SQLite caching, and AOT compilation use Bun v1.5 native APIs. `typescript >= 7.1` is an optional `peerDependency` accessed dynamically via `typescript/sync`, `typescript/async`, `typescript/fs`, and `typescript/ast`.
+1. **Zero Runtime Dependencies:** Core package `package.json` contains **zero** `dependencies`. All bundling, HTTP serving, hashing, compression, watching, AST inspection, SQLite caching, and AOT compilation use Bun v1.5 native APIs. `typescript >= 7.1` is an optional `peerDependency` accessed dynamically via `typescript/sync`, `typescript/async`, `typescript/fs`, and `typescript/ast`.
 2. **Plugin-First Framework Architecture:** Forge core knows **nothing** about TanStack, React Router, Waku, or Next.js. Every framework and router is a plugin that auto-detects its own config/file conventions, declares client/server boundaries, registers virtual modules, and provides SSR/RSC/Server-Action runtime hooks.
 3. **Dual Hook Surface (Auto-Detected):** Plugins expose either Forge's clean **Bun-native hooks** or familiar **Vite-compatible hooks** (`resolveId`, `load`, `transform`, `configureServer`, `handleHotUpdate`, etc.). The plugin loader auto-detects hook signatures per plugin and adapts Vite hooks automatically with zero user boilerplate.
 4. **Inferred Hot-Swap vs. Full-Restart Safety:** In dev mode, Forge uses import-graph reachability from stateful singletons (overridable in config and annotated by framework plugins) to decide whether a file edit can be **hot-swapped in place** via a versioned handler registry or requires a **full server restart**.
@@ -44,7 +44,7 @@ forge/                              # Published package root
 │   │   ├── singleton-analyzer.ts   # Reachability analysis for hot-swap vs. restart
 │   │   └── workspace-dag.ts        # Monorepo package discovery & topological scheduler
 │   ├── dev/
-│   │   ├── server.ts               # Bun.serve() HTTP/2 dev server + middleware pipeline
+│   │   ├── server.ts               # Bun.serve() HTTP/1.1 dev server + WebSocket HMR
 │   │   ├── hmr-hub.ts              # WebSocket HMR hub (client updates + error overlay)
 │   │   ├── hot-swap.ts             # Versioned handler/route/middleware registry
 │   │   └── restarter.ts            # Graceful worker/process restart orchestrator
@@ -57,6 +57,10 @@ forge/                              # Published package root
 │   │   └── deploy/
 │   │       ├── docker.ts           # Dockerfile + compose / multi-stage emit adapter
 │   │       └── standalone.ts       # Standalone AOT / tarball deployment adapter
+│   ├── frameworks/                 # Framework registry, detection, and plugin factory
+│   ├── migration/                  # Vite and Turborepo config converters
+│   ├── performance/                # Resource-budget utilities
+│   ├── benchmarks/                 # Benchmark recorder
 │   └── plugins/                    # First-party framework plugins (auto-detecting)
 │       ├── tanstack-router.ts
 │       ├── tanstack-start.ts

@@ -1,40 +1,129 @@
-# Forge Plugin Authoring
+# Plugin Authoring
 
-A Forge plugin can expose native `on*` hooks or Vite-compatible hooks. Mixed plugins are supported.
+A plugin can expose native `on*` hooks, Vite-compatible hooks, or both.
 
-## Native plugin
+## Native Plugin
 
 ```ts
+import type { ForgePlugin } from "@designersimage/forge";
+
 export default {
   name: "example",
   enforce: "pre",
+  async detect({ root }) {
+    return await Bun.file(`${root}/example.config.ts`).exists();
+  },
+  boundaries() {
+    return {
+      clientOnly: ["use client", "*.client.*"],
+      serverOnly: ["use server", "*.server.*"],
+      restartOnChange: ["*.server.*"],
+      hotSwapSafe: ["src/routes/**", "*.tsx"],
+    };
+  },
   onResolve(args) {
     if (args.id === "virtual:example") {
       return { id: "\0virtual:example" };
     }
     return null;
   },
-  boundaries() {
-    return {
-      clientOnly: ["use client", "*.client.*"],
-      serverOnly: ["use server", "*.server.*"],
-    };
+  onLoad(args) {
+    if (args.id === "\0virtual:example") {
+      return { code: "export const example = true" };
+    }
+    return null;
   },
-};
+} satisfies ForgePlugin;
 ```
 
-## Vite-compatible plugin
+## Vite-Compatible Plugin
 
 ```ts
 export default {
   name: "vite-example",
+  enforce: "normal",
+  config(config, env) {
+    return { ...config, mode: env.mode };
+  },
   resolveId(id) {
     return id === "virtual:example" ? "\0virtual:example" : null;
   },
+  load(id) {
+    return id === "\0virtual:example" ? "export const example = true" : null;
+  },
   transform(code, id) {
-    return id.endsWith(".tsx") ? code : null;
+    return id.endsWith(".tsx") ? { code } : null;
+  },
+  handleHotUpdate(ctx) {
+    return ctx.file.endsWith(".css") ? "hot-swap" : "restart";
   },
 };
 ```
 
-The plugin host detects hooks by own property keys and orders plugins `pre`, `normal`, then `post`.
+## Phase Ordering
+
+Plugins execute in:
+
+```text
+pre -> normal -> post
+```
+
+Within a mixed plugin, native and Vite behavior is normalized in `ForgePluginHost`.
+
+## Native and Vite Hook Mapping
+
+| Vite                 | Forge                  |
+| -------------------- | ---------------------- |
+| `config`             | `onConfig`             |
+| `configResolved`     | `onConfigResolved`     |
+| `resolveId`          | `onResolve`            |
+| `load`               | `onLoad`               |
+| `transform`          | `onTransform`          |
+| `configureServer`    | `onDevServer`          |
+| `handleHotUpdate`    | `onHotUpdate`          |
+| `buildStart`         | `onBuildStart`         |
+| `generateBundle`     | `onGenerateBundle`     |
+| `writeBundle`        | `onWriteBundle`        |
+| `transformIndexHtml` | `onTransformIndexHtml` |
+
+## Boundaries
+
+```ts
+boundaries() {
+  return {
+    clientOnly: ["use client", "*.client.*"],
+    serverOnly: ["use server", "*.server.*"],
+    restartOnChange: ["*.server.*", "next.config.*"],
+    hotSwapSafe: ["src/routes/**"],
+  };
+}
+```
+
+## RSC Plugins
+
+Use `RscPrimitive` for shared directive and Server Action analysis:
+
+```ts
+import { RscPrimitive } from "@designersimage/forge";
+
+const rsc = new RscPrimitive();
+const analysis = rsc.analyzeSource("app/page.tsx", sourceCode);
+
+console.log(analysis.boundary);
+console.log(analysis.serverActions);
+console.log(analysis.serverImports);
+console.log(analysis.clientImports);
+```
+
+## Plugin Validation
+
+Test plugins for:
+
+- Detection in a real project root
+- Hook phase ordering
+- Resolve/load/transform behavior
+- Mixed native/Vite behavior
+- Boundary violations
+- HMR update/restart action
+- Build hooks
+- Virtual module output

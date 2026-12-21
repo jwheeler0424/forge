@@ -96,6 +96,11 @@
       "source": "./skills",
       "sourceType": "local"
     },
+    "forge": {
+      "skillPath": "skills/forge/SKILL.md",
+      "source": "./skills",
+      "sourceType": "local"
+    },
     "constraint-driven-development": {
       "commit": "6d9652ef3c1d10676d2bd61284e66c86cd3c6b41",
       "computedHash": "c8e379a9fbcde02f2efa24c15fe535814ca41032e370e6c362f3e03bc7573c68",

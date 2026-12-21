@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { ModuleGraph } from "../src/graph/module-graph.ts";
 import { SingletonAnalyzer } from "../src/graph/singleton-analyzer.ts";
@@ -64,15 +67,20 @@ describe("Phase 3 graph and hot-swap", () => {
   });
 
   test("starts and stops the Bun dev server on an ephemeral port", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "forge-phase3-"));
     const server = new ForgeDevServer({
       config: { server: { host: "127.0.0.1", port: 0 } },
-      root: "/tmp",
+      root: dir,
     });
 
-    const started = await server.start();
-    expect(started.port).toBeGreaterThan(0);
-    await expect(fetch(new URL("/_hmr", started.url))).resolves.toBeInstanceOf(Response);
-    await server.stop();
+    try {
+      const started = await server.start();
+      expect(started.port).toBeGreaterThan(0);
+      await expect(fetch(new URL("/_hmr", started.url))).resolves.toBeInstanceOf(Response);
+      await server.stop();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("HMR hub tracks subscribers and broadcasts text payloads", () => {

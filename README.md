@@ -248,7 +248,7 @@ forge/
 
 ## Framework Examples
 
-Runnable and fixture examples cover Vite React, TanStack Router/Start, React Router, Waku, Next.js RSC, Vue/Nuxt, Svelte/SvelteKit, Solid/SolidStart, Astro, Remix, Angular, Qwik/Qwik City, Preact, and Lit under [examples](./examples).
+Runnable and fixture examples cover Vite React, TanStack Router/Start, React Router, Waku, Next.js RSC, Vue/Nuxt, Svelte/SvelteKit, Solid/SolidStart, Astro, Remix, Angular, Qwik/Qwik City, Preact, and Lit under [examples/README.md](./examples/README.md).
 
 See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
 
@@ -261,3 +261,12 @@ See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and
 - [MIGRATION.md](./docs/MIGRATION.md) — Vite and Turborepo migration commands and compatibility.
 - [TEST_COVERAGE.md](./docs/TEST_COVERAGE.md) — Unit, edge, and E2E coverage.
 - [BENCHMARKS.md](./docs/BENCHMARKS.md) — Benchmark recorder and reporting rules.
+- [GETTING_STARTED.md](./docs/GETTING_STARTED.md) — Installation and first build.
+- [CLI.md](./docs/CLI.md) — Complete CLI command reference.
+- [CONFIGURATION.md](./docs/CONFIGURATION.md) — Config discovery, formats, and schema.
+- [HMR.md](./docs/HMR.md) — Watch, hot-swap, restart, and HMR behavior.
+- [TASKS.md](./docs/TASKS.md) — Workspace DAG, task scheduling, and cache behavior.
+- [TOPOLOGY.md](./docs/TOPOLOGY.md) — Monolith, microservices, Docker, and standalone artifacts.
+- [RSC.md](./docs/RSC.md) — React Server Components and Server Actions boundaries.
+- [REFERENCE.md](./docs/REFERENCE.md) — Public API export reference.
+- [TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) — Common failures and recovery.
