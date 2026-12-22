@@ -654,6 +654,184 @@ fn multi_action_projects_proven_runtime_middleware_choices() {
 }
 
 #[test]
+fn projects_statically_proven_conditional_middleware_arrays() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const client = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const group = middleware({ type: 'function' }).middleware((true) ? [client, server] : [client]);
+        export const first = make().middleware(false ? [] : [group]).handler(() => 'private-first');
+    ";
+    let nested = ".middleware((true) ? [client, server] : [client])";
+    let roots = ".middleware(false ? [] : [group]).handler(";
+    let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "first-id", "action.ts").unwrap();
+    let multi = format!(
+        "{source}\nexport const second = make().middleware([group]).handler(() => 'private-second');"
+    );
+    let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, "action.ts").unwrap();
+    for caller in [&browser, &ssr, &lowered.browser, &lowered.ssr] {
+        assert!(caller.contains(nested));
+        assert!(caller.contains(roots));
+        assert_eq!(caller.matches("client-effect").count(), 1);
+        assert!(!caller.contains("private-"));
+    }
+    assert!(provider.code.contains(nested));
+    assert!(provider.code.contains(roots));
+    assert!(provider.code.contains("private-middleware"));
+    assert!(provider.code.contains("private-first"));
+    assert_eq!(lowered.providers.len(), 2);
+    assert!(lowered.providers[0].provider.code.contains(roots));
+    assert!(lowered.providers[1].provider.code.contains(nested));
+    assert!(
+        lowered.providers[1]
+            .provider
+            .code
+            .contains("private-second")
+    );
+
+    for rejected in [
+        source.replace("(true)", "choose()"),
+        source.replace(": [client]", ": makeArray()"),
+        source.replace(": [client]", ": [client, client]"),
+        source.replace(": [client]", ": [globalThis.choose ? client : server]"),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "first-id".into()),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
+fn projects_runtime_whole_array_middleware_choices() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const client = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const group = middleware({ type: 'function' }).middleware((globalThis.pick /* keep */) ? [client, server] : [server, client]);
+        export const first = make().middleware(globalThis.useGroup ? [group] : []).handler(() => 'private-first');
+    ";
+    let nested = ".middleware((globalThis.pick /* keep */) ? [client, server] : [server, client])";
+    let roots = ".middleware(globalThis.useGroup ? [group] : []).handler(";
+    let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "first-id", "action.ts").unwrap();
+    let multi =
+        format!("{source}\nexport const second = make().middleware([group]).handler(() => 2);");
+    let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, "action.ts").unwrap();
+    for caller in [&browser, &ssr, &lowered.browser, &lowered.ssr] {
+        assert!(caller.contains(nested));
+        assert!(caller.contains(roots));
+        assert_eq!(caller.matches("client-effect").count(), 1);
+        assert!(!caller.contains("private-"));
+    }
+    assert!(provider.code.contains(nested));
+    assert!(provider.code.contains(roots));
+    assert!(lowered.providers[0].provider.code.contains(roots));
+    assert!(lowered.providers[1].provider.code.contains(nested));
+}
+
+#[test]
+fn projects_proven_whole_array_predicate_aliases_in_source_order() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const client = middleware({ type: 'function' }).client(({ next }) => next());
+        const flag = (globalThis.pick /* snapshot */);
+        const group = middleware({ type: 'function' }).middleware(flag ? [client] : []);
+        const pick = (flag);
+        export const first = make().middleware(pick ? [group] : [client]).handler(() => 'private-first');
+    ";
+    let file = "action.ts";
+    let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "first-id", file).unwrap();
+    let multi =
+        format!("{source}\nexport const second = make().middleware([group]).handler(() => 2);");
+    let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, file).unwrap();
+    for code in [
+        &browser,
+        &ssr,
+        &lowered.browser,
+        &lowered.ssr,
+        &provider.code,
+        &lowered.providers[0].provider.code,
+    ] {
+        let client = code.find("const client =").unwrap();
+        let flag = code
+            .find("const flag = (globalThis.pick /* snapshot */);")
+            .unwrap();
+        let group = code.find(".middleware(flag ? [client] : [])").unwrap();
+        let pick = code.find("const pick = (flag);").unwrap();
+        let action = code.find(".middleware(pick ? [group] : [client])").unwrap();
+        assert!(client < flag && flag < group && group < pick && pick < action);
+        assert_eq!(code.matches("const flag =").count(), 1);
+    }
+    let second = &lowered.providers[1].provider.code;
+    assert!(second.contains("const flag ="));
+    assert!(!second.contains("const pick ="));
+
+    for unsupported in [
+        source.replace("const flag", "let flag"),
+        source.replace("globalThis.pick", "choose()"),
+        source.replace("globalThis.pick", "pick"),
+        source.replace("const flag", "const globalThis = true; const flag"),
+        source.replace("const flag", "const unused = globalThis.other; const flag"),
+        source.replace("const flag", "const flag: boolean"),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&unsupported, Syntax::Ts, "first-id".into()),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
+fn keeps_opaque_whole_array_choices_only_in_server_only_providers() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        import { choose } from './choice.server';
+        const left = middleware({ type: 'function' }).server(({ next }) => next());
+        const right = middleware({ type: 'function' }).server(({ next }) => next());
+        const group = middleware({ type: 'function' }).middleware(choose() ? [left] : [right]);
+        export const first = make().middleware(choose() ? [group] : []).handler(() => 1);
+    ";
+    let file = "action.ts";
+    let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "first-id", file).unwrap();
+    let multi = format!(
+        "{}\nexport const second = make().middleware([client]).handler(() => 2);",
+        source.replace("export const first", "const client = middleware({ type: 'function' }).client(({ next }) => next());\nexport const first")
+    );
+    let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, file).unwrap();
+    for caller in [
+        &browser,
+        &ssr,
+        &lowered.browser,
+        &lowered.ssr,
+        &lowered.providers[1].provider.code,
+    ] {
+        assert!(!caller.contains("choose"));
+        assert!(!caller.contains("choice.server"));
+    }
+    for code in [&provider.code, &lowered.providers[0].provider.code] {
+        assert!(code.contains("from './choice.server'"));
+        assert!(code.contains(".middleware(choose() ? [left] : [right])"));
+        assert!(code.contains(".middleware(choose() ? [group] : [])"));
+    }
+    assert_eq!(
+        lower_many_server_functions_for_file(
+            &multi.replace("middleware([client])", "middleware([client, group])"),
+            Syntax::Ts,
+            file,
+        ),
+        Err(ServerFunctionLoweringError::UnsupportedModule),
+    );
+}
+
+#[test]
 fn multi_action_keeps_opaque_predicates_only_in_providers() {
     let source = r"
         import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';

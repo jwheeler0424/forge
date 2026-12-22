@@ -150,7 +150,10 @@ function rebaseBlockImports(
 export async function compileVueSfc(
   root: string,
   filename: string,
-  validateScript?: (source: string) => void,
+  options?: {
+    validateScript?: (source: string, file: string) => void;
+    stylesheet?: (source: string, filename: string, index: number) => string | undefined;
+  },
 ): Promise<string> {
   const file = relative(root, filename).replaceAll("\\", "/");
   try {
@@ -176,8 +179,6 @@ export async function compileVueSfc(
     const hasExternal = [script, scriptSetup, template, ...styles].some(
       (block) => block?.attrs.src !== undefined,
     );
-    if (hasExternal && validateScript)
-      throw new Error("external SFC blocks are not supported in TanStack Start");
     if ([script, scriptSetup].some((block) => block?.lang && !["js", "ts"].includes(block.lang))) {
       throw new Error("only JavaScript and TypeScript SFC scripts are supported");
     }
@@ -185,9 +186,6 @@ export async function compileVueSfc(
       throw new Error("only HTML templates are supported");
     if (styles.some((style) => style.lang && style.lang !== "css"))
       throw new Error("only CSS styles are supported");
-    if (validateScript && styles.some((style) => style.module !== undefined)) {
-      throw new Error("SFC style modules are not supported in TanStack Start");
-    }
     if (customBlocks.length) throw new Error("custom SFC blocks are not supported");
     const canonicalRoot = hasExternal ? await realpath(root) : root;
     const canonicalSfc = hasExternal ? await realpath(filename) : filename;
@@ -204,8 +202,14 @@ export async function compileVueSfc(
       (script?.src !== undefined && scriptSource && extname(scriptSource.filename) === ".ts"
         ? "ts"
         : undefined);
-    if (script) validateScript?.(script.content);
-    if (scriptSetup) validateScript?.(scriptSetup.content);
+    if (scriptSource) {
+      const scriptFile =
+        script?.src === undefined
+          ? file
+          : relative(canonicalRoot, scriptSource.filename).replaceAll("\\", "/");
+      options?.validateScript?.(scriptSource.content, scriptFile);
+    }
+    if (scriptSetup) options?.validateScript?.(scriptSetup.content, file);
 
     const id = `data-v-${Bun.hash(file).toString(16)}`;
     const scoped = styles.some((style) => style.scoped);
@@ -265,7 +269,7 @@ export async function compileVueSfc(
           check(result.errors);
           if (name !== undefined && !result.modules)
             throw new Error(`Vue compiler returned no CSS Module map for ${JSON.stringify(name)}`);
-          return { name, ...result };
+          return { name, filename: source.filename, ...result };
         }),
       );
       const modules = compiledStyles.flatMap(({ name, modules }) =>
@@ -277,13 +281,20 @@ export async function compileVueSfc(
           `__forge_sfc__.__cssModules = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(serialized)}));`,
         );
       }
-      const css = compiledStyles.map((style) => style.code).join("\n");
-      code.push(`if (typeof document !== "undefined") {
+      if (options?.stylesheet) {
+        for (const [index, style] of compiledStyles.entries()) {
+          const specifier = options.stylesheet(style.code, style.filename, index);
+          if (specifier) code.push(`import ${JSON.stringify(specifier)};`);
+        }
+      } else {
+        const css = compiledStyles.map((style) => style.code).join("\n");
+        code.push(`if (typeof document !== "undefined") {
   const style = document.createElement("style");
   style.setAttribute(${JSON.stringify(id)}, "");
   style.textContent = ${JSON.stringify(css)};
   document.head.append(style);
 }`);
+      }
     }
     code.push("export default __forge_sfc__;");
     return typescript.transformSync(code.join("\n"));

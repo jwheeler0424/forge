@@ -80,6 +80,7 @@ forge-start-compiler <ts|tsx> [--framework react|vue|solid]
 forge-start-compiler lower-v1 <ts|tsx> <id> <filename> [--framework react|vue|solid]
 forge-start-compiler lower-many-v1 <ts|tsx> <filename> [--framework react|vue|solid]
 forge-start-compiler route-v1 <ts|tsx> [--framework react|vue|solid]
+forge-start-compiler env-v1 <ts|tsx> <browser|server> [--framework react|vue|solid]
 forge-start-compiler --abi
 ```
 
@@ -148,3 +149,19 @@ declarations and imports. The guard projection keeps
 the original source with the recognized server key masked, for the downstream
 guard check; it is not the server bundle input. The server build retains the
 original route for Start to dispatch. Opaque options are rejected.
+
+## Environment Projection
+
+`env-v1` projects one app-owned module for one target. It recognizes direct
+calls through named imports (including aliases) and static namespace members
+from the selected public Start package. Browser output selects `.client(...)`;
+SSR and server output select `.server(...)`. A missing isomorphic branch is a
+no-op. Calling an opposite-target `*OnlyFn` throws without retaining its callback.
+
+Use inline arrow/function expressions or callback identifiers. Configure
+isomorphic implementations in one chain. The compiler preserves shared code,
+removes proven exclusive captures and import bindings, and rejects unsupported
+helper uses or surviving private edges rather than returning a partial result.
+Exit 1 has no stdout. Success is `FORGE_START_ENV 1\n<byte length>\n` followed
+immediately by that many UTF-8 bytes (including zero for empty input). The
+caller owns app-file admission; the CLI does not traverse dependencies.

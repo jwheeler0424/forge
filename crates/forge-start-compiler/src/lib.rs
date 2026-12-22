@@ -21,7 +21,11 @@ use oxc_parser::Parser;
 use oxc_semantic::{Scoping, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 
+mod environment;
 mod route_handler;
+pub use environment::{
+    EnvironmentTarget, EnvironmentTransformError, transform_environment_functions,
+};
 pub use route_handler::{lower_route_handler, lower_route_handler_for_framework};
 
 const FACTORY: &str = "createServerFn";
@@ -601,6 +605,7 @@ struct ManyModuleParts<'source, 'arena> {
     exports: Vec<ManyExport<'source>>,
     start_import: &'source ImportDeclaration<'arena>,
     middleware: Vec<MiddlewareBinding>,
+    predicates: Vec<PredicateAlias>,
 }
 
 impl ManyModuleParts<'_, '_> {
@@ -635,13 +640,43 @@ impl ManyModuleParts<'_, '_> {
                 }
             }
         }
-        let declarations = self
+        let mut declarations: Vec<_> = self
             .middleware
             .iter()
             .filter(|binding| selected.contains(&binding.symbol))
             .map(|binding| binding.declaration)
             .collect();
+        declarations.extend(
+            predicate_dependencies(
+                &self.predicates,
+                semantic,
+                declarations.iter().copied().chain([export]),
+            )
+            .into_iter()
+            .map(|alias| alias.declaration),
+        );
         (selected, declarations)
+    }
+
+    fn caller_declarations(
+        &self,
+        source: &str,
+        scoping: &Scoping,
+        selected: &HashSet<SymbolId>,
+    ) -> Result<String, ServerFunctionLoweringError> {
+        let mut output = String::new();
+        emit_client_declarations(
+            &mut output,
+            source,
+            self.middleware
+                .iter()
+                .filter(|binding| selected.contains(&binding.symbol)),
+            self.predicates
+                .iter()
+                .filter(|alias| selected.contains(&alias.symbol)),
+            scoping,
+        )?;
+        Ok(output)
     }
 
     fn factory_name(&self) -> Option<&str> {
@@ -680,8 +715,8 @@ fn lower_many_with_middleware(
         format!("import {{ createServerFn as {factory} }} from \"{start_module}\";");
     let rpc = fresh_module_name(scoping, "__forgeCallerRpc");
     let mut used_imports = vec![false; parts.imports.len()];
-    let mut used_middleware = HashSet::new();
-    let mut client_middleware = HashSet::new();
+    let mut client_bindings = HashSet::new();
+    let mut used_declarations = HashSet::new();
     let mut roots = 0;
     let mut actions = String::new();
     let mut providers = Vec::new();
@@ -692,6 +727,7 @@ fn lower_many_with_middleware(
             .map(|(_, id)| *id)
             .ok_or(UnsupportedModule)?;
         let (selected, declarations) = parts.middleware_dependencies(semantic, *export_span);
+        used_declarations.extend(declarations.iter().copied().map(|span| span.start));
         if declarations.is_empty() && symbol_used_in(semantic, middleware_factory, *export_span) {
             return Err(UnsupportedModule);
         }
@@ -716,9 +752,16 @@ fn lower_many_with_middleware(
         let plan =
             isolated_plan(&program, &isolated_semantic, start_module).ok_or(UnsupportedModule)?;
         roots += plan.middleware_root_count;
-        used_middleware.extend(selected.iter().copied());
-        if plan.client_middleware.is_some() {
-            client_middleware.extend(selected);
+        if let Some(client) = &plan.client_middleware {
+            client_bindings.extend(selected);
+            for alias in &client.predicates {
+                let name = isolated_semantic.scoping().symbol_name(alias.symbol);
+                client_bindings.insert(
+                    scoping
+                        .get_root_binding(name.into())
+                        .ok_or(UnsupportedModule)?,
+                );
+            }
         }
         emit_many_action(
             &mut actions,
@@ -742,17 +785,12 @@ fn lower_many_with_middleware(
         });
     }
     if used_imports.contains(&false)
-        || used_middleware.len() != parts.middleware.len()
+        || used_declarations.len() != parts.middleware.len() + parts.predicates.len()
         || !parts.middleware_references_are_only_edges(scoping, roots)
     {
         return Err(UnsupportedModule);
     }
-    let mut declarations = String::new();
-    for binding in &parts.middleware {
-        if client_middleware.contains(&binding.symbol) {
-            emit_client_middleware(&mut declarations, source, binding, scoping)?;
-        }
-    }
+    let declarations = parts.caller_declarations(source, scoping, &client_bindings)?;
     let start_import = source_slice(source, start_span).ok_or(UnsupportedModule)?;
     let caller = |path, import| {
         format!(
@@ -866,6 +904,7 @@ fn many_module_parts<'source, 'arena>(
     let mut exports = Vec::new();
     let mut start_import = None;
     let mut middleware = Vec::new();
+    let mut predicates = Vec::new();
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(import)
@@ -911,12 +950,15 @@ fn many_module_parts<'source, 'arena>(
             }
             statement if exports.is_empty() => {
                 let symbol = middleware_import_symbol(start_import?)?;
-                middleware.push(middleware_binding(
-                    statement,
-                    symbol,
-                    &middleware,
-                    semantic.scoping(),
-                )?);
+                let scope = PredicateScope {
+                    scoping: semantic.scoping(),
+                    aliases: &predicates,
+                };
+                if let Some(alias) = scope.alias(statement) {
+                    predicates.push(alias);
+                } else {
+                    middleware.push(middleware_binding(statement, symbol, &middleware, scope)?);
+                }
             }
             _ => return None,
         }
@@ -945,6 +987,7 @@ fn many_module_parts<'source, 'arena>(
         exports,
         start_import,
         middleware,
+        predicates,
     })
 }
 
@@ -1099,9 +1142,13 @@ fn lower_caller(
         let mut output = format!(
             "{start_import}\nimport {{ {rpc_factory} as {rpc} }} from \"{start_module}/{rpc_path}\";\n"
         );
-        for binding in client.bindings {
-            emit_client_middleware(&mut output, source, &binding, scoping)?;
-        }
+        emit_client_declarations(
+            &mut output,
+            source,
+            client.bindings.iter(),
+            client.predicates.iter(),
+            scoping,
+        )?;
         let factory = source_slice(source, client.action_factory).ok_or(UnsupportedModule)?;
         write!(output, "export const {export_name} = {factory}")
             .expect("writing to a string cannot fail");
@@ -1116,6 +1163,31 @@ fn lower_caller(
          const caller = createServerFn({{ method: \"{method}\" }}).handler({rpc_factory}(\"{function_id}\"));\n\
          export {{ caller as {export_name} }};\n"
     ))
+}
+
+fn emit_client_declarations<'binding>(
+    output: &mut String,
+    source: &str,
+    bindings: impl Iterator<Item = &'binding MiddlewareBinding>,
+    predicates: impl Iterator<Item = &'binding PredicateAlias>,
+    scoping: &Scoping,
+) -> Result<(), ServerFunctionLoweringError> {
+    let mut declarations: Vec<_> = bindings
+        .map(|binding| (binding.declaration, Some(binding)))
+        .chain(predicates.map(|alias| (alias.declaration, None)))
+        .collect();
+    declarations.sort_unstable_by_key(|(span, _)| span.start);
+    for (span, binding) in declarations {
+        if let Some(binding) = binding {
+            emit_client_middleware(output, source, binding, scoping)?;
+        } else {
+            output.push_str(
+                source_slice(source, span).ok_or(ServerFunctionLoweringError::UnsupportedModule)?,
+            );
+            output.push('\n');
+        }
+    }
+    Ok(())
 }
 
 fn emit_client_middleware(
@@ -1208,12 +1280,13 @@ struct ClientMiddleware {
     start_import: SourceSpan,
     action_factory: SourceSpan,
     bindings: Vec<MiddlewareBinding>,
+    predicates: Vec<PredicateAlias>,
     roots: MiddlewareArray,
 }
 
 impl ClientMiddleware {
     fn new(
-        source: &str,
+        aliases: &[PredicateAlias],
         semantic: &Semantic<'_>,
         validator: Option<SymbolId>,
         start_import: Span,
@@ -1231,9 +1304,9 @@ impl ClientMiddleware {
         let roots = roots.ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
         let scoping = semantic.scoping();
         if middleware_arrays(&roots, &bindings).any(|array| !array.opaque_selectors.is_empty())
-            || callbacks
-                .iter()
-                .any(|span| !source_slice(source, *span).is_some_and(javascript_callback))
+            || callbacks.iter().any(|span| {
+                !source_slice(semantic.source_text(), *span).is_some_and(javascript_callback)
+            })
             || scoping.root_scope_flags().contains_direct_eval()
             || validator.is_some_and(|symbol| {
                 scoping.get_resolved_references(symbol).any(|reference| {
@@ -1246,10 +1319,18 @@ impl ClientMiddleware {
         {
             return Err(ServerFunctionLoweringError::UnsupportedModule);
         }
+        let predicates = predicate_dependencies(
+            aliases,
+            semantic,
+            middleware_arrays(&roots, &bindings)
+                .map(|array| array.span)
+                .chain(callbacks),
+        );
         Ok(Some(Self {
             start_import: SourceSpan::from_oxc(start_import),
             action_factory: SourceSpan::from_oxc(action_factory),
             bindings,
+            predicates,
             roots,
         }))
     }
@@ -1263,6 +1344,83 @@ struct MiddlewareBinding {
     client: Option<SourceSpan>,
 }
 
+#[derive(Clone, Copy)]
+struct PredicateAlias {
+    symbol: SymbolId,
+    declaration: SourceSpan,
+}
+
+fn predicate_dependencies(
+    aliases: &[PredicateAlias],
+    semantic: &Semantic<'_>,
+    spans: impl IntoIterator<Item = SourceSpan>,
+) -> Vec<PredicateAlias> {
+    let mut spans: Vec<_> = spans.into_iter().collect();
+    let mut selected = Vec::new();
+    for alias in aliases.iter().rev() {
+        if spans
+            .iter()
+            .any(|span| symbol_used_in(semantic, alias.symbol, *span))
+        {
+            selected.push(*alias);
+            spans.push(alias.declaration);
+        }
+    }
+    selected.reverse();
+    selected
+}
+
+#[derive(Clone, Copy)]
+struct PredicateScope<'scope> {
+    scoping: &'scope Scoping,
+    aliases: &'scope [PredicateAlias],
+}
+
+impl PredicateScope<'_> {
+    fn alias(self, statement: &Statement<'_>) -> Option<PredicateAlias> {
+        let Statement::VariableDeclaration(declaration) = statement else {
+            return None;
+        };
+        if declaration.kind != VariableDeclarationKind::Const || declaration.declare {
+            return None;
+        }
+        let [declarator] = declaration.declarations.as_slice() else {
+            return None;
+        };
+        let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+            return None;
+        };
+        let symbol = binding.symbol_id.get()?;
+        if declarator.type_annotation.is_some() || !self.projectable(declarator.init.as_ref()?) {
+            return None;
+        }
+        let mut has_value_use = false;
+        for reference in self.scoping.get_resolved_references(symbol) {
+            if reference.is_write() {
+                return None;
+            }
+            has_value_use |= reference.is_value();
+        }
+        has_value_use.then_some(PredicateAlias {
+            symbol,
+            declaration: SourceSpan::from_oxc(statement.span()),
+        })
+    }
+
+    fn projectable(self, test: &Expression<'_>) -> bool {
+        match test.without_parentheses() {
+            Expression::BooleanLiteral(_) => true,
+            Expression::Identifier(reference) => resolved_symbol(self.scoping, reference)
+                .is_some_and(|symbol| self.aliases.iter().any(|alias| alias.symbol == symbol)),
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                matches!(&member.object, Expression::Identifier(reference)
+                    if reference.name == "globalThis" && resolved_symbol(self.scoping, reference).is_none())
+            }
+            _ => false,
+        }
+    }
+}
+
 struct MiddlewareArray {
     span: SourceSpan,
     symbols: Vec<SymbolId>,
@@ -1273,6 +1431,14 @@ struct MiddlewareArray {
 impl MiddlewareArray {
     fn is_runtime(&self) -> bool {
         self.selectors != 0
+    }
+
+    fn record_selector(&mut self, test: &Expression<'_>, scope: PredicateScope<'_>) {
+        self.selectors += 1;
+        if !scope.projectable(test) {
+            self.opaque_selectors
+                .push(SourceSpan::from_oxc(test.span()));
+        }
     }
 }
 
@@ -1285,6 +1451,45 @@ fn middleware_arrays<'plan>(
             .iter()
             .filter_map(|binding| binding.nested.as_ref()),
     )
+}
+
+#[derive(Default)]
+struct IsolatedDeclarations {
+    validator: Option<SymbolId>,
+    middleware: Vec<MiddlewareBinding>,
+    predicates: Vec<PredicateAlias>,
+    spans: Vec<SourceSpan>,
+}
+
+impl IsolatedDeclarations {
+    fn push(
+        &mut self,
+        statement: &Statement<'_>,
+        middleware_import: Option<SymbolId>,
+        scoping: &Scoping,
+    ) -> Option<()> {
+        let scope = PredicateScope {
+            scoping,
+            aliases: &self.predicates,
+        };
+        if middleware_import.is_some()
+            && let Some(alias) = scope.alias(statement)
+        {
+            self.predicates.push(alias);
+        } else if let Some(binding) = middleware_import
+            .and_then(|symbol| middleware_binding(statement, symbol, &self.middleware, scope))
+        {
+            self.middleware.push(binding);
+        } else if self
+            .validator
+            .replace(named_validator_symbol(statement)?)
+            .is_some()
+        {
+            return None;
+        }
+        self.spans.push(SourceSpan::from_oxc(statement.span()));
+        Some(())
+    }
 }
 
 fn isolated_plan(
@@ -1320,28 +1525,20 @@ fn isolated_plan(
         (second_import?, Some(first_import))
     };
     let middleware_import = middleware_import_symbol(import);
-    let mut validator_binding = None;
-    let mut middleware_bindings = Vec::new();
-    let mut private_declaration_spans = Vec::new();
+    let mut declarations = IsolatedDeclarations::default();
     let export = loop {
-        match next {
-            Statement::ExportDeclaration(export) => break export,
-            statement => {
-                if let Some(binding) = middleware_import.and_then(|symbol| {
-                    middleware_binding(statement, symbol, &middleware_bindings, semantic.scoping())
-                }) {
-                    middleware_bindings.push(binding);
-                } else {
-                    let symbol = named_validator_symbol(statement)?;
-                    if validator_binding.replace(symbol).is_some() {
-                        return None;
-                    }
-                }
-                private_declaration_spans.push(SourceSpan::from_oxc(statement.span()));
-                next = remaining.next()?;
-            }
+        if let Statement::ExportDeclaration(export) = next {
+            break export;
         }
+        declarations.push(next, middleware_import, semantic.scoping())?;
+        next = remaining.next()?;
     };
+    let IsolatedDeclarations {
+        validator: validator_binding,
+        middleware: middleware_bindings,
+        predicates,
+        spans: private_declaration_spans,
+    } = declarations;
     if remaining.next().is_some()
         || program.hashbang.is_some()
         || !program.directives.is_empty()
@@ -1355,7 +1552,10 @@ fn isolated_plan(
         handler,
         validator_binding,
         &middleware_bindings,
-        semantic.scoping(),
+        PredicateScope {
+            scoping: semantic.scoping(),
+            aliases: &predicates,
+        },
     )?;
 
     let plan = inspect_isolated_factory(
@@ -1383,7 +1583,7 @@ fn isolated_plan(
         declaration_span,
         middleware_root_count: roots.as_ref().map_or(0, |roots| roots.symbols.len()),
         client_middleware: ClientMiddleware::new(
-            program.source_text,
+            &predicates,
             semantic,
             validator_binding,
             import.span,
@@ -1547,8 +1747,9 @@ fn isolated_handler_factory<'node, 'arena>(
     handler: &'node CallExpression<'arena>,
     validator_symbol: Option<SymbolId>,
     middleware_bindings: &[MiddlewareBinding],
-    scoping: &Scoping,
+    scope: PredicateScope<'_>,
 ) -> Option<(&'node CallExpression<'arena>, Option<MiddlewareArray>)> {
+    let scoping = scope.scoping;
     let Expression::StaticMemberExpression(member) = &handler.callee else {
         return None;
     };
@@ -1568,7 +1769,7 @@ fn isolated_handler_factory<'node, 'arena>(
         let Expression::StaticMemberExpression(member) = &receiver.callee else {
             return None;
         };
-        let array = middleware_array(receiver, middleware_bindings, scoping)?;
+        let array = middleware_array(receiver, middleware_bindings, scope)?;
         let mut reachable: HashSet<_> = array.symbols.iter().copied().collect();
         roots = Some(array);
         for binding in middleware_bindings.iter().rev() {
@@ -1614,82 +1815,86 @@ fn isolated_handler_factory<'node, 'arena>(
 fn middleware_array(
     call: &CallExpression<'_>,
     available: &[MiddlewareBinding],
-    scoping: &Scoping,
+    scope: PredicateScope<'_>,
 ) -> Option<MiddlewareArray> {
     let [argument] = call.arguments.as_slice() else {
         return None;
     };
-    let Expression::ArrayExpression(array) = argument.as_expression()? else {
-        return None;
-    };
+    let argument = argument.as_expression()?;
     let mut array_plan = MiddlewareArray {
-        span: SourceSpan::from_oxc(array.span),
+        span: SourceSpan::from_oxc(argument.span()),
         symbols: Vec::new(),
         selectors: 0,
         opaque_selectors: Vec::new(),
     };
+    middleware_array_branches(argument, available, scope, &mut array_plan, true)?;
+    (!array_plan.symbols.is_empty()).then_some(array_plan)
+}
+
+fn middleware_array_branches(
+    expression: &Expression<'_>,
+    available: &[MiddlewareBinding],
+    scope: PredicateScope<'_>,
+    array_plan: &mut MiddlewareArray,
+    allow_slot_selectors: bool,
+) -> Option<()> {
+    let array = match expression.without_parentheses() {
+        Expression::ArrayExpression(array) => array,
+        Expression::ConditionalExpression(branch) => {
+            array_plan.record_selector(&branch.test, scope);
+            middleware_array_branches(&branch.consequent, available, scope, array_plan, false)?;
+            return middleware_array_branches(
+                &branch.alternate,
+                available,
+                scope,
+                array_plan,
+                false,
+            );
+        }
+        _ => return None,
+    };
     let mut previous = HashSet::new();
     for element in &array.elements {
         let start = array_plan.symbols.len();
-        middleware_choice(
-            element.as_expression()?,
-            available,
-            scoping,
-            &mut array_plan,
-        )?;
+        let selectors = array_plan.selectors;
+        middleware_choice(element.as_expression()?, available, scope, array_plan)?;
+        if !allow_slot_selectors && selectors != array_plan.selectors {
+            return None;
+        }
         let slot: HashSet<_> = array_plan.symbols[start..].iter().copied().collect();
         if !previous.is_disjoint(&slot) {
             return None;
         }
         previous.extend(slot);
     }
-    (!array_plan.symbols.is_empty()).then_some(array_plan)
+    Some(())
 }
 
 fn middleware_choice(
     choice: &Expression<'_>,
     available: &[MiddlewareBinding],
-    scoping: &Scoping,
+    scope: PredicateScope<'_>,
     array: &mut MiddlewareArray,
 ) -> Option<()> {
     match choice {
         Expression::Identifier(reference) => {
-            let symbol = resolved_symbol(scoping, reference)?;
+            let symbol = resolved_symbol(scope.scoping, reference)?;
             if !available.iter().any(|binding| binding.symbol == symbol) {
                 return None;
             }
             array.symbols.push(symbol);
         }
         Expression::ParenthesizedExpression(group) => {
-            middleware_choice(&group.expression, available, scoping, array)?;
+            middleware_choice(&group.expression, available, scope, array)?;
         }
         Expression::ConditionalExpression(branch) => {
-            array.selectors += 1;
-            if !projectable_middleware_selector(&branch.test, scoping) {
-                array
-                    .opaque_selectors
-                    .push(SourceSpan::from_oxc(branch.test.span()));
-            }
-            middleware_choice(&branch.consequent, available, scoping, array)?;
-            middleware_choice(&branch.alternate, available, scoping, array)?;
+            array.record_selector(&branch.test, scope);
+            middleware_choice(&branch.consequent, available, scope, array)?;
+            middleware_choice(&branch.alternate, available, scope, array)?;
         }
         _ => return None,
     }
     Some(())
-}
-
-fn projectable_middleware_selector(test: &Expression<'_>, scoping: &Scoping) -> bool {
-    match test {
-        Expression::BooleanLiteral(_) => true,
-        Expression::ParenthesizedExpression(group) => {
-            projectable_middleware_selector(&group.expression, scoping)
-        }
-        Expression::StaticMemberExpression(member) if !member.optional => {
-            matches!(&member.object, Expression::Identifier(reference)
-                if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
-        }
-        _ => false,
-    }
 }
 
 fn javascript_callback(source: &str) -> bool {
@@ -1705,8 +1910,9 @@ fn middleware_binding(
     statement: &Statement<'_>,
     imported: SymbolId,
     available: &[MiddlewareBinding],
-    scoping: &Scoping,
+    scope: PredicateScope<'_>,
 ) -> Option<MiddlewareBinding> {
+    let scoping = scope.scoping;
     let Statement::VariableDeclaration(declaration) = statement else {
         return None;
     };
@@ -1735,7 +1941,7 @@ fn middleware_binding(
         };
         let argument = argument.as_expression()?;
         match member.property.name.as_str() {
-            "middleware" => nested = Some(middleware_array(call, available, scoping)?),
+            "middleware" => nested = Some(middleware_array(call, available, scope)?),
             "client" | "server"
                 if matches!(
                     argument,

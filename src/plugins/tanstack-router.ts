@@ -215,7 +215,9 @@ function discoverPhysicalRoutes(
     const vue = relativeFile.endsWith(".vue");
     let filename = relativeFile.replace(/\.(?:[jt]sx?|vue)$/, "");
     if (routeFilePrefix) filename = filename.replaceAll(routeFilePrefix, "");
-    const piece = routePieces.find((suffix) => filename.endsWith(`.${suffix}`));
+    const piece = routePieces.find(
+      (suffix) => filename.endsWith(`.${suffix}`) || (vue && filename.endsWith(`/${suffix}`)),
+    );
     if (vue && (!piece || piece === "lazy" || piece === "loader")) continue;
     const stem = piece ? filename.slice(0, -piece.length - 1) : filename;
     const segments = stem.split(/\/|\.(?![^\[\]/]*\])/);
@@ -652,6 +654,8 @@ async function buildRouteTree(root: string): Promise<string> {
           "}",
         ]
       : [];
+    const fileTypes = typed ? renderFileRouteTypes(linkedRoutes, children) : [];
+    const addFileTypes = typed ? "._addFileTypes<FileRouteTypes>()" : "";
     if (runtimeImports.size) {
       imports.unshift(
         `import { ${[...runtimeImports].sort().join(", ")} } from ${JSON.stringify(routerPackage)};`,
@@ -662,7 +666,8 @@ async function buildRouteTree(root: string): Promise<string> {
       ...augmentation,
       ...updates,
       ...attachments,
-      `export const routeTree = rootRoute${rootComponents}._addFileChildren({ ${childOptions("")} });`,
+      ...fileTypes,
+      `export const routeTree = rootRoute${rootComponents}._addFileChildren({ ${childOptions("")} })${addFileTypes};`,
       `export const forgePlugin = "tanstack-router";`,
       `export const forgeRoutes = ${JSON.stringify(routes)};`,
     ].join("\n");
@@ -683,6 +688,56 @@ async function buildRouteTree(root: string): Promise<string> {
   const result = render(rootFile, false);
   watchDirectories.set(resolve(root), [...mountedDirectories]);
   return result;
+}
+
+function renderFileRouteTypes(routes: LinkedRoute[], children: ReadonlyMap<string, string[]>) {
+  const byFullPath = new Map<string, LinkedRoute>();
+  const byTo = new Map<string, LinkedRoute>();
+  const byId = new Map([["__root__", "rootRoute"]]);
+  const parentsWithIndex = new Set(
+    routes.filter(({ path }) => path === "/").map(({ parent }) => parent),
+  );
+  const routeType = ({ id, name }: LinkedRoute) =>
+    children.has(id) ? `${name}WithChildren` : name;
+  const priority = (route: LinkedRoute) => (route.id.endsWith("/") ? 2 : route.path ? 1 : 0);
+  for (const route of routes) {
+    const { id, name, fullPath } = route;
+    byId.set(id, routeType(route));
+    const previousFullPath = byFullPath.get(fullPath);
+    if (!previousFullPath || priority(route) >= priority(previousFullPath)) {
+      byFullPath.set(fullPath, route);
+    }
+    if (parentsWithIndex.has(name)) continue;
+    const to = fullPath.replace(/\/$/, "") || "/";
+    const previousTo = byTo.get(to);
+    if (!previousTo || priority(route) >= priority(previousTo)) byTo.set(to, route);
+  }
+  const renderMap = (name: string, entries: Iterable<[string, string]>) => [
+    `export interface ${name} {`,
+    ...Array.from(entries, ([key, value]) => `  ${JSON.stringify(key)}: typeof ${value};`),
+    "}",
+  ];
+  const union = (keys: Iterable<string>) =>
+    Array.from(keys, (key) => JSON.stringify(key)).join(" | ") || "never";
+  return [
+    ...renderMap(
+      "FileRoutesByFullPath",
+      Array.from(byFullPath, ([key, route]) => [key, routeType(route)]),
+    ),
+    ...renderMap(
+      "FileRoutesByTo",
+      Array.from(byTo, ([key, route]) => [key, routeType(route)]),
+    ),
+    ...renderMap("FileRoutesById", byId),
+    "export interface FileRouteTypes {",
+    "  fileRoutesByFullPath: FileRoutesByFullPath;",
+    `  fullPaths: ${union(byFullPath.keys())};`,
+    "  fileRoutesByTo: FileRoutesByTo;",
+    `  to: ${union(byTo.keys())};`,
+    "  fileRoutesById: FileRoutesById;",
+    `  id: ${union(byId.keys())};`,
+    "}",
+  ];
 }
 
 export function tanstackRouterWatchDirectories(root: string): readonly string[] {

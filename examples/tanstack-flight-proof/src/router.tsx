@@ -8,7 +8,7 @@ import {
   Scripts,
 } from "@tanstack/react-router";
 import { Suspense, useActionState, useEffect, useState } from "react";
-import { loadFlight } from "forge-start:flight";
+import { loadFlight, registerFlightRevision } from "forge-start:flight";
 import {
   delegateNativeForm,
   nativeFormAction,
@@ -36,7 +36,21 @@ const indexRoute = createRoute({
   path: "/",
   staleTime: Infinity,
   loader: ({ abortController }) => loadFlight(abortController.signal),
-  component: () => <Suspense fallback={null}>{indexRoute.useLoaderData()}</Suspense>,
+  component: function FlightRoute() {
+    const loaded = indexRoute.useLoaderData();
+    const [revision, setRevision] = useState<{ loaded: typeof loaded; value: typeof loaded }>();
+    useEffect(
+      () =>
+        registerFlightRevision((value) => {
+          setRevision({ loaded, value });
+          return true;
+        }),
+      [loaded],
+    );
+    return (
+      <Suspense fallback={null}>{revision?.loaded === loaded ? revision.value : loaded}</Suspense>
+    );
+  },
 });
 
 const plainRoute = createRoute({

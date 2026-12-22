@@ -58,10 +58,13 @@ export interface ForgeConfig {
     serverFunctionDirectory?: string;
     /** Opt in one public React Flight renderable in production builds. */
     flight?: TanStackStartFlightConfig;
+    /** Exact document paths to prerender after a Forge-managed Start production build. */
+    prerenderPaths?: readonly string[];
     /** Map generated lazy route IDs to standalone app-relative CSS files under src. */
     routeStylesheets?: Readonly<Record<string, string>>;
     /** Opt in matched-route delivery of verified direct CSS imports in production React Start builds. */
     lazyRouteCss?: boolean;
+    autoSplitRouteComponents?: boolean;
   };
   tasks?: Record<string, WorkspaceTaskConfig>;
   server?: {

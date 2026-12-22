@@ -1,0 +1,4 @@
+<script src="../logic/counter.js"></script>
+<template src="../markup/counter.html"></template>
+<style src="../styles/plain.css"></style>
+<style scoped src="../styles/counter.css"></style>

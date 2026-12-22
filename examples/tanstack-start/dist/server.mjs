@@ -26397,7 +26397,7 @@ var server_default2 = {
 // forge-start:forge-start:server
 if (typeof server_default2?.fetch !== "function")
   throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
-var assets = new Map([["/_forge/start/client-22zx1byk.js", "text/javascript; charset=utf-8"], ["/_forge/start/client-1jwn8518.css", "text/css; charset=utf-8"]]);
+var assets = new Map([["/_forge/start/client-1jwn8518.css", "text/css; charset=utf-8"], ["/_forge/start/client-22zx1byk.js", "text/javascript; charset=utf-8"]]);
 var forge_start_server_default = { fetch(request, ...options) {
   const path = new URL(request.url).pathname;
   const type = assets.get(path);

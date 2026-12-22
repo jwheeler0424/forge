@@ -116,6 +116,16 @@ describe("Forge CLI", () => {
         expect(await mainAsync([command, command, "7", "--config", config])).toBe(7);
         expect(await Bun.file(join(root, "invoked")).text()).toBe(command);
       }
+
+      await Bun.write(
+        config,
+        JSON.stringify({
+          frameworkScripts: { build: "app:build" },
+          tanstackStart: { prerenderPaths: ["/"] },
+        }),
+      );
+      expect(await mainAsync(["build", "--config", config])).toBe(1);
+      expect(await Bun.file(join(root, "invoked")).text()).toBe("start");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

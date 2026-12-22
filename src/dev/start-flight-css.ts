@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { HmrStylesheet } from "./hmr-hub.ts";
+import type { HmrStylesheet, HmrStylesheetUpdate } from "./hmr-hub.ts";
 
 interface Generation {
   directory: string;
@@ -12,7 +12,11 @@ export const ordinaryStartAssetPrefix = "/_forge/start/";
 const chunkName = /^ssr-[a-z0-9]+\.js$/;
 const chunkReference = /(["'])\.\/(ssr-[a-z0-9]+\.js)\1/g;
 
-function normalizeAssetTable(source: string, urls: Set<string>): string {
+function normalizeAssetTable(
+  source: string,
+  urls: Set<string>,
+  omit?: ReadonlySet<string>,
+): string {
   return source.replace(
     /(\bvar assets\d* = new Map\()(\[\[[^\r\n]*?\]\])(\);)/g,
     (original, opening, table, closing) => {
@@ -35,11 +39,11 @@ function normalizeAssetTable(source: string, urls: Set<string>): string {
           return original;
         sorted.set(entry[0], entry[1]);
       }
-      return (
-        opening +
-        JSON.stringify([...sorted.keys()].sort().map((url) => [url, sorted.get(url)])) +
-        closing
-      );
+      const entriesByUrl = [...sorted.keys()]
+        .filter((url) => !omit?.has(url))
+        .sort()
+        .map((url) => [url, sorted.get(url)]);
+      return opening + JSON.stringify(entriesByUrl) + closing;
     },
   );
 }
@@ -122,35 +126,38 @@ function equivalentExecutables(before: Map<string, string>, after: Map<string, s
   return true;
 }
 
-/** Bun may recover malformed CSS. Only a failed Bun build rejects a single-sheet candidate. */
 export async function startFlightStylesheetUpdate(
   paths: readonly string[],
   current: Generation,
   next: Generation,
-): Promise<HmrStylesheet | undefined> {
+): Promise<HmrStylesheetUpdate | undefined> {
   if (!paths.length || paths.some((path) => !path.endsWith(".css"))) return;
   const snapshots = await Promise.all([snapshot(current), snapshot(next)]).catch(() => undefined);
   if (!snapshots) return;
   const [before, after] = snapshots;
+  if (!before || !after || before.prefix === after.prefix) return;
+  const changed = [...after.assets].filter(
+    ([name, content]) => !before.assets.get(name)?.equals(content),
+  );
+  const css = changed.filter(([name]) => name.endsWith(".css"));
+  await Promise.all(css.map(([name]) => parseStylesheet(after.publicDir, name)));
   if (
-    !before ||
-    !after ||
-    before.prefix === after.prefix ||
-    before.assets.size !== after.assets.size
+    css.length !== changed.length ||
+    before.assets.size !== after.assets.size ||
+    css.some(([name]) => !before.assets.has(name)) ||
+    !equivalentExecutables(before.executables, after.executables)
   )
     return;
-  let changed: string | undefined;
-  for (const [name, content] of before.assets) {
-    const replacement = after.assets.get(name);
-    if (!replacement) return;
-    if (content.equals(replacement)) continue;
-    if (changed || !name.endsWith(".css")) return;
-    changed = name;
-  }
-  if (!changed || !equivalentExecutables(before.executables, after.executables)) return;
+  return stylesheetUpdate(
+    css.map(([name]) => ({
+      from: before.prefix + name,
+      to: after.prefix + name,
+    })),
+  );
+}
 
-  await parseStylesheet(after.publicDir, changed);
-  return { from: before.prefix + changed, to: after.prefix + changed };
+function stylesheetUpdate(replacements: HmrStylesheet[]): HmrStylesheetUpdate | undefined {
+  return replacements.length > 1 ? { replacements } : replacements[0];
 }
 
 async function parseStylesheet(directory: string, name: string) {
@@ -197,12 +204,24 @@ const scriptReference = /(["'])(\.\/|\/_forge\/start\/)((?:client|chunk)-[\w-]+\
 const preloadReference = /\b__preload\("([\w-]+)"\)/g;
 const routeStylesheetReference =
   /(\bforgeLoadStylesheet\()"(\/_forge\/start\/route-[\w-]+\.css)"(\))/g;
+const serverStylesheetReference = /"(\/_forge\/start\/[\w-]+\.css)"/g;
+
+const rewriteRouteStyles = (source: string, lookup: (url: string) => string | undefined) =>
+  source.replace(routeStylesheetReference, (reference, open, url, close) => {
+    const replacement = lookup(url);
+    return replacement ? `${open}${JSON.stringify(replacement)}${close}` : reference;
+  });
+const rewriteServerStyles = (source: string, lookup: (url: string) => string | undefined) =>
+  source.replace(serverStylesheetReference, (reference, url) => {
+    const replacement = lookup(url);
+    return replacement ? JSON.stringify(replacement) : reference;
+  });
 
 export async function ordinaryStartStylesheetUpdate(
   paths: readonly string[],
   current: Generation,
   next: Generation,
-): Promise<HmrStylesheet | undefined> {
+): Promise<HmrStylesheetUpdate | undefined> {
   if (!paths.length || paths.some((path) => !path.endsWith(".css"))) return;
   const snapshots = await Promise.all([ordinarySnapshot(current), ordinarySnapshot(next)]).catch(
     () => undefined,
@@ -218,17 +237,51 @@ export async function ordinaryStartStylesheetUpdate(
   const removed = changedSheets(after, before);
   const added = changedSheets(before, after);
   for (const [name] of added) await parseStylesheet(after.publicDir, name);
-  if (removed.length !== 1 || added.length !== 1 || before.assets.size !== after.assets.size)
+  if (
+    !removed.length ||
+    removed.length !== added.length ||
+    before.assets.size !== after.assets.size
+  )
     return;
-  const from = removed[0]![0];
-  const to = added[0]![0];
-  if (before.assets.has(to) || after.assets.has(from)) return;
+  if (
+    removed.some(([name]) => after.assets.has(name)) ||
+    added.some(([name]) => before.assets.has(name))
+  )
+    return;
 
   const href = (name: string) => ordinaryStartAssetPrefix + name;
-  const normalize = (source: string, name: string) =>
-    source.replace(routeStylesheetReference, (reference, open, url, close) =>
-      url === href(name) ? `${open}"@stylesheet@"${close}` : reference,
+  const removedUrls = new Set(removed.map(([name]) => href(name)));
+  const addedUrls = new Set(added.map(([name]) => href(name)));
+  const styles = new Map<string, string>();
+  const targets = new Set<string>();
+  const pairStyles = (from: string, to: string) => {
+    if (styles.has(from)) return styles.get(from) === to;
+    if (targets.has(to)) return false;
+    styles.set(from, to);
+    targets.add(to);
+    return true;
+  };
+  const matchStyles = (
+    previous: string,
+    candidate: string,
+    rewrite: typeof rewriteServerStyles,
+  ) => {
+    const from: string[] = [];
+    const to: string[] = [];
+    const mask = (source: string, urls: Set<string>, order: string[]) =>
+      rewrite(source, (url) => {
+        if (!urls.has(url)) return;
+        order.push(url);
+        return "@stylesheet@";
+      });
+    return (
+      mask(previous, removedUrls, from) === mask(candidate, addedUrls, to) &&
+      from.length === to.length &&
+      from.every((url, index) => pairStyles(url, to[index]!))
     );
+  };
+  if (removed.length === 1) pairStyles(href(removed[0]![0]), href(added[0]![0]));
+
   const rewriteScripts = (source: string, lookup: (name: string) => string | undefined) =>
     source
       .replace(scriptReference, (reference, quote, prefix, target) => {
@@ -239,20 +292,23 @@ export async function ordinaryStartStylesheetUpdate(
         const name = lookup(`chunk-${id}.js`);
         return name ? `__preload(${JSON.stringify(name.slice(6, -3))})` : reference;
       });
-  const scripts = (assets: typeof before.assets, stylesheet: string) => {
+  const scripts = (assets: typeof before.assets, urls: Set<string>) => {
     const shapes = new Map<string, string>();
     for (const [name, content] of assets) {
       if (!name.endsWith(".js")) continue;
-      const shape = rewriteScripts(normalize(content.toString(), stylesheet), (name) =>
-        assets.has(name) ? "chunk-@script@.js" : undefined,
+      const shape = rewriteScripts(
+        rewriteRouteStyles(content.toString(), (url) =>
+          urls.has(url) ? "@stylesheet@" : undefined,
+        ),
+        (name) => (assets.has(name) ? "chunk-@script@.js" : undefined),
       );
       if (shapes.has(shape)) return;
       shapes.set(shape, name);
     }
     return shapes;
   };
-  const previous = scripts(before.assets, from);
-  const candidate = scripts(after.assets, to);
+  const previous = scripts(before.assets, removedUrls);
+  const candidate = scripts(after.assets, addedUrls);
   if (!previous || !candidate || previous.size !== candidate.size) return;
   const names = new Map<string, string>();
   for (const [shape, name] of previous) {
@@ -261,25 +317,43 @@ export async function ordinaryStartStylesheetUpdate(
     names.set(name, replacement);
   }
   for (const [name, content] of before.assets) {
-    if (name === from) continue;
+    if (removedUrls.has(href(name))) continue;
     const replacement = after.assets.get(names.get(name) ?? name);
     const sameName = after.assets.get(name);
     if (sameName && !content.equals(sameName)) return;
     if (
       !replacement ||
       (names.has(name)
-        ? rewriteScripts(normalize(content.toString(), from), (target) => names.get(target)) !==
-          normalize(replacement.toString(), to)
+        ? !matchStyles(
+            rewriteScripts(content.toString(), (target) => names.get(target)),
+            replacement.toString(),
+            rewriteRouteStyles,
+          )
         : !content.equals(replacement))
     )
       return;
   }
-  const sortTable = (source: string, assets: typeof before.assets) =>
-    normalizeAssetTable(source, new Set([...assets.keys()].map(href)));
-  const server = rewriteScripts(before.server, (target) => names.get(target)).replaceAll(
-    JSON.stringify(href(from)),
-    JSON.stringify(href(to)),
-  );
-  if (sortTable(server, after.assets) !== sortTable(after.server, after.assets)) return;
-  return { from: href(from), to: href(to) };
+  const beforeUrls = new Set([...before.assets.keys()].map(href));
+  const afterUrls = new Set([...after.assets.keys()].map(href));
+  const rewriteServerScripts = (source: string) =>
+    rewriteScripts(source, (target) => names.get(target));
+  const server = rewriteServerScripts(before.server);
+  if (
+    removed.length > 1 &&
+    !matchStyles(
+      rewriteServerScripts(normalizeAssetTable(before.server, beforeUrls, removedUrls)),
+      normalizeAssetTable(after.server, afterUrls, addedUrls),
+      rewriteServerStyles,
+    )
+  )
+    return;
+  if (
+    styles.size !== removed.length ||
+    normalizeAssetTable(
+      rewriteServerStyles(server, (url) => styles.get(url)),
+      afterUrls,
+    ) !== normalizeAssetTable(after.server, afterUrls)
+  )
+    return;
+  return stylesheetUpdate([...styles].map(([from, to]) => ({ from, to })));
 }

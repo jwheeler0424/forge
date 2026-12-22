@@ -11,9 +11,15 @@ import { createTypeScriptBridge } from "../src/core/ts-bridge.ts";
 import { ForgeDevServer } from "../src/dev/server.ts";
 import type { HmrPayload } from "../src/dev/hmr-hub.ts";
 import { buildTanStackStart, tanstackStartPlugin } from "../src/plugins/tanstack-start.ts";
+import { prerenderStartPaths } from "../src/plugins/tanstack-start-prerender.ts";
 import { tanstackRouterWatchDirectories } from "../src/plugins/tanstack-router.ts";
 import { BrowserReload } from "../src/dev/browser-reload.ts";
 import { ordinaryStartReactUpdate } from "../src/dev/start-react-refresh.ts";
+import { flightStartReactUpdate } from "../src/dev/flight-refresh-rebase.ts";
+import {
+  isFlightProviderEdit,
+  proveFlightProviderRevision,
+} from "../src/dev/flight-provider-revision.ts";
 import {
   ordinaryStartAssetPaths,
   ordinaryStartStylesheetUpdate,
@@ -160,6 +166,13 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
     const nativeStart = config.plugins?.includes(tanstackStartPlugin);
     const appLifecycle = command === "dev" || command === "build" || command === "start";
     const startFlight = config.tanstackStart?.flight;
+    const prerenderPaths = config.tanstackStart?.prerenderPaths;
+    if (command === "build" && prerenderPaths?.length && !nativeStart) {
+      console.error(
+        "tanstackStart.prerenderPaths requires a Forge-managed tanstackStartPlugin build",
+      );
+      return 1;
+    }
     if (appLifecycle && startFlight && !nativeStart) {
       console.error("TanStack Start Flight requires tanstackStartPlugin");
       return 1;
@@ -209,6 +222,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             routeStylesheets,
             dev: command === "dev",
             lazyRouteCss: command === "build" && config.tanstackStart?.lazyRouteCss,
+            autoSplitRouteComponents:
+              command === "build" && config.tanstackStart?.autoSplitRouteComponents,
           });
         if (command === "dev") {
           const scratch = await mkdtemp(resolve(tmpdir(), "forge-start-dev-"));
@@ -230,25 +245,27 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               const flightDevGeneration = startFlight
                 ? crypto.randomUUID().replaceAll("-", "")
                 : undefined;
-              const {
-                serverEntry,
-                workspaceWatchFiles,
-                flightDevPrefix,
-                refreshBootstrap,
-                refreshGraph,
-              } = await buildStart(generation, flightDevGeneration);
-              const { default: handler } = await import(pathToFileURL(serverEntry).href);
+              const { serverEntry, ...output } = await buildStart(generation, flightDevGeneration);
+              const { default: handler, withFlightRevision } = await import(
+                pathToFileURL(serverEntry).href
+              );
               const fetch: (request: Request) => Promise<Response> | Response =
                 handler.fetch.bind(handler);
               const assetPaths = startFlight ? [] : await ordinaryStartAssetPaths(generation);
               return {
+                ...output,
                 directory: generation,
                 fetch,
-                workspaceWatchFiles,
-                flightDevPrefix,
+                originalFetch: fetch,
+                flightDevGeneration,
+                withFlightRevision: withFlightRevision as
+                  | ((
+                      provider: unknown,
+                      run: () => ReturnType<typeof fetch>,
+                    ) => ReturnType<typeof fetch>)
+                  | undefined,
+                revisionUrl: undefined as string | undefined,
                 assetPaths,
-                refreshBootstrap,
-                refreshGraph,
               };
             } catch (error) {
               await rm(generation, { recursive: true, force: true });
@@ -257,7 +274,10 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           };
           try {
             let current = await buildGeneration();
+            let flightRefreshPins = [current];
             const flightGenerations = new Map<string, typeof current.fetch>();
+            const flightRevisions = new Map<string, typeof current.fetch>();
+            const flightRefreshAssets = new Map<string, string>();
             const ordinaryAssets = new Map<string, typeof current.fetch>();
             const publishAssets = (generation: typeof current) => {
               if (generation.flightDevPrefix)
@@ -277,18 +297,65 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             };
             const rebuild = async (paths: string[]): Promise<HmrPayload> => {
               let next: typeof current | undefined;
+              let candidateDirectory: string | undefined;
               try {
+                const pinned = current;
+                if (
+                  pinned.withFlightRevision &&
+                  pinned.flightDevPrefix &&
+                  isFlightProviderEdit(projectRoot, paths, pinned)
+                ) {
+                  candidateDirectory = await mkdtemp(resolve(scratch, "revision-"));
+                  const candidate = {
+                    ...(await buildStart(candidateDirectory, pinned.flightDevGeneration)),
+                    directory: candidateDirectory,
+                  };
+                  if (
+                    candidate.flightProviderEntry &&
+                    (await proveFlightProviderRevision(projectRoot, pinned, candidate))
+                  ) {
+                    const provider = await import(
+                      pathToFileURL(candidate.flightProviderEntry).href
+                    );
+                    if (typeof provider.openFlight !== "function")
+                      throw new Error("Invalid Flight revision provider");
+                    const revisionUrl = `${pinned.flightDevPrefix}flight?forge-revision=${crypto.randomUUID().replaceAll("-", "")}`;
+                    const scope = pinned.withFlightRevision;
+                    const fetch: typeof pinned.fetch = (request) =>
+                      scope(provider, () => pinned.originalFetch(request));
+                    watchWorkspaceFiles(candidate.workspaceWatchFiles);
+                    flightRevisions.set(revisionUrl, fetch);
+                    current = { ...pinned, ...candidate, fetch, revisionUrl };
+                    return { type: "update", paths, flightRevision: revisionUrl };
+                  }
+                  await rm(candidateDirectory, { recursive: true, force: true });
+                  candidateDirectory = undefined;
+                }
                 next = await buildGeneration();
                 const updateStylesheet = startFlight
                   ? startFlightStylesheetUpdate
                   : ordinaryStartStylesheetUpdate;
                 const stylesheet = await updateStylesheet(paths, current, next);
+                const flightRefresh =
+                  startFlight && !stylesheet
+                    ? await flightStartReactUpdate(paths, current, next, flightRefreshPins)
+                    : undefined;
                 const reactRefresh =
                   !startFlight && !stylesheet
                     ? await ordinaryStartReactUpdate(paths, current, next)
-                    : undefined;
+                    : flightRefresh?.patch;
                 watchWorkspaceFiles(next.workspaceWatchFiles);
                 publishAssets(next);
+                if (flightRefresh) {
+                  for (const [url, code] of flightRefresh.assets)
+                    flightRefreshAssets.set(url, code);
+                }
+                if (next.flightRefreshGraph) {
+                  if (stylesheet || flightRefresh) flightRefreshPins.push(next);
+                  else flightRefreshPins = [next];
+                } else {
+                  flightRefreshPins = [];
+                }
                 current = next;
                 return {
                   type: "update",
@@ -297,6 +364,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   ...(reactRefresh && { reactRefresh }),
                 };
               } catch (error) {
+                if (candidateDirectory)
+                  await rm(candidateDirectory, { recursive: true, force: true }).catch(() => {});
                 if (next)
                   await rm(next.directory, { recursive: true, force: true }).catch(() => {});
                 return {
@@ -357,8 +426,25 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               root: srcRoot,
               browserReload,
               async fetch(request) {
-                const path = new URL(request.url).pathname;
+                const { pathname: path, search } = new URL(request.url);
                 if (startFlight) {
+                  if (new URLSearchParams(search).has("forge-revision")) {
+                    const revision = flightRevisions.get(path + search);
+                    if (!revision) return new Response(null, { status: 404 });
+                    if (request.method !== "GET")
+                      return new Response(null, { status: 405, headers: { allow: "GET" } });
+                    return revision(request);
+                  }
+                  const patch = flightRefreshAssets.get(path + search);
+                  if (patch && (request.method === "GET" || request.method === "HEAD"))
+                    return new Response(request.method === "HEAD" ? null : patch, {
+                      headers: {
+                        "content-type": "text/javascript; charset=utf-8",
+                        "cache-control": "no-store",
+                      },
+                    });
+                  if (new URLSearchParams(search).has("forge-refresh-from"))
+                    return new Response(null, { status: 404 });
                   const prefix = /^\/_forge\/start\/dev-[a-f0-9]{32}\//.exec(path)?.[0];
                   if (prefix)
                     return (
@@ -374,7 +460,12 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 const response = await generation.fetch(request);
                 return request.method === "HEAD"
                   ? response
-                  : browserReload.injectResponse(response, version, generation.refreshBootstrap);
+                  : browserReload.injectResponse(
+                      response,
+                      version,
+                      generation.refreshBootstrap,
+                      generation.revisionUrl,
+                    );
               },
               onChange(paths) {
                 return enqueue(() => rebuild(paths.map((path) => `src/${path}`)));
@@ -390,11 +481,15 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             throw error;
           }
         }
-        const serverEntry =
-          command === "start"
-            ? resolve(outdir, "server.mjs")
-            : (await buildStart(outdir)).serverEntry;
-        if (command === "build") return 0;
+        if (command === "build") {
+          const { serverEntry } = await buildStart(outdir);
+          if (prerenderPaths?.length) {
+            const { default: handler } = await import(pathToFileURL(serverEntry).href);
+            await prerenderStartPaths({ outdir, handler, paths: prerenderPaths });
+          }
+          return 0;
+        }
+        const serverEntry = resolve(outdir, "server.mjs");
         if (!(await Bun.file(serverEntry).exists()))
           throw new Error("Run forge build before forge start");
         const { default: handler } = await import(pathToFileURL(serverEntry).href);

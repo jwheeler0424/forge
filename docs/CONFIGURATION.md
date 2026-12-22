@@ -80,6 +80,22 @@ export default {
 
 Forge compiles application JS, JSX, TS, and TSX before JSX lowering in native browser and monolith builds, and in both browser and SSR bundles for native TanStack Start. It does not transform dependency source, generated server-function modules, or plugin-loaded virtual modules. Microservices builds, delegated framework scripts, and direct, unbundled `server.entry` development use their existing pipeline instead.
 
+## TanStack Start Prerendering
+
+With `tanstackStartPlugin`, set an explicit list of canonical document URLs in `forge.config.ts`:
+
+```ts
+tanstackStart: {
+  prerenderPaths: ["/", "/posts/first"],
+},
+```
+
+After a Forge-managed `forge build`, Forge sends an anonymous `GET` with `Accept: text/html` through the built Start handler for each path. The example writes `dist/public/index.html` and `dist/public/posts/first/index.html`, alongside the browser assets. Dynamic routes need concrete URLs; Forge does not discover routes or expand patterns. Only list public pages whose loader output is safe to publish.
+
+Use root-relative paths without query strings, fragments, encoded segments, or traversal. Redirects, non-200 responses, non-HTML responses, output collisions, and pre-existing destination files fail the build. Use a clean output directory for repeat builds. Prerendering does not remove prior output or roll back pages already written if a later request fails.
+
+An omitted or empty list does nothing. `forge dev` and `forge start` do not prerender; `forge start` still serves the built request handler. To serve the static files directly, deploy `dist/public` to a host that resolves directory URLs to `index.html`. If you delegate to a framework build script, use that framework's prerender configuration instead.
+
 ## TanStack Start Route Stylesheets
 
 With `tanstackStartPlugin`, map a generated lazy route ID to a standalone stylesheet in `forge.config.ts`:
@@ -100,13 +116,13 @@ For native React Start production builds, `tanstackStart: { lazyRouteCss: true }
 
 Forge publishes the original standalone Bun bytes only when it can prove the source ownership and stylesheet order against Bun's full output. Unsupported graphs, including CSS dependencies or URL assets, keep ordinary CSS. Flight and `routeStylesheets` take precedence over this opt-in. Use a clean build directory when changing an opted-in CSS graph; Forge leaves existing output alone and declines the split if it finds stale CSS files.
 
-Ordinary native React Start also supports importing `.module.css` class maps in SSR and browser code. Use the same import for both; the [CSS Modules fixture](../examples/tanstack-start/native-css-modules.test.ts) checks matching scoped classes through hydration. CSS Modules stay on the ordinary import path rather than entering the `lazyRouteCss` split.
+Ordinary native React Start also supports importing `.module.css` class maps in SSR and browser code. Use the same import for both; the [CSS Modules fixture](../examples/tanstack-start/native-css-modules.test.ts) checks matching scoped classes through hydration, including composed classes. CSS Modules stay on the ordinary import path rather than entering the `lazyRouteCss` split.
 
 ## TanStack Start Dev Updates
 
-CSS HMR needs no separate option. In ordinary native Start (including explicitly owned `routeStylesheets`) and in Flight, a CSS-only edit can swap a single emitted stylesheet without reloading the document when Forge verifies that executable behavior and other assets are unchanged. Forge uses Bun's CSS parser, not a separate strict validator: Bun may recover some malformed CSS, while a parser error retains the last good generation. Multiple changed stylesheets, changed CSS Module class exports, and other successful rebuilds that do not qualify for an in-place update fall back to a document reload.
+CSS HMR needs no separate option. Ordinary native Start (including explicitly owned `routeStylesheets`) and Flight can replace one or more emitted stylesheets in a single update when Forge can match the outputs and prove the change is CSS-only. Forge parses candidate CSS with Bun before publishing: Bun may recover some malformed CSS, while a parser error retains the last good generation. The browser loads all replacements before switching them together in the existing link order, preserving app state. A missing or ambiguous link or a failed replacement load triggers a document reload instead of a partial swap. Changed CSS Module class exports and other successful rebuilds that cannot be proved CSS-only also reload unless another in-place update applies. See the [CSS transaction tests](../tests/start-flight-css-hmr.test.ts) and [Chrome tests](../tests/start-flight-css-hmr.chrome.test.ts).
 
-Ordinary native React Start dev can also use React Refresh when the app declares and has installed exactly `react-refresh@0.18.0`. There is no separate Forge flag. This requires the default client entry, with `reactCompiler` off and Flight disabled. The supported boundary is a loaded, isolated `.tsx` leaf under `src/` outside `src/routes/`, with one named component export and no imports other than static imports from `react`. An eligible edit with a compatible hook signature preserves state; incompatible or unverified edits reload on a successful build. Flight does not support React Fast Refresh.
+Ordinary native React Start dev can also use React Refresh when the app declares and has installed exactly `react-refresh@0.18.0`. There is no separate Forge flag. This requires the default client entry, with `reactCompiler` off and Flight disabled. The supported boundary is a loaded, isolated `.tsx` leaf under `src/` outside `src/routes/`, with one named component export and no imports other than static imports from `react`. The [Refresh fixture](../examples/tanstack-start-react-refresh/refresh.test.ts) preserves state for a compatible hook signature and reloads for an incompatible one. Unverified edits also reload on a successful build. Flight has no Fast Refresh: [provider and client-boundary JSX edits](../examples/tanstack-flight-proof/start.test.ts) reload the document and remount client state.
 
 ## TanStack Start Flight Forms
 
@@ -123,7 +139,15 @@ tanstackStart: {
 },
 ```
 
-`nativeForms` is optional and matches exact document paths, not route patterns. The supported React `useActionState` form submits to its mapped document path, including before hydration. The action receives the previous scalar state and `FormData` and returns scalar state (`null`, boolean, string, or finite number). The endpoint accepts same-origin multipart POSTs with text fields only and caps the body at 64 KiB. Forge dispatches the mapped action before the loader and delegates `formState` decoding, rendering, and hydration to React. This does not enable form-state restoration on unregistered paths or for ordinary Start RPC.
+`nativeForms` is optional and matches exact document paths, not route patterns. The target can resolve through supported static forwarding to its defining action. Use `useActionState(nativeFormAction(path), initialState, path)` with the mapped path as the permalink, attach the route POST with `nativeFormRouteOptions({ POST })`, and explicitly return `delegateNativeForm(request, next)` for the requests the route delegates. Forge does not intercept unrelated POSTs.
+
+The delegated form can submit with JavaScript disabled. The action receives the previous scalar state and `FormData` and returns scalar state (`null`, boolean, string, or finite number). Native submissions accept same-origin multipart POSTs with text fields only, up to 64 KiB and 128 fields. Forge dispatches the mapped action before the loader and uses React's `formState` to render the result and hydrate it later without repeating the mutation. The [native form proof](../examples/tanstack-flight-proof/start.test.ts) covers this flow and the hydrated submission. It does not enable form-state restoration on unregistered paths or for ordinary Start RPC. See the [Flight README](../examples/tanstack-flight-proof/README.md#hydrated-react-server-functions) for direct imports and inline actions.
+
+## TanStack Start Server Handlers and Middleware
+
+With the native Rust compiler, a recognized file-route `server` configuration can keep runtime expressions on the server. The [route-handler test](../examples/tanstack-start/native-route-handlers.test.ts) covers local aliases, a `createHandlers` callback with a runtime-computed HTTP method, and route- and method-level middleware. Forge keeps the original server configuration for Start to dispatch and strips proven server-only dependencies from the browser bundle. Opaque route options and private middleware that escapes into browser code are not supported.
+
+For compiled `createServerFn` actions, the [multi-action test](../examples/tanstack-start/native-multi-action-middleware.test.ts) covers direct exports sharing static, nested function middleware and running it in each action's declared order. Browser and SSR callers retain client callbacks but omit server callbacks; providers retain the middleware for their action. This does not lower arbitrary opaque mixed client/server graphs. See the [compiler setup and selection options](../crates/forge-start-compiler/README.md).
 
 ## Framework Scripts
 

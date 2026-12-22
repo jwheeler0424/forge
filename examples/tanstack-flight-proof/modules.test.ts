@@ -19,6 +19,75 @@ const parse = loadFlightParser(root);
 const lower = (source: string) =>
   lowerFlightServerFile("src/actions.ts", source, parse, (name) => name);
 
+test("plans inline Flight actions without exposing module exports", () => {
+  const lowered = lower(`
+    import { offset } from './state';
+    function Provider() {
+      async function add(value: number) { 'use server'; return value + offset; }
+      return add;
+    }
+  `);
+  expect(lowered?.exports.size).toBe(0);
+  expect(lowered?.contents).toContain('"inline:Provider:add"');
+});
+
+test("binds provider parameters and earlier constants at the inline declaration", () => {
+  const lowered = lower(`
+    function Provider({ label }: { label: string }) {
+      const offset = label.length;
+      async function add(value: number) { 'use server'; return label + (offset + value + offset); }
+      return add;
+    }
+  `);
+  expect(lowered?.exports.size).toBe(0);
+  expect(lowered?.contents).toContain('"inline:Provider:add"');
+  expect(lowered?.contents).toContain("__forgeInlineFlightAction(label, offset, value: number)");
+  expect(lowered?.contents).toContain(
+    "__forgeBindFlightAction(__forgeInlineFlightAction, label, offset)",
+  );
+});
+
+test.each([
+  ["let offset = 1;", "", 'captures unsupported local binding "offset"'],
+  ["", "const offset = 1;", 'captures unsupported local binding "offset"'],
+  ["const offset = 1; const early = add;", "", "referenced before its declaration"],
+])(
+  "rejects inline captures that cannot bind at the declaration: %s %s",
+  (before, after, reason) => {
+    expect(() =>
+      lower(`
+    function Provider() {
+      ${before}
+      async function add() { 'use server'; return offset; }
+      ${after}
+      return add;
+    }
+  `),
+    ).toThrow(reason);
+  },
+);
+
+test.each([
+  ["return value;", "value = offset", 'captures local binding "offset" in action parameters'],
+  [
+    "return value; const offset = 1;",
+    "value = offset",
+    'captures local binding "offset" in action parameters',
+  ],
+  ["offset++;", "", "cannot hoist UpdateExpression"],
+  ["return arguments;", "", "cannot hoist arguments"],
+  ["return eval('offset');", "", "cannot hoist eval"],
+])("fails closed on unsafe inline action body: %s (%s)", (body, params, reason) => {
+  expect(() =>
+    lower(`
+    function Provider(offset: number) {
+      async function add(${params}) { 'use server'; ${body} }
+      return add;
+    }
+  `),
+  ).toThrow(reason);
+});
+
 test("registers only direct value exports of a file-level use server module", () => {
   const lowered = lower(`
     // Leading comment

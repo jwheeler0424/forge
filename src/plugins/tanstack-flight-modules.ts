@@ -55,7 +55,31 @@ interface SyntaxNode {
   async?: boolean;
   generator?: boolean;
   declare?: boolean;
+  body?: SyntaxNode | SyntaxNode[];
+  left?: SyntaxNode;
+  params?: SyntaxNode[];
+  typeParameters?: SyntaxNode;
 }
+
+interface ScopePath {
+  node: SyntaxNode;
+  parentPath?: ScopePath;
+  scope: {
+    getBinding(name: string):
+      | {
+          path: ScopePath;
+          scope: { path: ScopePath };
+          constant: boolean;
+          kind: string;
+          referencePaths: ScopePath[];
+        }
+      | undefined;
+  };
+  traverse(visitors: ScopeVisitors): void;
+}
+
+type ScopeVisitors = Record<string, (path: ScopePath) => void>;
+type FlightTraverse = (ast: unknown, visitors: ScopeVisitors) => void;
 
 type FlightParser = (
   code: string,
@@ -71,12 +95,18 @@ type FlightParser = (
   tokens: { start: number; end: number; value?: unknown; type: { label?: string } }[];
 };
 
-export function loadFlightParser(root: string): FlightParser {
+export function loadFlightParser(root: string): FlightParser & { loadScope: () => FlightTraverse } {
   try {
     const app = createRequire(resolve(root, "package.json"));
     const start = createRequire(app.resolve("@tanstack/react-start/package.json"));
-    const routerUtils = start.resolve("@tanstack/router-utils");
-    return (createRequire(routerUtils)("@babel/parser") as { parse: FlightParser }).parse;
+    const routerUtils = createRequire(start.resolve("@tanstack/router-utils"));
+    const { parse } = routerUtils("@babel/parser") as { parse: FlightParser };
+    return Object.assign((...args: Parameters<FlightParser>) => parse(...args), {
+      loadScope() {
+        const dce = createRequire(routerUtils.resolve("babel-dead-code-elimination"));
+        return (dce("@babel/traverse") as { default: FlightTraverse }).default;
+      },
+    });
   } catch (cause) {
     throw new Error(
       "Forge TanStack Start: Flight use server requires the installed TanStack Babel parser",
@@ -117,14 +147,167 @@ function hasNestedServerDirective(value: unknown): boolean {
   );
 }
 
+function lowerInlineFlightAction(
+  file: string,
+  contents: string,
+  ast: ReturnType<FlightParser>,
+  loadScope: (() => FlightTraverse) | undefined,
+  targetId: (name: string) => string,
+) {
+  const reject = (reason: string): never => {
+    throw new Error(
+      `Forge TanStack Start: unsupported inline Flight use server in ${file}: ${reason}`,
+    );
+  };
+  const traverse = loadScope?.() ?? reject("AST scope analysis is unavailable");
+  const names = new Set(
+    ast.tokens
+      .filter(({ type }) => ["name", "jsxName"].includes(type.label ?? ""))
+      .map(({ value }) => value),
+  );
+  const unique = (base: string) => {
+    while (names.has(base)) base += "_";
+    return base;
+  };
+  const hoisted = unique("__forgeInlineFlightAction");
+  const register = unique("__forgeRegisterFlightFile");
+  const bind = unique("__forgeBindFlightAction");
+  let transformed: string | undefined;
+  traverse(ast, {
+    "TSEnumDeclaration|TSModuleDeclaration|TSImportEqualsDeclaration"() {
+      reject("TypeScript runtime scopes are not supported");
+    },
+    Directive(path) {
+      if (!isDirective(path.node, "use server")) return;
+      const body = path.parentPath;
+      const action = body?.parentPath;
+      const ownerBody = action?.parentPath;
+      const owner = ownerBody?.parentPath;
+      const ownerParent = owner?.parentPath;
+      const module = ownerParent?.node.type.startsWith("Export")
+        ? ownerParent.parentPath
+        : ownerParent;
+      if (
+        !action ||
+        action.node.type !== "FunctionDeclaration" ||
+        !asyncFunction(action.node) ||
+        !owner ||
+        owner.node.type !== "FunctionDeclaration" ||
+        module?.node.type !== "Program" ||
+        owner.node.body !== ownerBody?.node ||
+        body?.node !== action.node.body
+      )
+        return reject(
+          "expected a file-level directive or a named async declaration directly inside a top-level provider function",
+        );
+      const actionName = action.node.id;
+      const ownerName = owner.node.id?.name;
+      if (!actionName?.name || !ownerName || !/^[A-Z]/.test(ownerName)) {
+        return reject("expected a named provider component and action function");
+      }
+      const declarationBinding = owner.scope.getBinding(actionName.name);
+      if (declarationBinding?.path !== action || !declarationBinding.constant) {
+        return reject("expected a unique, unmodified action binding");
+      }
+      if (transformed !== undefined)
+        return reject("only one inline action per module is supported");
+
+      const captures = new Set<string>();
+      action.traverse({
+        ReferencedIdentifier(reference) {
+          const name = reference.node.name!;
+          if (name === "eval" || name === "arguments") reject(`cannot hoist ${name}`);
+          const binding = reference.scope.getBinding(name);
+          if (!binding || binding.scope.path.node.type === "Program") return;
+          const { start, end } = binding.scope.path.node;
+          if (start < action.node.start || end > action.node.end) {
+            if (reference.node.start < body.node.start) {
+              reject(`captures local binding ${literal(name)} in action parameters`);
+            }
+            const declaration = binding.path.parentPath;
+            if (
+              !binding.constant ||
+              binding.scope.path !== owner ||
+              (binding.kind !== "param" &&
+                (binding.kind !== "const" ||
+                  declaration?.parentPath !== ownerBody ||
+                  declaration.node.end > action.node.start))
+            )
+              reject(`captures unsupported local binding ${literal(name)}`);
+            captures.add(name);
+          }
+        },
+        "ThisExpression|Super|MetaProperty|JSXElement|JSXFragment|AssignmentExpression|UpdateExpression"(
+          reference,
+        ) {
+          reject(`cannot hoist ${reference.node.type}`);
+        },
+        "ForInStatement|ForOfStatement"(reference) {
+          if (reference.node.left?.type !== "VariableDeclaration")
+            reject("cannot hoist loop assignment");
+        },
+      });
+      const { start, end } = action.node;
+      const count = captures.size;
+      const target = literal(targetId(`inline:${ownerName}:${actionName.name}`));
+      if (count) {
+        if (count > 32) return reject("too many captured arguments");
+        if (declarationBinding.referencePaths.some((reference) => reference.node.start < start)) {
+          return reject("captured action is referenced before its declaration");
+        }
+        const parameter = ast.tokens.find(
+          ({ start, type }) =>
+            start >= (action.node.typeParameters?.end ?? actionName.end) && type.label === "(",
+        )!.end;
+        const prefix = [...captures].join(", ");
+        const declaration =
+          contents.slice(start, actionName.start) +
+          hoisted +
+          contents.slice(actionName.end, parameter) +
+          prefix +
+          (action.node.params?.length ? ", " : "") +
+          contents.slice(parameter, path.node.start) +
+          contents.slice(path.node.end, end);
+        transformed =
+          contents.slice(0, start) +
+          `const ${actionName.name} = ${bind}(${hoisted}, ${prefix});` +
+          contents.slice(end) +
+          `\n${declaration}\nimport { registerFlightFileFunction as ${register}, bindFlightFileFunction as ${bind} } from ${literal(functionsId)};\n` +
+          `${register}(${target}, ${hoisted}, ${count});`;
+        return;
+      }
+      const declaration =
+        contents.slice(start, actionName.start) +
+        hoisted +
+        contents.slice(actionName.end, path.node.start) +
+        contents.slice(path.node.end, end);
+      const first = (ownerBody.node.body as SyntaxNode[])[0]!.start;
+      const withoutAction = contents.slice(0, start) + contents.slice(end);
+      transformed =
+        withoutAction.slice(0, first) +
+        `var ${actionName.name} = ${hoisted};\n` +
+        withoutAction.slice(first) +
+        `\n${declaration}\nimport { registerFlightFileFunction as ${register} } from ${literal(functionsId)};\n` +
+        `${register}(${target}, ${hoisted});`;
+    },
+  });
+  if (transformed === undefined) return reject("no supported action declaration found");
+  return {
+    kind: "inline" as const,
+    exports: new Map<string, string>(),
+    forwards: new Map<string, { source: string; name: string }>(),
+    contents: transformed,
+  };
+}
+
 export function lowerFlightServerFile(
   file: string,
   contents: string,
-  parse: FlightParser,
+  parse: FlightParser & { loadScope?: () => FlightTraverse },
   targetId: (name: string) => string,
 ) {
   if (!contents.includes("use server")) return;
-  const { program, tokens } = parse(contents, {
+  const ast = parse(contents, {
     sourceType: "module",
     sourceFilename: file,
     plugins: [
@@ -134,13 +317,19 @@ export function lowerFlightServerFile(
     createParenthesizedExpressions: true,
     tokens: true,
   });
+  const { program, tokens } = ast;
+  const fileServer = program.directives.some((node) => isDirective(node, "use server"));
+  const client = program.directives.some((node) => isDirective(node, "use client"));
   if (hasNestedServerDirective(program.body)) {
-    throw new Error(
-      `Forge TanStack Start: Flight use server requires a file-level directive: ${file}`,
-    );
+    if (fileServer || client) {
+      throw new Error(
+        `Forge TanStack Start: inline Flight use server requires a provider module: ${file}`,
+      );
+    }
+    return lowerInlineFlightAction(file, contents, ast, parse.loadScope, targetId);
   }
-  if (!program.directives.some((node) => isDirective(node, "use server"))) return;
-  if (program.directives.some((node) => isDirective(node, "use client"))) {
+  if (!fileServer) return;
+  if (client) {
     throw new Error(
       `Forge TanStack Start: Flight module cannot use both use client and use server: ${file}`,
     );
@@ -272,6 +461,7 @@ export function lowerFlightServerFile(
   }
   const binding = unique("__forgeRegisterFlightFile");
   return {
+    kind: "file" as const,
     exports: new Map([...exposed].map(([name, local]) => [name, targets.get(local)!])),
     forwards,
     contents: targets.size
@@ -327,6 +517,7 @@ export function createTanStackFlightModules({
   actionEndpoint,
   loadServerReferences,
   nativeForms,
+  refresh,
 }: {
   root: string;
   boundaries: readonly FlightBoundary[];
@@ -337,6 +528,7 @@ export function createTanStackFlightModules({
   actionEndpoint?: string;
   loadServerReferences?: (path: string) => Promise<ReadonlyMap<string, string> | undefined>;
   nativeForms?: ReadonlyMap<string, string>;
+  refresh?: boolean;
 }) {
   root = resolve(root);
   if (!/^\/(?:[\w-]+\/)*$/.test(assetBase)) throw new Error("Invalid Flight asset base");
@@ -434,6 +626,24 @@ const hook = Object.assign(requireModule, {
 if (globalThis.parcelRequire !== undefined) throw new Error("Flight requires an isolated Parcel decoder realm");
 globalThis.parcelRequire = hook;
 ${
+  !isSsr && refresh
+    ? `
+globalThis.__forgeFlightRefreshBoundary = (prefix, token, previous) => {
+  if (prefix !== ${literal(assetBase)} || globalThis.parcelRequire !== hook || !previous) return;
+  const entry = entries.get(token);
+  const current = loaded.get(token);
+  if (!entry || entry.deps.css.length || !current) return;
+  const [name, ...other] = Object.keys(current);
+  if (other.length || current[name] !== previous) return;
+  return (namespace) => {
+    if (loaded.get(token) !== current || Object.keys(namespace).length !== 1 || !(name in namespace)) return false;
+    loaded.set(token, namespace);
+    return true;
+  };
+};`
+    : ""
+}
+${
   !isSsr && actionEndpoint
     ? `${nativeForms?.size ? `const forms = new Map(${literal([...nativeForms])});` : ""}
 codec.setServerCallback(async (id, args) => {
@@ -487,14 +697,16 @@ ${isSsr ? "" : "export function createFromFetch(response) { return codec.createF
 const actions = new Map();
 const registered = new WeakSet();
 const asyncPrototype = Object.getPrototypeOf(async function () {});
+const scalar = (value) => value === null || typeof value === "boolean" ||
+  typeof value === "string" || Number.isFinite(value);
 let sealed = false;
-function register(moduleId, name, fn) {
+function register(moduleId, name, fn, captures = 0) {
   const id = moduleId + "#" + name;
   if (sealed || actions.has(id) ||
       typeof fn !== "function" || Object.getPrototypeOf(fn) !== asyncPrototype || registered.has(fn)) {
     throw new Error("Forge Flight requires a unique top-level async Server Function registration");
   }
-  actions.set(id, registerServerReference(fn, moduleId, name));
+  actions.set(id, { action: registerServerReference(fn, moduleId, name), captures });
   registered.add(fn);
   return fn;
 }
@@ -504,11 +716,17 @@ export function registerFlightServerFunction(name, fn) {
   }
   return register("forge:action", name, fn);
 }
-export function registerFlightFileFunction(name, fn) {
+export function registerFlightFileFunction(name, fn, captures = 0) {
   if (typeof name !== "string" || !/^[a-f0-9]{24}$/.test(name)) {
     throw new Error("Forge Flight requires a valid file Server Function target");
   }
-  return register("forge:file", name, fn);
+  return register("forge:file", name, fn, captures);
+}
+export function bindFlightFileFunction(fn, ...captures) {
+  if (!registered.has(fn) || !captures.every(scalar)) {
+    throw new Error("Forge Flight only supports scalar inline action captures");
+  }
+  return fn.bind(null, ...captures);
 }
 export function sealFlightServerFunctions() { sealed = true; }
 ${
@@ -517,14 +735,13 @@ ${
 const forms = new Map(${literal([...nativeForms])});
 const formLimit = 65_536;
 const formError = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
-const scalar = (value) => value === null || typeof value === "boolean" ||
-  typeof value === "string" || Number.isFinite(value);
 export async function dispatchNativeForm(request) {
   if (request.method !== "POST") return formError(405);
   const url = new URL(request.url);
   const id = forms.get(url.pathname);
-  const action = actions.get(id);
-  if (!action) return formError(404);
+  const entry = actions.get(id);
+  if (!entry || entry.captures) return formError(404);
+  const { action } = entry;
   if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return formError(403);
   const type = request.headers.get("content-type") ?? "";
   if (!/^multipart\\/form-data\\s*;\\s*boundary=(?:"[\\w'+.()-]{1,70}"|[\\w'+.()-]{1,70})$/i.test(type) || !request.body) return formError(415);
@@ -604,8 +821,9 @@ export async function dispatchNativeForm(request) {
 export async function dispatchFlightServerFunction(request) {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   if (request.headers.get("origin") !== new URL(request.url).origin) return new Response(null, { status: 403 });
-  const action = actions.get(request.headers.get("x-forge-flight-action"));
-  if (!action) return new Response(null, { status: 404 });
+  const entry = actions.get(request.headers.get("x-forge-flight-action"));
+  if (!entry) return new Response(null, { status: 404 });
+  const { action, captures } = entry;
   if (request.headers.get("content-type") !== "text/plain" || !request.body) return new Response(null, { status: 415 });
   let args;
   try {
@@ -627,7 +845,7 @@ export async function dispatchFlightServerFunction(request) {
       body += decoder.decode();
     } finally { reader.releaseLock(); }
     const model = JSON.parse(body);
-    if (!Array.isArray(model) || model.length > 32 || !model.every(value => value === null ||
+    if (!Array.isArray(model) || model.length < captures || model.length > 32 || !model.every(value => value === null ||
       typeof value === "boolean" || Number.isFinite(value) ||
       (typeof value === "string" && (!value.startsWith("$") || value.startsWith("$$"))))) {
       return new Response(null, { status: 400 });

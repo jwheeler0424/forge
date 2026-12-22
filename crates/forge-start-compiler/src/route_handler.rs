@@ -190,14 +190,14 @@ fn route_options<'node, 'arena>(
     route.ok_or(UnsupportedModule)
 }
 
-struct Bindings<'node, 'arena> {
+pub(super) struct Bindings<'node, 'arena> {
     semantic: &'node Semantic<'arena>,
-    constants: HashMap<SymbolId, (&'node Expression<'arena>, Span)>,
+    pub(super) constants: HashMap<SymbolId, (&'node Expression<'arena>, Span)>,
     functions: HashMap<SymbolId, Span>,
 }
 
 impl<'node, 'arena> Bindings<'node, 'arena> {
-    fn new(program: &'node Program<'arena>, semantic: &'node Semantic<'arena>) -> Self {
+    pub(super) fn new(program: &'node Program<'arena>, semantic: &'node Semantic<'arena>) -> Self {
         let constants = program
             .body
             .iter()
@@ -264,19 +264,19 @@ impl<'node, 'arena> Bindings<'node, 'arena> {
         }
     }
 
-    fn references_within(&self, symbol: SymbolId, removed: &[Span]) -> bool {
+    pub(super) fn references_within(&self, symbol: SymbolId, removed: &[Span]) -> bool {
         self.reference_spans(symbol)
             .all(|reference| contains_span(removed, reference))
     }
 
-    fn reference_spans(&self, symbol: SymbolId) -> impl Iterator<Item = Span> + '_ {
+    pub(super) fn reference_spans(&self, symbol: SymbolId) -> impl Iterator<Item = Span> + '_ {
         self.semantic
             .scoping()
             .get_resolved_references(symbol)
             .map(|reference| self.semantic.nodes().get_node(reference.node_id()).span())
     }
 
-    fn remove_runtime_dependencies(&self, opaque: &[Span], removed: &mut Vec<Span>) {
+    pub(super) fn remove_runtime_dependencies(&self, opaque: &[Span], removed: &mut Vec<Span>) {
         if opaque.is_empty() {
             return;
         }
@@ -318,7 +318,7 @@ impl<'node, 'arena> Bindings<'node, 'arena> {
     }
 }
 
-fn contains_span(spans: &[Span], reference: Span) -> bool {
+pub(super) fn contains_span(spans: &[Span], reference: Span) -> bool {
     spans
         .iter()
         .any(|span| reference.start >= span.start && reference.end <= span.end)

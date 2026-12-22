@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -15,23 +15,75 @@ const {
 const { default: solid }: { default: unknown } = await import(solidPresetModule);
 
 test("Forge builds and serves Solid Start SSR and browser assets", async () => {
-  const outdir = await mkdtemp(join(import.meta.dir, ".forge-test-"));
+  const root = await mkdtemp(join(import.meta.dir, ".forge-test-"));
   try {
     expect(await tanstackStartPlugin.detect?.({ root: import.meta.dir })).toBe(true);
     expect(await detectFrameworks(import.meta.dir)).toContain("tanstack-start");
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"dependencies":{"@tanstack/solid-start":"*"}}');
+    await Bun.write(
+      join(root, "src/environment.server.ts"),
+      `
+      globalThis.__forgeSolidEnvironment = "solid-private-source-marker";
+      export const serverValue = () => "server-only";
+    `,
+    );
+    const router = Bun.file(join(root, "src/router.jsx"));
+    await Bun.write(
+      router,
+      (await router.text())
+        .replace(
+          "function Home() {",
+          `
+      import { createClientOnlyFn as client, createIsomorphicFn as iso, createServerOnlyFn as server } from "@tanstack/solid-start";
+      import { serverValue } from "./environment.server";
+      const serverOnly = server(serverValue);
+      const clientOnly = client(() => "client-only");
+      const environment = iso().server(() => "solid-ssr").client(() => "solid-chrome");
+      function result(allowed, blocked) {
+        try { blocked(); } catch { return environment() + ":" + allowed() + ":blocked"; }
+        return "wrong target";
+      }
+      function Home() {
+        const [target, setTarget] = createSignal(typeof window === "undefined"
+          ? result(serverOnly, clientOnly)
+          : document.querySelector("#environment")?.getAttribute("data-target"));
+        onMount(() => setTarget(result(clientOnly, serverOnly)));
+    `,
+        )
+        .replace("<h1>", '<h1 id="environment" data-target={target()}>'),
+    );
+    const outdir = join(root, "dist");
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
     const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({
-      root: import.meta.dir,
+      root,
       outdir,
+      rustCompiler,
     });
+    const serverSource = await Bun.file(serverEntry).text();
+    expect(serverSource).toContain("solid-private-source-marker");
+    expect(serverSource).not.toContain("solid-chrome");
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
     const html = await response.text();
     expect(html).toContain("Solid Start production SSR");
+    expect(html).toContain('data-target="solid-ssr:server-only:blocked"');
     expect(html).toContain(clientUrl);
     const asset = await handler.fetch(new Request(`http://localhost${clientUrl}`));
     expect(asset.status).toBe(200);
     expect(await asset.text()).toBe(await Bun.file(clientEntry).text());
+    for await (const path of new Bun.Glob("**/*").scan({
+      cwd: join(outdir, "public"),
+      absolute: true,
+    })) {
+      const source = await Bun.file(path).text();
+      expect(source).not.toContain("solid-private-source-marker");
+      expect(source).not.toContain("solid-ssr");
+    }
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
       await using browser = new Bun.WebView({ backend: "chrome" });
@@ -46,6 +98,9 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
           if (document.documentElement.dataset.hydrated === "true") { clearTimeout(timeout); clearInterval(interval); resolve(true); }
         }, 20);
       })`);
+      expect(await browser.evaluate('document.querySelector("#environment").dataset.target')).toBe(
+        "solid-chrome:client-only:blocked",
+      );
       await browser.click("#counter");
       expect(await browser.evaluate('document.querySelector("#counter").textContent')).toBe("1");
       expect(exceptions).toEqual([]);
@@ -53,7 +108,7 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
       await listening.stop(true);
     }
   } finally {
-    await rm(outdir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 }, 10_000);
 

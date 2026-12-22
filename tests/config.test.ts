@@ -168,4 +168,20 @@ describe("Phase 1 config", () => {
       /forge\.json.*mode.*development.*production/i,
     );
   });
+
+  test("validates Start prerender path configuration", () => {
+    for (const prerenderPaths of [[], ["/", "/posts/first"]] as const) {
+      expect(validateForgeConfig({ tanstackStart: { prerenderPaths } }).tanstackStart).toEqual({
+        prerenderPaths,
+      });
+    }
+    expect(() => validateForgeConfig({ tanstackStart: { prerenderPaths: "/" } })).toThrow(
+      "tanstackStart.prerenderPaths: expected an array",
+    );
+    for (const path of ["", "posts/first", 42]) {
+      expect(() => validateForgeConfig({ tanstackStart: { prerenderPaths: ["/", path] } })).toThrow(
+        "tanstackStart.prerenderPaths.1: expected a root-relative document path",
+      );
+    }
+  });
 });

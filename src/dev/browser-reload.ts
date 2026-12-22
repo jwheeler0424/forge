@@ -1,4 +1,4 @@
-import type { HmrPayload, HmrReactRefresh, HmrStylesheet } from "./hmr-hub.ts";
+import type { HmrPayload, HmrReactRefresh, HmrStylesheetUpdate } from "./hmr-hub.ts";
 
 export const browserReloadClientPath = "/_forge/browser-reload.js";
 
@@ -9,45 +9,74 @@ const clientSource = String.raw`(() => {
   let reloading = false;
   let lastError;
   let applying;
+  let cancelStyles;
   let staleStyles;
   const obsoleteStyles = new Set();
   const styles = () => [...document.querySelectorAll('link[rel~="stylesheet"]')];
+  const flightSheet = url => /^\/_forge\/start\/dev-[a-f0-9]{32}\/([\w-]+\.css)$/.exec(url.pathname)?.[1];
 
   function reload() {
     if (reloading) return;
     reloading = true;
+    cancelStyles?.();
     location.reload();
   }
 
-  function swapStylesheet(state) {
-    const { from, to } = state.stylesheet;
-    const oldHref = new URL(from, location.href).href;
-    const newHref = new URL(to, location.href).href;
-    const matches = styles().filter(link => link.href === oldHref);
-    const old = matches[0];
-    if (new URL(newHref).origin !== location.origin || matches.length !== 1 ||
-      old.rel !== "stylesheet" || old.disabled || !old.sheet || old.integrity ||
-        styles().some(link => link.href === newHref)) return reload();
+  function swapStylesheets(state) {
+    const links = styles();
+    const pairs = state.stylesheet.replacements ?? [state.stylesheet];
+    const pending = new Map();
+    const destinations = new Set();
+    for (const { from, to } of pairs) {
+      const source = new URL(from, location.href);
+      const target = new URL(to, location.href);
+      const flightName = flightSheet(source);
+      const matches = links.filter(link => {
+        if (link.href === source.href) return true;
+        const url = new URL(link.href, location.href);
+        return flightName && flightName === flightSheet(target) && flightName === flightSheet(url) &&
+          url.origin === location.origin && !url.search && !url.hash && !obsoleteStyles.has(url.href);
+      });
+      const old = matches[0];
+      if (source.origin !== location.origin || target.origin !== location.origin || matches.length !== 1 ||
+          old.rel !== "stylesheet" || old.disabled || !old.sheet || old.integrity || pending.has(old) ||
+          destinations.has(target.href) || links.some(link => link.href === target.href)) return reload();
+      const replacement = old.cloneNode();
+      replacement.media = "not all";
+      replacement.href = target.href;
+      destinations.add(target.href);
+      pending.set(old, { replacement, source: source.href, href: old.href, target: target.href, media: old.getAttribute("media") });
+    }
+    if (!pending.size) return reload();
 
     applying = state.version;
-    const replacement = old.cloneNode();
-    replacement.href = newHref;
-    replacement.media = "not all";
     const timeout = setTimeout(reload, 5000);
-    replacement.addEventListener("error", () => {
+    const staged = new Set([...pending.values()].map(({ replacement }) => replacement));
+    cancelStyles = () => {
       clearTimeout(timeout);
-      reload();
-    }, { once: true });
-    replacement.addEventListener("load", () => {
+      for (const link of staged) link.remove();
+    };
+    let remaining = pending.size;
+    function loaded() {
+      if (reloading || --remaining) return;
       clearTimeout(timeout);
-      if (reloading) return;
-      if (!old.isConnected || old.nextSibling !== replacement || old.href !== oldHref ||
-        replacement.href !== newHref || old.disabled || old.rel !== "stylesheet" ||
-        styles().filter(link => link.href === oldHref).length !== 1) return reload();
-      if (old.hasAttribute("media")) replacement.media = old.media;
-      else replacement.removeAttribute("media");
-      old.remove();
-      obsoleteStyles.add(oldHref);
+      const current = styles().filter(link => !staged.has(link));
+      if (current.length !== links.length || current.some((link, index) => link !== links[index])) return reload();
+      for (const [old, { replacement, href, target, media }] of pending) {
+        if (old.nextSibling !== replacement || old.href !== href || old.disabled || old.integrity ||
+            old.rel !== "stylesheet" || old.getAttribute("media") !== media ||
+            replacement.href !== target || replacement.rel !== "stylesheet" || replacement.disabled ||
+            replacement.media !== "not all" || !replacement.sheet ||
+            current.some(link => link !== old && (link.href === href || link.href === target))) return reload();
+      }
+      cancelStyles = undefined;
+      for (const [old, { replacement, source, href, media }] of pending) {
+        if (media === null) replacement.removeAttribute("media");
+        else replacement.media = media;
+        old.remove();
+        obsoleteStyles.add(source);
+        obsoleteStyles.add(href);
+      }
       if (!staleStyles) {
         staleStyles = new MutationObserver(() => {
           if (styles().some(link => obsoleteStyles.has(link.href))) reload();
@@ -56,8 +85,12 @@ const clientSource = String.raw`(() => {
       }
       version = state.version;
       applying = undefined;
-    }, { once: true });
-    old.after(replacement);
+    }
+    for (const [old, { replacement }] of pending) {
+      replacement.addEventListener("error", reload, { once: true });
+      replacement.addEventListener("load", loaded, { once: true });
+      old.after(replacement);
+    }
   }
 
   async function refreshReact(state) {
@@ -65,8 +98,30 @@ const clientSource = String.raw`(() => {
     const timeout = setTimeout(reload, 5000);
     try {
       const patch = state.reactRefresh;
-      if (!/^\x2f_forge\x2fstart\x2f[\w-]+\.js$/.test(patch.url) ||
+      const valid = patch.flightToken === undefined
+        ? /^\x2f_forge\x2fstart\x2f[\w-]+\.js$/.test(patch.url)
+        : /^forge:flight-[a-f0-9]{24}$/.test(patch.flightToken) &&
+          /^\x2f_forge\x2fstart\x2fdev-[a-f0-9]{32}\x2fflight-[a-f0-9]{24}\.js\?forge-refresh-from=%2F_forge%2Fstart%2Fdev-[a-f0-9]{32}%2F$/.test(patch.url);
+      if (!valid ||
           !await globalThis.__forgeStartRefresh?.(patch)) return reload();
+      version = state.version;
+      applying = undefined;
+    } catch {
+      reload();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function refreshFlight(state) {
+    applying = state.version;
+    const lifetime = new AbortController();
+    const timeout = setTimeout(() => { lifetime.abort(); reload(); }, 5000);
+    try {
+      const { url } = state.flightRevision;
+      if (!/^\x2f_forge\x2fstart\x2fdev-[a-f0-9]{32}\x2fflight\?forge-revision=[a-f0-9]{32}$/.test(url) ||
+          !await globalThis.__forgeApplyFlightRevision?.(url, lifetime.signal)) return reload();
+      if (reloading) return;
       version = state.version;
       applying = undefined;
     } catch {
@@ -86,8 +141,9 @@ const clientSource = String.raw`(() => {
       lastError = state.error;
       if (state.version !== version) {
         if (applying === state.version) return;
-        if (!applying && state.stylesheet?.previousVersion === version) return swapStylesheet(state);
+        if (!applying && state.stylesheet?.previousVersion === version) return swapStylesheets(state);
         if (!applying && state.reactRefresh?.previousVersion === version) return refreshReact(state);
+        if (!applying && state.flightRevision?.previousVersion === version) return refreshFlight(state);
         return reload();
       }
     });
@@ -102,15 +158,21 @@ const clientSource = String.raw`(() => {
 export class BrowserReload {
   private version = crypto.randomUUID();
   private error: string | undefined;
-  private stylesheet: (HmrStylesheet & { previousVersion: string }) | undefined;
+  private stylesheet: (HmrStylesheetUpdate & { previousVersion: string }) | undefined;
   private reactRefresh: (HmrReactRefresh & { previousVersion: string }) | undefined;
+  private flightRevision: { url: string; previousVersion: string } | undefined;
 
   async injectHtml(page: Blob): Promise<string> {
     const script = this.script(this.version);
     return `${await page.text()}\n${script}\n`;
   }
 
-  injectResponse(response: Response, version: string, refreshBootstrap?: string): Response {
+  injectResponse(
+    response: Response,
+    version: string,
+    refreshBootstrap?: string,
+    flightRevision?: string,
+  ): Response {
     if (
       !response.body ||
       response.status < 200 ||
@@ -133,7 +195,7 @@ export class BrowserReload {
       headers.delete(header);
     }
     headers.set("cache-control", "no-store");
-    const script = this.script(version);
+    const script = this.script(version, flightRevision);
     return new HTMLRewriter()
       .on("head", {
         element(head) {
@@ -155,8 +217,9 @@ export class BrowserReload {
       );
   }
 
-  private script(version: string): string {
-    return `<script defer src="${browserReloadClientPath}?v=${encodeURIComponent(version)}"></script>`;
+  private script(version: string, flightRevision?: string): string {
+    const revision = flightRevision ? ` data-forge-flight-revision="${flightRevision}"` : "";
+    return `<script defer src="${browserReloadClientPath}?v=${encodeURIComponent(version)}"${revision}></script>`;
   }
 
   serveClient(method: string): Response {
@@ -178,6 +241,9 @@ export class BrowserReload {
         ...payload.reactRefresh,
         previousVersion: this.version,
       };
+      this.flightRevision = payload.flightRevision
+        ? { url: payload.flightRevision, previousVersion: this.version }
+        : undefined;
       this.version = crypto.randomUUID();
       this.error = undefined;
     } else if (payload.type === "error") {
@@ -192,6 +258,7 @@ export class BrowserReload {
       error: this.error,
       stylesheet: this.stylesheet,
       reactRefresh: this.reactRefresh,
+      flightRevision: this.flightRevision,
     } as const;
   }
 }

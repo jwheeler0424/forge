@@ -6,7 +6,7 @@ const prefix = "/_forge/start/";
 const name = (path: string) => path.replaceAll("\\", "/").replace(/^\.\//, "");
 const scanner = new Bun.Transpiler({ loader: "tsx" });
 
-export async function startReactRefresh(root: string) {
+export async function startReactRefresh(root: string, flightPrefix?: string) {
   const manifestFile = Bun.file(resolve(root, "package.json"));
   if (!(await manifestFile.exists())) return;
   const manifest = await manifestFile.json();
@@ -20,29 +20,30 @@ export async function startReactRefresh(root: string) {
   if (!(await installed.exists()) || (await installed.json()).version !== "0.18.0") return;
   const runtime = resolve(packageDir, "runtime.js");
   const leaves = new Map<string, string>();
-  for await (const path of new Bun.Glob("src/**/*.tsx").scan({ cwd: root })) {
-    const relative = name(path);
-    if (!/^src\/(?!routes\/)(?:[\w-]+\/)*[\w-]+\.tsx$/.test(relative)) continue;
-    const file = resolve(root, path);
-    const source = await Bun.file(file).text();
-    try {
-      const { imports, exports } = scanner.scan(source);
-      if (
-        exports.length === 1 &&
-        /^[A-Z]\w*$/.test(exports[0]!) &&
-        imports.every(({ path, kind }) => path === "react" && kind === "import-statement")
-      ) {
-        leaves.set(file, relative);
-      }
-    } catch {}
-  }
-  if (!leaves.size) return;
+  if (!flightPrefix)
+    for await (const path of new Bun.Glob("src/**/*.tsx").scan({ cwd: root })) {
+      const relative = name(path);
+      if (!/^src\/(?!routes\/)(?:[\w-]+\/)*[\w-]+\.tsx$/.test(relative)) continue;
+      const file = resolve(root, path);
+      const source = await Bun.file(file).text();
+      try {
+        const { imports, exports } = scanner.scan(source);
+        if (
+          exports.length === 1 &&
+          /^[A-Z]\w*$/.test(exports[0]!) &&
+          imports.every(({ path, kind }) => path === "react" && kind === "import-statement")
+        ) {
+          leaves.set(file, relative);
+        }
+      } catch {}
+    }
+  if (!flightPrefix && !leaves.size) return;
   const bootstrap = "forge-start-refresh";
   const build = await Bun.build({
     entrypoints: [bootstrap],
     target: "browser",
     format: "iife",
-    naming: "refresh-[hash].js",
+    naming: flightPrefix ? "refresh.js" : "refresh-[hash].js",
     define: { "process.env.NODE_ENV": '"development"' },
     plugins: [
       {
@@ -54,7 +55,44 @@ export async function startReactRefresh(root: string) {
           }));
           builder.onLoad({ filter: /.*/, namespace: bootstrap }, () => ({
             loader: "js",
-            contents: `
+            contents: flightPrefix
+              ? `
+          import Refresh from ${JSON.stringify(runtime.replaceAll("\\", "/"))};
+          Refresh.injectIntoGlobalHook(globalThis);
+          const prefix = ${JSON.stringify(flightPrefix)};
+          let pending;
+          globalThis.$RefreshSig$ = Refresh.createSignatureFunctionForTransform;
+          globalThis.$RefreshReg$ = (type, id) => {
+            if (pending) pending.push({ type, id });
+            else Refresh.register(type, id);
+          };
+          globalThis.__forgeStartRefresh = async ({ id, url, flightToken }) => {
+            if (pending || !flightToken) return false;
+            const pinnedUrl = new URL(url, location.href);
+            pinnedUrl.searchParams.set("forge-refresh-from", prefix);
+            const family = Refresh.getFamilyByID(id);
+            const replace = globalThis.__forgeFlightRefreshBoundary?.(prefix, flightToken, family?.current);
+            if (!family || !replace) return false;
+            const previous = family.current;
+            pending = [];
+            try {
+              const namespace = await import(pinnedUrl.href);
+              const exports = Object.values(namespace);
+              const [registration] = pending;
+              if (pending.length !== 1 || registration.id !== id || exports.length !== 1 ||
+                  exports[0] !== registration.type || registration.type === previous ||
+                  !Refresh.isLikelyComponentType(registration.type)) return false;
+              Refresh.register(registration.type, id);
+              const result = Refresh.performReactRefresh();
+              return family.current === registration.type && result?.updatedFamilies.size === 1 &&
+                result.updatedFamilies.has(family) && result.staleFamilies.size === 0 &&
+                !Refresh.hasUnrecoverableErrors() && replace(namespace);
+            } finally {
+              pending = undefined;
+            }
+          };
+        `
+              : `
         import Refresh from ${JSON.stringify(runtime.replaceAll("\\", "/"))};
         Refresh.injectIntoGlobalHook(globalThis);
         let pending;
@@ -97,7 +135,11 @@ export async function startReactRefresh(root: string) {
   return {
     leaves,
     entries,
-    asset: { output, url: prefix + name(output.path), type: "text/javascript; charset=utf-8" },
+    asset: {
+      output,
+      url: (flightPrefix ?? prefix) + name(output.path),
+      type: "text/javascript; charset=utf-8",
+    },
   };
 }
 

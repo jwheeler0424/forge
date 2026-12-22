@@ -6,14 +6,15 @@ use std::{
 };
 
 use forge_start_compiler::{
-    Framework, Syntax, analyze_server_functions_for_framework, lower_browser_caller_for_framework,
-    lower_many_server_functions_for_file_for_framework, lower_route_handler_for_framework,
-    lower_server_provider_for_framework, lower_ssr_caller_for_framework,
+    EnvironmentTarget, Framework, Syntax, analyze_server_functions_for_framework,
+    lower_browser_caller_for_framework, lower_many_server_functions_for_file_for_framework,
+    lower_route_handler_for_framework, lower_server_provider_for_framework,
+    lower_ssr_caller_for_framework, transform_environment_functions,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const USAGE: &str = "usage: forge-start-compiler --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | route-v1 <ts|tsx>) [--framework react|vue|solid]";
+const USAGE: &str = "usage: forge-start-compiler --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|_| fail(4, "could not write stdout"))
@@ -23,9 +24,6 @@ fn run() -> io::Result<ExitCode> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
     let first = first.as_deref().and_then(OsStr::to_str);
-    let lower = first == Some("lower-v1");
-    let lower_many = first == Some("lower-many-v1");
-    let route = first == Some("route-v1");
     if first == Some("--abi") {
         if args.next().is_some() {
             return Ok(fail(2, USAGE));
@@ -37,7 +35,7 @@ fn run() -> io::Result<ExitCode> {
     }
     let syntax_arg;
     let syntax = match first {
-        Some("lower-v1" | "lower-many-v1" | "route-v1") => {
+        Some("lower-v1" | "lower-many-v1" | "route-v1" | "env-v1") => {
             syntax_arg = args.next();
             syntax_arg.as_deref().and_then(OsStr::to_str)
         }
@@ -48,7 +46,16 @@ fn run() -> io::Result<ExitCode> {
         Some("tsx") => Syntax::Tsx,
         _ => return Ok(fail(2, USAGE)),
     };
-    let lowering = if lower {
+    let target = if first == Some("env-v1") {
+        match args.next().as_deref().and_then(OsStr::to_str) {
+            Some("browser") => Some(EnvironmentTarget::Browser),
+            Some("server") => Some(EnvironmentTarget::Server),
+            _ => return Ok(fail(2, USAGE)),
+        }
+    } else {
+        None
+    };
+    let lowering = if first == Some("lower-v1") {
         let (Some(id), Some(filename)) = (args.next(), args.next()) else {
             return Ok(fail(2, "lower-v1 requires an ID and filename"));
         };
@@ -59,7 +66,7 @@ fn run() -> io::Result<ExitCode> {
     } else {
         None
     };
-    let many_arguments = if lower_many {
+    let many_arguments = if first == Some("lower-many-v1") {
         let Some(filename) = args.next() else {
             return Ok(fail(2, "lower-many-v1 requires a filename"));
         };
@@ -101,7 +108,10 @@ fn run() -> io::Result<ExitCode> {
         return Ok(fail(3, "stdin is not valid UTF-8"));
     };
 
-    if route {
+    if let Some(target) = target {
+        return write_environment(source, syntax, framework, target);
+    }
+    if first == Some("route-v1") {
         return write_route(source, syntax, framework);
     }
     if let Some((id, filename)) = lowering {
@@ -155,6 +165,28 @@ fn write_analysis(source: &str, syntax: Syntax, framework: Framework) -> io::Res
     };
     stdout.flush()?;
     Ok(status)
+}
+
+fn write_environment(
+    source: &str,
+    syntax: Syntax,
+    framework: Framework,
+    target: EnvironmentTarget,
+) -> io::Result<ExitCode> {
+    let code = match transform_environment_functions(source, syntax, framework, target) {
+        Ok(code) => code,
+        Err(error) => {
+            return Ok(fail(
+                1,
+                &format!("could not project environment functions: {error}"),
+            ));
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "FORGE_START_ENV 1\n{}", code.len())?;
+    stdout.write_all(code.as_bytes())?;
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn write_route(source: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {

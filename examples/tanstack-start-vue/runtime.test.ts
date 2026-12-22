@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart, tanstackStartPlugin } from "../../src/plugins/tanstack-start.ts";
 
-test("Forge renders and hydrates a native Vue Start SFC companion with scoped CSS", async () => {
+test("Forge renders and hydrates a Vue Start SFC companion with external blocks and CSS modules", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
   try {
     await Bun.write(
@@ -41,39 +41,106 @@ test("Forge renders and hydrates a native Vue Start SFC companion with scoped CS
     await Bun.write(
       join(root, "src/routes/index.component.vue"),
       `
-      <script setup lang="ts">
-      import { onMounted, ref } from "vue";
-      import CounterLabel from "../CounterLabel.vue";
-      const count = ref<number>(2);
-      const hydrated = ref(false);
-      onMounted(() => { hydrated.value = true; });
-      </script>
-      <template>
-        <button id="sfc-counter" :data-hydrated="hydrated" @click="count++">
-          <CounterLabel :count="count" />
-        </button>
-      </template>
+      <script src="../blocks/counter.ts"></script>
+      <template src="../blocks/counter.html"></template>
       <style scoped>
       button { color: rgb(12, 34, 56); }
       </style>
+      <style module src="../blocks/counter.css"></style>
+      <style module="named">.marker { font-weight: 700; }</style>
     `,
     );
     await Bun.write(
-      join(root, "src/CounterLabel.vue"),
+      join(root, "src/blocks/counter.ts"),
+      `
+      import { defineComponent, onMounted, ref } from "vue";
+      import { createClientOnlyFn, createIsomorphicFn, createServerOnlyFn } from "@tanstack/vue-start";
+      import CounterLabel from "./CounterLabel.vue";
+      import { privateValue } from "./counter.server";
+      const serverOnly = createServerOnlyFn(privateValue);
+      const clientOnly = createClientOnlyFn(() => "client-only");
+      const environment = createIsomorphicFn().server(() => "vue-ssr").client(() => "vue-chrome");
+      function result(allowed: () => string, blocked: () => string) {
+        try { blocked(); } catch { return environment() + ":" + allowed() + ":blocked"; }
+        return "wrong target";
+      }
+      export default defineComponent({
+        components: { CounterLabel },
+        setup() {
+          const count = ref<number>(2);
+          const hydrated = ref(false);
+          const target = ref(typeof window === "undefined"
+            ? result(serverOnly, clientOnly)
+            : document.querySelector("#sfc-counter")?.getAttribute("data-target"));
+          onMounted(() => { hydrated.value = true; target.value = result(clientOnly, serverOnly); });
+          return { count, hydrated, target };
+        },
+      });
+    `,
+    );
+    await Bun.write(
+      join(root, "src/blocks/counter.server.ts"),
+      'export const privateValue = () => "server-only"; globalThis.__forgeVuePrivate = "vue-private-source-marker";',
+    );
+    await Bun.write(
+      join(root, "src/blocks/counter.html"),
+      `<button id="sfc-counter" :class="[$style.counter, named.marker]" :data-hydrated="hydrated" :data-target="target" @click="count++"><CounterLabel :count="count" /></button>`,
+    );
+    await Bun.write(
+      join(root, "src/blocks/counter.css"),
+      ".counter { background-color: rgb(21, 43, 65); }",
+    );
+    await Bun.write(
+      join(root, "src/blocks/CounterLabel.vue"),
       `
       <script setup lang="ts">defineProps<{ count: number }>();</script>
       <template><span>SFC count: {{ count }}</span></template>
     `,
     );
 
-    const result = await buildTanStackStart({ root, outdir: join(root, "dist") });
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    const result = await buildTanStackStart({ root, outdir: join(root, "dist"), rustCompiler });
+    expect(await Bun.file(result.clientEntry).exists()).toBe(true);
+    const serverSource = await Bun.file(result.serverEntry).text();
+    expect(serverSource).toContain("vue-private-source-marker");
+    expect(serverSource).not.toContain("vue-chrome");
+    for await (const asset of new Bun.Glob("**/*").scan({
+      cwd: join(root, "dist/public"),
+      absolute: true,
+    })) {
+      const source = await Bun.file(asset).text();
+      expect(source).not.toContain("vue-private-source-marker");
+      expect(source).not.toContain("vue-ssr");
+    }
     const { default: server } = await import(pathToFileURL(result.serverEntry).href);
     const response = await server.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
     const html = await response.text();
+    expect(html).toContain('data-target="vue-ssr:server-only:blocked"');
     const scope = html.match(/<button[^>]+\b(data-v-[\da-f]+)\b/)?.[1];
     expect(scope).toBeDefined();
+    const classes = html.match(/<button[^>]+\bclass="([^"]+)"/)?.[1];
+    expect(classes?.split(" ")).toHaveLength(2);
     expect(html).toContain("SFC count: 2");
+    const stylesheets = Array.from(
+      html.matchAll(/<link\b[^>]*\bhref="([^"\s]+\.css)"/g),
+      (match) => match[1],
+    );
+    expect(stylesheets.length).toBeGreaterThan(0);
+    const css = (
+      await Promise.all(
+        stylesheets.map(async (url) => {
+          const asset = await server.fetch(new Request(new URL(url, "http://localhost/")));
+          expect(asset.status).toBe(200);
+          return asset.text();
+        }),
+      )
+    ).join("\n");
+    for (const name of classes!.split(" ")) expect(css).toContain(`.${name}`);
+    expect(css).toContain(`[${scope}]`);
 
     using listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
     await using browser = new Bun.WebView({ backend: "chrome" });
@@ -87,8 +154,16 @@ test("Forge renders and hydrates a native Vue Start SFC companion with scoped CS
       await Bun.sleep(25);
     } while (!deadline.aborted);
     expect(hydrated).toBe("true");
+    expect(await browser.evaluate(`${counter}.dataset.target`)).toBe(
+      "vue-chrome:client-only:blocked",
+    );
     expect(await browser.evaluate(`${counter}.hasAttribute(${JSON.stringify(scope)})`)).toBe(true);
+    expect(await browser.evaluate(`${counter}.className`)).toBe(classes);
     expect(await browser.evaluate(`getComputedStyle(${counter}).color`)).toBe("rgb(12, 34, 56)");
+    expect(await browser.evaluate(`getComputedStyle(${counter}).backgroundColor`)).toBe(
+      "rgb(21, 43, 65)",
+    );
+    expect(await browser.evaluate(`getComputedStyle(${counter}).fontWeight`)).toBe("700");
     await browser.click("#sfc-counter");
     expect(await browser.evaluate(`${counter}.textContent.trim()`)).toBe("SFC count: 3");
   } finally {
@@ -96,38 +171,63 @@ test("Forge renders and hydrates a native Vue Start SFC companion with scoped CS
   }
 }, 15_000);
 
-test("Forge rejects unsupported Start transforms inside Vue SFC scripts", async () => {
-  const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
-  try {
-    await Bun.write(
-      join(root, "package.json"),
-      '{"dependencies":{"@tanstack/vue-start":"1.170.1"}}',
-    );
-    await Bun.write(
-      join(root, "src/router.ts"),
-      `
+test.each([
+  ["inline", undefined, "unsupported server or environment transform in src/Page.vue"],
+  ["external", "page.ts", "unsupported server or environment transform in src/blocks/page.ts"],
+  [
+    "server-only",
+    "page.server.ts",
+    "server-only file in the browser graph: src/blocks/page.server.ts",
+  ],
+  ["unproven helper", undefined, "could not project browser environment functions in src/Page.vue"],
+] as const)(
+  "Forge rejects %s Vue SFC scripts that cannot be shipped",
+  async (kind, file, diagnostic) => {
+    const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
+    try {
+      await Bun.write(
+        join(root, "package.json"),
+        '{"dependencies":{"@tanstack/vue-start":"1.170.1"}}',
+      );
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `
       import { createRootRoute, createRouter } from "@tanstack/vue-router";
       import Page from "./Page.vue";
       export function getRouter() { return createRouter({ routeTree: createRootRoute({ component: Page }) }); }
     `,
-    );
-    await Bun.write(
-      join(root, "src/Page.vue"),
-      `
-      <script setup>
+      );
+      const script = `
       import { createClientOnlyFn } from "@tanstack/vue-start";
-      const greeting = createClientOnlyFn(() => "client only");
-      </script>
-      <template><div>{{ greeting() }}</div></template>
-    `,
-    );
-    await expect(buildTanStackStart({ root, outdir: join(root, "dist") })).rejects.toThrow(
-      "unsupported server or environment transform in src/Page.vue",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      ${kind === "unproven helper" ? "const wrap = createClientOnlyFn;" : ""}
+      const greeting = ${kind === "unproven helper" ? "wrap" : "createClientOnlyFn"}(() => "client only");
+    `;
+      if (file) {
+        await Bun.write(
+          join(root, "src/blocks", file),
+          kind === "server-only" ? "export default {};" : script,
+        );
+      }
+      await Bun.write(
+        join(root, "src/Page.vue"),
+        `${file ? `<script src="./blocks/${file}"></script>` : `<script setup>${script}</script>`}
+      <template><div>{{ greeting() }}</div></template>`,
+      );
+      const rustCompiler =
+        kind === "unproven helper"
+          ? join(
+              import.meta.dir,
+              `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+            )
+          : undefined;
+      await expect(
+        buildTanStackStart({ root, outdir: join(root, "dist"), rustCompiler }),
+      ).rejects.toThrow(diagnostic);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test.each(["explicit", "automatic"] as const)(
   "dispatches %s Vue actions and file handlers without shipping private code",

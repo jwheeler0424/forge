@@ -82,6 +82,8 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     const {
       flight,
       lazyRouteCss,
+      autoSplitRouteComponents,
+      prerenderPaths,
       routeStylesheets,
       rustCompiler,
       serverFunctionDirectory,
@@ -89,6 +91,23 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     } = input.tanstackStart;
     if (lazyRouteCss !== undefined && typeof lazyRouteCss !== "boolean") {
       fail(file, "tanstackStart.lazyRouteCss", "expected a boolean");
+    }
+    if (autoSplitRouteComponents !== undefined && typeof autoSplitRouteComponents !== "boolean") {
+      fail(file, "tanstackStart.autoSplitRouteComponents", "expected a boolean");
+    }
+    if (prerenderPaths !== undefined) {
+      if (!Array.isArray(prerenderPaths)) {
+        fail(file, "tanstackStart.prerenderPaths", "expected an array of document paths");
+      }
+      for (const [index, path] of prerenderPaths.entries()) {
+        if (typeof path !== "string" || !path.startsWith("/")) {
+          fail(
+            file,
+            `tanstackStart.prerenderPaths.${index}`,
+            "expected a root-relative document path",
+          );
+        }
+      }
     }
     if (flight !== undefined) {
       if (!isRecord(flight)) fail(file, "tanstackStart.flight", "expected an object");

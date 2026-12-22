@@ -29,6 +29,110 @@ fn run(args: &[&str], source: &[u8]) -> Output {
 }
 
 #[test]
+fn environment_targets_strip_opposite_implementations() {
+    let source = br"
+        import { createServerOnlyFn as serverOnly, createClientOnlyFn, createIsomorphicFn, useServerFn } from '@tanstack/vue-start';
+        import { secret } from './secret.server';
+        import { browser } from './browser.client';
+        import './shared';
+        export const server = serverOnly(() => secret('server-private'));
+        export const client = createClientOnlyFn(() => browser('browser-private'));
+        export const both = createIsomorphicFn().server(() => secret(1)).client(() => browser(2));
+        export const shared = useServerFn;
+        export function shadow(serverOnly: Function) { return serverOnly(() => 'shadow'); }
+    ";
+    for (target, keep, remove) in [
+        ("browser", "browser-private", "server-private"),
+        ("server", "server-private", "browser-private"),
+    ] {
+        let output = run(&["env-v1", "ts", target, "--framework", "vue"], source);
+        assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (header, code) = text.split_once('\n').unwrap();
+        assert_eq!(header, "FORGE_START_ENV 1");
+        let (size, code) = code.split_once('\n').unwrap();
+        assert_eq!(size.parse::<usize>().unwrap(), code.len());
+        assert!(code.contains(keep));
+        assert!(!code.contains(remove));
+        assert!(!code.contains(if target == "browser" {
+            "./secret.server"
+        } else {
+            "./browser.client"
+        }));
+        assert!(code.contains("import './shared'"));
+        assert!(code.contains("shared = useServerFn"));
+        assert!(code.contains("serverOnly(() => 'shadow')"));
+    }
+}
+
+#[test]
+fn environment_projection_rejects_unproven_private_code() {
+    for body in [
+        "const builder = iso(); export const leak = builder.server(() => 'secret');",
+        "const half = iso().client(() => 1); export const leak = half.server(() => 'secret');",
+        "const holder = { builder: iso() }; export const leak = holder.builder.server(() => 'secret');",
+        "export const secret = () => 'secret'; export const stub = only(secret); export const other = secret();",
+        "const privateValue = readSecret(); export const stub = only(() => privateValue);",
+        "export const stub = only(() => 1); export * from './private.server';",
+        "export const stub = only(() => 1); export const leak = () => import('./private.server');",
+        "const alias = only; export const leak = alias(() => 'secret');",
+        "export const leak = iso()?.server(() => 'secret');",
+    ] {
+        let source = format!(
+            "import {{ createIsomorphicFn as iso, createServerOnlyFn as only }} from '@tanstack/react-start'; {body}"
+        );
+        let output = run(&["env-v1", "ts", "browser"], source.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{body}");
+        assert!(output.stdout.is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn environment_projection_handles_namespace_mixed_imports_and_nested_expressions() {
+    let source = "import * as Start from '@tanstack/solid-start';
+        import { createServerOnlyFn } from '@tanstack/react-start';
+        import fallback, { type Value, secret, publicValue } from './values';
+        const hidden = () => secret('caf\u{e9}-private');
+        export const one = Start.createIsomorphicFn().server(hidden);
+        export const api = {
+            both: Start.createIsomorphicFn().client(() => Start.createClientOnlyFn(() => publicValue)).server(hidden),
+            publicValue: fallback, alien: createServerOnlyFn(() => 1), runtime: Start.useServerFn };
+        const shared = () => 'shared';
+        export const same = Start.createIsomorphicFn().client(shared).server(shared);
+        export const typed = Start.createClientOnlyFn((arg: Value) => <div>{arg}</div>);
+        before()
+        Start.createClientOnlyFn(() => publicValue)()
+        if (condition) Start.createClientOnlyFn(() => publicValue)()";
+    let output = run(
+        &["env-v1", "tsx", "browser", "--framework", "solid"],
+        source.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "one = (() => {})",
+        "<div>{arg}</div>",
+        "type Value, publicValue",
+        "alien: createServerOnlyFn",
+        "runtime: Start.useServerFn",
+        "same = (shared)",
+        "before()\n        ;(",
+        "if (condition) (() => publicValue)()",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    for removed in [
+        "hidden",
+        "secret",
+        "private",
+        "Start.createIsomorphicFn",
+        "Start.createClientOnlyFn",
+    ] {
+        assert!(!text.contains(removed), "{removed} leaked in {text}");
+    }
+}
+
+#[test]
 fn reports_abi_without_reading_stdin() {
     let mut child = command(&["--abi"])
         .stdin(Stdio::piped())

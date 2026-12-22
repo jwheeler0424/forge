@@ -1,5 +1,8 @@
 declare module "forge-start:flight" {
   export function loadFlight(signal?: AbortSignal): Promise<import("react").ReactNode>;
+  export function registerFlightRevision(
+    apply: (value: import("react").ReactNode) => boolean,
+  ): () => void;
 }
 
 declare module "forge-start:native-forms" {

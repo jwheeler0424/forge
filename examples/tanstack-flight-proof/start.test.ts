@@ -11,6 +11,136 @@ import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
 
+test.each([false, true])(
+  "Flight SSR hydrates and calls an inline action in Chrome (captures: %s)",
+  async (captured) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-inline-action-"));
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const providerPath = join(root, "src/flight-provider.tsx");
+      const providerSource = `
+      import { renderServerComponent } from "@tanstack/react-start/rsc";
+      import { Counter } from "../counter";
+      import { offset } from "./inline-state.server";
+      function FlightPage(${captured ? "{ initial, bonus }: { initial: number; bonus: number }" : ""}) {
+        ${captured ? "const local = initial * 2;" : ""}
+        async function add(value: number) {
+          "use server";
+          if (typeof value !== "number") throw new Error("inline action requires a number");
+          ${captured ? 'if (typeof bonus !== "number" || typeof local !== "number") throw new Error("inline captures require numbers");' : ""}
+          return value + offset${captured ? " + bonus + local" : ""};
+        }
+        return <Counter initial={${captured ? "initial" : "7"}} add={add} />;
+      }
+      export const renderFlight = () => renderServerComponent(${
+        captured
+          ? "<><FlightPage initial={7} bonus={2} /><FlightPage initial={11} bonus={5} /></>"
+          : "<FlightPage />"
+      });
+    `;
+      await Promise.all([
+        Bun.write(providerPath, providerSource),
+        Bun.write(
+          join(root, "src/inline-state.server.ts"),
+          'export const offset = Number("0000082");',
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `
+        "use client";
+        import { useState } from "react";
+        export function Counter({ initial, add }: { initial: number; add: (value: number) => Promise<number> }) {
+          const [count, setCount] = useState(initial);
+          return <button id={"inline-action-" + initial} onClick={async () => setCount(await add(count))}>Inline: {count}</button>;
+        }
+      `,
+        ),
+      ]);
+      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const id = createHash("sha256")
+        .update(JSON.stringify(["src/flight-provider.tsx", "inline:FlightPage:add"]))
+        .digest("hex")
+        .slice(0, 24);
+      const server = await serveBuiltStart(serverEntry);
+      try {
+        const document = await fetch(server.url);
+        expect(document.status).toBe(200);
+        const html = await document.text();
+        expect(html).toContain('id="inline-action-7">Inline: <!-- -->7');
+        if (captured) expect(html).toContain('id="inline-action-11">Inline: <!-- -->11');
+        expect(html).toContain(`forge:file#${id}`);
+        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        try {
+          const page = await browser.newPage();
+          page.setDefaultTimeout(8_000);
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          await page.goto(server.url.href);
+          const cases = captured
+            ? [
+                { initial: 7, result: 105, args: [2, 14, 7] },
+                { initial: 11, result: 120, args: [5, 22, 11] },
+              ]
+            : [{ initial: 7, result: 89, args: [7] }];
+          for (const { initial, result, args } of cases) {
+            const posted = page.waitForResponse(
+              (response) => response.request().method() === "POST",
+            );
+            await page.getByRole("button", { name: `Inline: ${initial}`, exact: true }).click();
+            const response = await posted;
+            expect(response.status()).toBe(200);
+            expect(response.request().headers()["x-forge-flight-action"]).toBe(`forge:file#${id}`);
+            expect(response.request().postDataJSON()).toEqual(args);
+            await page.getByRole("button", { name: `Inline: ${result}`, exact: true }).waitFor();
+          }
+          expect(errors).toEqual([]);
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await server.stop();
+      }
+      const outdir = dirname(serverEntry);
+      const marker = "inline action requires a number";
+      const dependency = "0000082";
+      const provider = await Bun.file(join(outdir, "flight-provider.mjs")).text();
+      expect(provider).toContain(marker);
+      expect(provider).toContain(dependency);
+      if (captured) expect(provider).toContain("inline captures require numbers");
+      for await (const file of new Bun.Glob("**/*.{js,mjs}").scan(outdir)) {
+        if (file === "flight-provider.mjs") continue;
+        const source = await Bun.file(join(outdir, file)).text();
+        expect(source).not.toContain(marker);
+        expect(source).not.toContain(dependency);
+        expect(source).not.toContain("inline captures require numbers");
+      }
+
+      const counter = join(root, "counter.tsx");
+      await Promise.all([
+        Bun.write(providerPath, providerSource),
+        Bun.write(join(root, "src/inline-leak.tsx"), providerSource),
+        Bun.write(
+          counter,
+          `${await Bun.file(counter).text()}
+        export { renderFlight } from "./src/inline-leak";
+      `,
+        ),
+      ]);
+      await expect(buildTanStackStart({ root, outdir: "consumer", flight })).rejects.toThrow(
+        "inline Flight actions are provider-only: src/inline-leak.tsx",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 test("Flight SSR hydrates a direct action import and dispatches its defining ID", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-flight-direct-action-"));
   try {
@@ -116,6 +246,14 @@ test("Flight SSR hydrates a direct action import and dispatches its defining ID"
     } finally {
       await server.stop();
     }
+    const action = join(root, "src/direct-action.ts");
+    await Promise.all([
+      Bun.write(join(root, "src/late-client.ts"), '"use client"; export function LateClient() {}'),
+      Bun.write(action, `${await Bun.file(action).text()}\nimport "./late-client";`),
+    ]);
+    await expect(buildTanStackStart({ root, outdir: "late-boundary", flight })).rejects.toThrow(
+      "consumer-reachable Flight action introduces a new use client boundary: src/late-client.ts",
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -296,6 +434,31 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
       `,
       ),
     ]);
+    const providerPath = join(root, flight.entry);
+    const counterPath = join(root, "counter.tsx");
+    const provider = (await Bun.file(providerPath).text())
+      .replace("{ Counter }", "{ ActionProbe, Counter }")
+      .replace(
+        "async function FlightPage() {",
+        `async function FlightPage() {
+        async function pinnedAction(value: number) {
+          "use server";
+          return value + 41;
+        }`,
+      )
+      .replace("<Caption />", "<Caption /><ActionProbe action={pinnedAction} />");
+    await Promise.all([
+      Bun.write(providerPath, provider),
+      Bun.write(
+        counterPath,
+        `${await Bun.file(counterPath).text()}
+        export function ActionProbe({ action }: { action: (value: number) => Promise<number> }) {
+          const [result, setResult] = useState<number>();
+          return <><button onClick={async () => setResult(await action(result === undefined ? 1 : 2))}>Run pinned action</button>
+            <output>Action result: {result}</output></>;
+        }`,
+      ),
+    ]);
     const child = Bun.spawn(
       [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
       {
@@ -367,16 +530,48 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           await counter.click();
           await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
 
-          const provider = await Bun.file(join(root, flight.entry)).text();
+          const heading = await page.getByRole("heading", { name: "Start Flight" }).elementHandle();
+          const runAction = async (result: number) => {
+            const [response] = await Promise.all([
+              page.waitForResponse((response) => response.request().method() === "POST"),
+              page.getByRole("button", { name: "Run pinned action" }).click(),
+            ]);
+            expect(response.status()).toBe(200);
+            await page.getByText(`Action result: ${result}`).waitFor();
+            return [response.url(), response.request().headers()["x-forge-flight-action"]];
+          };
+          const pinnedAction = await runAction(42);
           const providerEdit = await change(
             flight.entry,
             provider.replace("Start Flight", "Edited Flight"),
             "update",
           );
           expect(providerEdit.stylesheet).toBeUndefined();
-          await page.getByRole("heading", { name: "Edited Flight" }).waitFor();
-          await page.getByRole("button", { name: "Count: 7", exact: true }).waitFor();
-          expect(documents).toBeGreaterThan(1);
+          expect(providerEdit.flightRevision).toMatch(/\?forge-revision=[a-f0-9]{32}$/);
+          const editedHeading = page.getByRole("heading", { name: "Edited Flight" });
+          await editedHeading.waitFor();
+          expect(await editedHeading.evaluate((node, before) => node === before, heading)).toBe(
+            true,
+          );
+          await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
+          expect(documents).toBe(1);
+          expect(await runAction(43)).toEqual(pinnedAction);
+          const exact = new URL(providerEdit.flightRevision, url);
+          expect(firstWire.url()).toBe(exact.href.split("?")[0]);
+          const [baseline, revision, html] = await Promise.all([
+            fetch(firstWire.url()),
+            fetch(exact),
+            fetch(new URL("/", url), { headers: { accept: "text/html" } }),
+          ]);
+          expect(await baseline.text()).toContain("Start Flight");
+          expect(await revision.text()).toContain("Edited Flight");
+          const document = await html.text();
+          expect(document).toContain("<h1>Edited Flight</h1>");
+          expect(document).toContain(
+            `data-forge-flight-revision="${exact.pathname}${exact.search}"`,
+          );
+          expect((await fetch(exact, { method: "POST" })).status).toBe(405);
+          expect((await fetch(`${exact}&forge-revision=missing`)).status).toBe(404);
 
           const oldAssets = await page
             .locator('link[rel="modulepreload"]')
@@ -391,6 +586,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(componentEdit.stylesheet).toBeUndefined();
           await page.getByRole("button", { name: "Updated: 7", exact: true }).waitFor();
           const beforeCss = documents;
+          expect(beforeCss).toBeGreaterThan(1);
           const pinnedAssets = await page
             .locator('link[rel="modulepreload"]')
             .evaluateAll((links) => links.map((link) => link.getAttribute("href")!));
@@ -443,6 +639,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(failedImport).toMatchObject({
             message: expect.stringContaining("Flight provider initialization failed"),
           });
+          expect(await (await fetch(exact)).text()).toContain("Edited Flight");
           await counter.click();
           await page.getByRole("button", { name: "Updated: 9", exact: true }).waitFor();
           expect(documents).toBe(beforeRejected);
@@ -451,8 +648,17 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
             "rgb(10, 20, 30)",
           );
-          await change(flight.entry, provider, "update");
+          const beforeActionEdit = documents;
+          const actionEdit = await change(
+            flight.entry,
+            provider.replace("value + 41", "value + 99"),
+            "update",
+          );
+          expect(actionEdit.flightRevision).toBeUndefined();
           await page.getByRole("heading", { name: "Start Flight" }).waitFor();
+          expect(documents).toBeGreaterThan(beforeActionEdit);
+          await counter.waitFor();
+          await runAction(100);
           await page.goto(new URL("/plain", url).href);
           const recoveredWire = page.waitForResponse(
             (response) => response.headers()["content-type"] === "text/x-component",
@@ -534,12 +740,9 @@ test("Flight config makes the legacy client boundary assertion optional", () => 
   ).toThrow("tanstackStart.flight.clientBoundary");
 });
 
-test("Forge rejects implicit Flight and Flight combined with automatic RPC", async () => {
+test("Forge rejects implicit Flight", async () => {
   const options = { root: import.meta.dir, outdir: "unused-flight-test-output" };
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
-  await expect(buildTanStackStart({ ...options, flight, rustCompiler: "unused" })).rejects.toThrow(
-    "Flight requires React",
-  );
 });
 
 test.each(["component", "renderServerComponent"])(
@@ -1005,12 +1208,13 @@ test.each([false, true])(
 );
 
 test.each([
-  { flightResult: false, dev: false },
-  { flightResult: true, dev: false },
-  { flightResult: true, dev: true },
+  { flightResult: false, dev: false, automatic: false },
+  { flightResult: true, dev: false, automatic: false },
+  { flightResult: true, dev: false, automatic: true },
+  { flightResult: true, dev: true, automatic: true },
 ])(
-  "Start action called from SSR and Chrome (Flight result: $flightResult, dev: $dev)",
-  async ({ flightResult, dev }) => {
+  "Start action called from SSR and Chrome (Flight result: $flightResult, dev: $dev, automatic: $automatic)",
+  async ({ flightResult, dev, automatic }) => {
     const root = await mkdtemp(join(tmpdir(), "forge-start-flight-rpc-"));
     try {
       await Promise.all([
@@ -1085,6 +1289,11 @@ test.each([
         .handler(({ data, context }) => result(data, context));
     `,
       );
+      await Bun.write(
+        join(root, "src/unreachable.functions.ts"),
+        `import { createServerFn } from "@tanstack/react-start";
+         export const unreachable = createServerFn().handler(() => "unreachable ordinary RPC");`,
+      );
       const router = join(root, "src/router.tsx");
       const routerSource = await Bun.file(router).text();
       await Bun.write(
@@ -1120,7 +1329,7 @@ test.each([
         root,
         outdir: "dist",
         flight: { entry: flight.entry },
-        serverFunctionModules: [action],
+        ...(!automatic && { serverFunctionModules: [action] }),
         rustCompiler: join(
           import.meta.dir,
           "../../crates/forge-start-compiler/target/debug",
@@ -1146,14 +1355,23 @@ test.each([
       const { serverEntry, clientEntry } = await buildTanStackStart(options);
       if (flightResult) {
         const marker = "Flight provider is outside the react-server graph";
+        const rpcImplementation = "2026-01-02T03:04:05.000Z";
+        let foundRpcImplementation = false;
         for (const dir of [dirname(serverEntry), dirname(clientEntry)]) {
           for (const name of await readdir(dir)) {
             if (!/\.m?js$/.test(name)) continue;
             const contents = await Bun.file(join(dir, name)).text();
+            expect(contents).not.toContain("unreachable ordinary RPC");
             if (name === "flight-provider.mjs") expect(contents).toContain(marker);
             else expect(contents).not.toContain(marker);
+            if (name === "flight-provider.mjs" || dir === dirname(clientEntry)) {
+              expect(contents).not.toContain(rpcImplementation);
+            } else {
+              foundRpcImplementation ||= contents.includes(rpcImplementation);
+            }
           }
         }
+        expect(foundRpcImplementation).toBe(true);
       }
       if (dev) {
         await Bun.write(

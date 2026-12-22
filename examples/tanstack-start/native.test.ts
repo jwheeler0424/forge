@@ -5,6 +5,99 @@ import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start.ts";
 
+test("Forge CLI prerenders configured Start documents into static HTML", async () => {
+  const example = import.meta.dir;
+  const root = await mkdtemp(join(example, ".native-test-"));
+  try {
+    await cp(join(example, "src"), join(root, "src"), { recursive: true });
+    await cp(join(example, "package.json"), join(root, "package.json"));
+    const config = join(root, "forge.config.ts");
+    await Bun.write(
+      config,
+      `import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      export default {
+        plugins: [tanstackStartPlugin],
+        server: { port: 0 },
+        tanstackStart: { prerenderPaths: ["/", "/posts/first"] },
+      };`,
+    );
+    const run = (command: "build" | "dev" | "start", signal: AbortSignal) =>
+      Bun.spawn(
+        [
+          process.execPath,
+          "--no-env-file",
+          "--no-install",
+          join(example, "../../bin/forge.ts"),
+          command,
+          "--config",
+          config,
+        ],
+        {
+          cwd: example,
+          stdout: command === "build" ? "ignore" : "pipe",
+          stderr: "pipe",
+          signal,
+          killSignal: "SIGKILL",
+        },
+      );
+    const child = run("build", AbortSignal.timeout(6000));
+    const [exitCode, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+    expect(exitCode, stderr).toBe(0);
+
+    const publicDir = join(root, "dist/public");
+    const home = Bun.file(join(publicDir, "index.html"));
+    expect(await home.exists()).toBe(true);
+    const html = await home.text();
+    expect(html).toContain('<h1 data-hydrated="false">TanStack Start + Forge</h1>');
+    const post = await Bun.file(join(publicDir, "posts/first/index.html")).text();
+    expect(post).toContain("<h1>Post: first</h1>");
+    expect(await Bun.file(join(publicDir, "posts/second/index.html")).exists()).toBe(false);
+    const clientAsset = post.match(/src="\/(_forge\/start\/[^"/]+\.js)"/)?.[1];
+    expect(clientAsset).toBeDefined();
+    expect(await Bun.file(join(publicDir, clientAsset!)).exists()).toBe(true);
+
+    const repeated = run("build", AbortSignal.timeout(6000));
+    const [repeatedExit, repeatedError] = await Promise.all([
+      repeated.exited,
+      repeated.stderr.text(),
+    ]);
+    expect(repeatedExit).toBe(1);
+    expect(repeatedError).toContain("Start prerender output already exists");
+    expect(await home.text()).toBe(html);
+
+    const source = await Bun.file(config).text();
+    await Bun.write(config, source.replace('["/", "/posts/first"]', '["/api/runtime"]'));
+    for (const command of ["dev", "start"] as const) {
+      const deadline = AbortSignal.timeout(5000);
+      const server = run(command, deadline);
+      if (typeof server.stdout === "number" || !server.stdout)
+        throw new Error("Expected Start stdout");
+      const reader = server.stdout.getReader();
+      const stderr = server.stderr.text();
+      try {
+        let output = "";
+        let url: string | undefined;
+        while (!url) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error(`forge ${command} did not start: ${output}\n${await stderr}`);
+          output += new TextDecoder().decode(value);
+          url = /Forge (?:dev|start) server listening at (http:\/\/\S+)\s/.exec(output)?.[1];
+        }
+        const page = await fetch(new URL("/posts/second", url), { signal: deadline });
+        expect(page.status).toBe(200);
+        expect(await page.text()).toContain("<h1>Post: second</h1>");
+      } finally {
+        server.kill("SIGKILL");
+        await reader.cancel();
+        await server.exited;
+      }
+    }
+    expect(await Bun.file(join(publicDir, "api/runtime/index.html")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+}, 25000);
+
 test("Forge CLI builds and serves the Start app in dev and production", async () => {
   const root = import.meta.dir;
   const cli = join(root, "../../bin/forge.ts");

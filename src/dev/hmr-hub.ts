@@ -3,17 +3,21 @@ export interface HmrStylesheet {
   to: string;
 }
 
+export type HmrStylesheetUpdate = HmrStylesheet | { replacements: readonly HmrStylesheet[] };
+
 export interface HmrReactRefresh {
   id: string;
   url: string;
+  flightToken?: string;
 }
 
 export interface HmrPayload {
   type: "update" | "restart" | "error";
   paths?: string[];
   message?: string;
-  stylesheet?: HmrStylesheet;
+  stylesheet?: HmrStylesheetUpdate;
   reactRefresh?: HmrReactRefresh;
+  flightRevision?: string;
 }
 
 export type HmrClient = (payload: HmrPayload) => void;
