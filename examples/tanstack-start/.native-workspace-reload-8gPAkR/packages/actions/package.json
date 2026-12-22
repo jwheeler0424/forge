@@ -1,0 +1,1 @@
+{"name":"forge-reload-actions","type":"module","exports":{"./greet":"./src/greet.functions.ts","./label":"./src/label.ts"}}

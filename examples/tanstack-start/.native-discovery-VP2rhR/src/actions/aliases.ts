@@ -1,0 +1,1 @@
+export { first as one, second as two } from "./multiple.functions";

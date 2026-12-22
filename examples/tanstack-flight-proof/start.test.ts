@@ -1,0 +1,1275 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { cp, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright-core";
+import { validateForgeConfig } from "../../src/config/schema";
+import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import config from "./forge.config";
+
+const flight = config.tanstackStart.flight;
+
+test("Flight SSR hydrates a direct action import and dispatches its defining ID", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-direct-action-"));
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    await Promise.all([
+      Bun.write(
+        join(root, "src/direct-state.ts"),
+        `
+        if (globalThis.__directActionLoaded) throw new Error("direct action evaluated outside provider");
+        globalThis.__directActionLoaded = true;
+        export const offset = Number("73");
+      `,
+      ),
+      Bun.write(
+        join(root, "src/direct-action.ts"),
+        `
+        "use server";
+        import { offset } from "./direct-state";
+        export async function add(value: number) {
+          if (typeof value !== "number") throw new Error("direct action requires a number");
+          return value + offset;
+        }
+        export { add as alias };
+      `,
+      ),
+      Bun.write(
+        join(root, "src/direct-forward.ts"),
+        `
+        "use server";
+        export { alias as default } from "./direct-action.ts";
+      `,
+      ),
+      Bun.write(
+        join(root, "src/direct-helper.ts"),
+        `export { default as call } from "./direct-forward";`,
+      ),
+      Bun.write(
+        join(root, "counter.tsx"),
+        `
+        "use client";
+        import { useState } from "react";
+        import { call } from "./src/direct-helper";
+        import "./counter.css";
+        export function Counter({ initial }: { initial: number }) {
+          const [count, setCount] = useState(initial);
+          return <button id="direct-action" onClick={async () => setCount(await call(count))}>Direct: {count}</button>;
+        }
+        export default function Caption() { return null; }
+      `,
+      ),
+    ]);
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      flight,
+    });
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const document = await fetch(server.url);
+      expect(document.status).toBe(200);
+      expect(await document.text()).toContain('id="direct-action">Direct: <!-- -->7');
+      const id = createHash("sha256")
+        .update(JSON.stringify(["src/direct-action.ts", "add"]))
+        .digest("hex")
+        .slice(0, 24);
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(server.url.href);
+        const posted = page.waitForResponse((response) => response.request().method() === "POST");
+        await page.getByRole("button", { name: "Direct: 7", exact: true }).click();
+        const response = await posted;
+        expect(response.status()).toBe(200);
+        expect(response.request().headers()["x-forge-flight-action"]).toBe(`forge:file#${id}`);
+        await page.getByRole("button", { name: "Direct: 80", exact: true }).waitFor();
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+      const outdir = dirname(serverEntry);
+      const provider = await Bun.file(join(outdir, "flight-provider.mjs")).text();
+      expect(provider).toContain("direct action requires a number");
+      expect(provider).toContain("__directActionLoaded");
+      let browserHasReference = false;
+      for await (const file of new Bun.Glob("**/*.{js,mjs}").scan(outdir)) {
+        if (file === "flight-provider.mjs") continue;
+        const source = await Bun.file(join(outdir, file)).text();
+        expect(source).not.toContain("direct action requires a number");
+        expect(source).not.toContain("__directActionLoaded");
+        if (file.replaceAll("\\", "/").startsWith("public/") && source.includes(id)) {
+          browserHasReference = true;
+        }
+      }
+      expect(browserHasReference).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("Flight native forms dispatch before the loader and render action state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-native-forms-"));
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    const formConfig = {
+      ...flight,
+      nativeForms: { "/native-form": "src/native-form-forward.ts#submit" },
+    };
+    const forwarding = join(root, "src/native-form-forward.ts");
+    await Bun.write(
+      forwarding,
+      `"use server"; export { absent as submit } from "./native-form-action.ts";`,
+    );
+    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
+      "Flight forwarding target must be a use server action export",
+    );
+    await Bun.write(join(root, "src/not-an-action.ts"), `export async function increment() {}`);
+    await Bun.write(
+      forwarding,
+      `"use server"; export { increment as submit } from "./not-an-action.ts";`,
+    );
+    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
+      "Flight forwarding target must be a use server action export",
+    );
+    await Bun.write(forwarding, `"use server"; export { submit } from "./native-form-forward.ts";`);
+    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
+      "cyclic Flight use server forwarding",
+    );
+    const definition = join(root, "src/native-form-action.ts");
+    await Bun.write(
+      definition,
+      `${await Bun.file(definition).text()}\nexport { increment as aliased };`,
+    );
+    await Bun.write(
+      forwarding,
+      `"use server"; export { aliased as submit } from "./native-form-action.ts";`,
+    );
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      flight: formConfig,
+    });
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const url = new URL("/native-form", server.url);
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain('id="native-form-state">0</output>');
+      expect(html).toContain("$ACTION_REF_");
+      const definingId = createHash("sha256")
+        .update(JSON.stringify(["src/native-form-action.ts", "increment"]))
+        .digest("hex")
+        .slice(0, 24);
+      expect(html).toContain(`forge:file#${definingId}`);
+      const multipart = new FormData();
+      multipart.set("intent", "increment");
+      const rejected = async (body: FormData, origin: string) =>
+        fetch(url, {
+          method: "POST",
+          body,
+          headers: { origin },
+        });
+      expect((await rejected(multipart, "https://example.invalid")).status).toBe(403);
+      expect((await rejected(multipart, url.origin)).status).toBe(400);
+      const oversized = new FormData();
+      oversized.set("intent", "x".repeat(65_536));
+      expect((await rejected(oversized, url.origin)).status).toBe(413);
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        const posts: string[] = [];
+        page.on("request", (request) => {
+          if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
+        });
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text());
+        });
+        const devtools = await page.context().newCDPSession(page);
+        await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+        await page.goto(url.href);
+        const button = page.getByRole("button", { name: "Increment" });
+        const { root } = await devtools.send("DOM.getDocument");
+        const { nodeId } = await devtools.send("DOM.querySelector", {
+          nodeId: root.nodeId,
+          selector: "form button",
+        });
+        const { attributes } = await devtools.send("DOM.getAttributes", { nodeId });
+        expect(attributes).toEqual(["data-hydrated", "false"]);
+        const { model } = await devtools.send("DOM.getBoxModel", { nodeId });
+        const click = {
+          x: (model.content[0]! + model.content[4]!) / 2,
+          y: (model.content[1]! + model.content[5]!) / 2,
+          button: "left" as const,
+          clickCount: 1,
+        };
+        await page.route(url.href, async (route) => {
+          if (route.request().method() === "POST" && route.request().isNavigationRequest()) {
+            await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+          }
+          await route.continue();
+        });
+        const posted = page.waitForResponse((response) => response.request().method() === "POST");
+        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
+        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
+        const document = await posted;
+        expect(document.request().isNavigationRequest()).toBe(true);
+        expect(document.status()).toBe(200);
+        expect(document.headers()["cache-control"]).toBe("no-store");
+        const postedHtml = await document.text();
+        expect(postedHtml).toContain('id="native-form-state">1</output>');
+        expect(postedHtml).toContain('id="native-form-loader">1</output>');
+        await page.locator('button[data-hydrated="true"]').waitFor();
+        expect(await page.locator("#native-form-state").textContent()).toBe("1");
+        expect(await page.locator("#native-form-loader").textContent()).toBe("1");
+        expect(posts).toEqual(["/native-form"]);
+        expect(errors).toEqual([]);
+        const enhanced = page.waitForResponse((response) => response.request().method() === "POST");
+        await button.click();
+        const action = await enhanced;
+        expect(action.request().isNavigationRequest()).toBe(false);
+        expect(action.status()).toBe(200);
+        expect(await action.json()).toBe(2);
+        await page.locator("#native-form-state").filter({ hasText: /^2$/ }).waitFor();
+        expect(posts).toEqual(["/native-form", "/native-form"]);
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+      const ordinary = await fetch(url, {
+        method: "POST",
+        body: "ordinary",
+        headers: { "content-type": "text/plain; charset=UTF-8" },
+      });
+      expect(await ordinary.text()).toBe("ordinary POST");
+      const other = await fetch(new URL("/plain", server.url), {
+        method: "POST",
+        body: "original body",
+      });
+      expect(other.status).toBe(201);
+      expect(await other.text()).toBe("original body");
+    } finally {
+      await server.stop();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-start-flight-dev-test-"));
+  const deadline = AbortSignal.timeout(45_000);
+  try {
+    await Promise.all([
+      cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+      ...["package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file)),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      Bun.write(
+        join(root, "forge.config.ts"),
+        `
+        import config from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "forge.config.ts")).href)};
+        export default { ...config, server: { port: 0 } };
+      `,
+      ),
+    ]);
+    const child = Bun.spawn(
+      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      {
+        cwd: root,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "inherit",
+      },
+    );
+    const terminate = () => child.kill("SIGKILL");
+    deadline.addEventListener("abort", terminate, { once: true });
+    try {
+      let output = "";
+      let url: URL | undefined;
+      const reader = child.stdout.getReader();
+      try {
+        const decoder = new TextDecoder();
+        while (!url) {
+          const { value, done } = await reader.read();
+          if (done)
+            throw new Error(
+              `Flight dev exited before listening (${await child.exited}): ${output}`,
+            );
+          output += decoder.decode(value, { stream: true });
+          const match = output.match(/Forge dev server listening at (http:\/\/\S+)\s/);
+          if (match) url = new URL(match[1]!);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const endpoint = new URL("/_hmr", url);
+      endpoint.protocol = "ws:";
+      const socket = new WebSocket(endpoint);
+      const next = (type: "open" | "message") =>
+        new Promise<Event>((resolve, reject) => {
+          deadline.throwIfAborted();
+          socket.addEventListener(type, resolve, { once: true, signal: deadline });
+          deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+        });
+      try {
+        await next("open");
+        const change = async (file: string, source: string, type: "update" | "error") => {
+          const event = next("message");
+          await Bun.write(join(root, file), source);
+          const payload = JSON.parse(((await event) as MessageEvent).data);
+          expect(payload).toMatchObject({ type });
+          return payload;
+        };
+        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        try {
+          const page = await browser.newPage();
+          page.setDefaultTimeout(8_000);
+          const errors: string[] = [];
+          let documents = 0;
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("request", (request) => {
+            if (request.resourceType() === "document") documents++;
+          });
+          await page.goto(new URL("/plain", url).href);
+          const wire = page.waitForResponse(
+            (response) => response.headers()["content-type"] === "text/x-component",
+          );
+          await page.getByRole("link", { name: "Open Flight" }).click();
+          const firstWire = await wire;
+          expect(firstWire.status()).toBe(200);
+          expect(await firstWire.text()).toContain("Start Flight");
+          expect(documents).toBe(1);
+          const counter = page.locator('button[data-hydrated="true"]');
+          await counter.click();
+          await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
+
+          const provider = await Bun.file(join(root, flight.entry)).text();
+          const providerEdit = await change(
+            flight.entry,
+            provider.replace("Start Flight", "Edited Flight"),
+            "update",
+          );
+          expect(providerEdit.stylesheet).toBeUndefined();
+          await page.getByRole("heading", { name: "Edited Flight" }).waitFor();
+          await page.getByRole("button", { name: "Count: 7", exact: true }).waitFor();
+          expect(documents).toBeGreaterThan(1);
+
+          const oldAssets = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((links) => links.map((link) => link.getAttribute("href")!));
+          expect(oldAssets.length).toBeGreaterThan(0);
+          const boundary = await Bun.file(join(root, "counter.tsx")).text();
+          const componentEdit = await change(
+            "counter.tsx",
+            boundary.replace("Count: ", "Updated: "),
+            "update",
+          );
+          expect(componentEdit.stylesheet).toBeUndefined();
+          await page.getByRole("button", { name: "Updated: 7", exact: true }).waitFor();
+          const beforeCss = documents;
+          const pinnedAssets = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((links) => links.map((link) => link.getAttribute("href")!));
+          await counter.click();
+          await page.getByRole("button", { name: "Updated: 8", exact: true }).waitFor();
+          const plain = await browser.newPage();
+          await plain.goto(new URL("/plain", url).href);
+          const plainReload = plain.waitForEvent("load", {
+            timeout: 8_000,
+          });
+          const [css] = await Promise.all([
+            change("counter.css", ".flight-counter { color: rgb(10, 20, 30); }", "update"),
+            plainReload,
+          ]);
+          await plain.close();
+          expect(css.stylesheet).toBeDefined();
+          await expect
+            .poll(() => counter.evaluate((button) => getComputedStyle(button).color))
+            .toBe("rgb(10, 20, 30)");
+          await page.getByRole("button", { name: "Updated: 8", exact: true }).waitFor();
+          expect(documents).toBe(beforeCss);
+          const newAssets = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((links) => links.map((link) => link.getAttribute("href")!));
+          expect(newAssets).not.toEqual(oldAssets);
+          expect(new Set(newAssets)).toEqual(new Set(pinnedAssets));
+          const previousCss = await fetch(new URL(css.stylesheet.from, url));
+          expect(previousCss.status).toBe(200);
+          expect(await previousCss.text()).toContain("#7b2d43");
+          for (const asset of oldAssets)
+            expect((await fetch(new URL(asset, url))).status).toBe(200);
+          const previousFlight = await fetch(firstWire.url());
+          expect(previousFlight.status).toBe(200);
+          expect(await previousFlight.text()).toContain("Start Flight");
+
+          const beforeRejected = documents;
+          const rejected = await change(
+            flight.entry,
+            `import "./missing-flight-module";\n${provider}`,
+            "error",
+          );
+          expect(rejected).toMatchObject({
+            message: expect.stringContaining("missing-flight-module"),
+          });
+          const failedImport = await change(
+            flight.entry,
+            `throw new Error("Flight provider initialization failed");\n${provider}`,
+            "error",
+          );
+          expect(failedImport).toMatchObject({
+            message: expect.stringContaining("Flight provider initialization failed"),
+          });
+          await counter.click();
+          await page.getByRole("button", { name: "Updated: 9", exact: true }).waitFor();
+          expect(documents).toBe(beforeRejected);
+          await page.reload();
+          await page.getByRole("heading", { name: "Edited Flight" }).waitFor();
+          expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
+            "rgb(10, 20, 30)",
+          );
+          await change(flight.entry, provider, "update");
+          await page.getByRole("heading", { name: "Start Flight" }).waitFor();
+          await page.goto(new URL("/plain", url).href);
+          const recoveredWire = page.waitForResponse(
+            (response) => response.headers()["content-type"] === "text/x-component",
+          );
+          await page.getByRole("link", { name: "Open Flight" }).click();
+          const recovered = await recoveredWire;
+          expect(recovered.status()).toBe(200);
+          expect(recovered.url()).not.toBe(firstWire.url());
+          expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
+            "rgb(10, 20, 30)",
+          );
+          expect(errors).toEqual([]);
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        socket.close();
+      }
+    } finally {
+      deadline.removeEventListener("abort", terminate);
+      terminate();
+      await child.exited;
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 50_000);
+
+function serveBuiltStart(serverEntry: string) {
+  return serveStart([
+    "--eval",
+    `
+    import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+    console.log(server.url.href);
+  `,
+  ]);
+}
+
+async function serveStart(args: string[], cwd?: string) {
+  const child = Bun.spawn([process.execPath, "--no-install", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = child.stdout.getReader();
+  const deadline = AbortSignal.timeout(15_000);
+  const terminate = () => child.kill("SIGKILL");
+  deadline.addEventListener("abort", terminate, { once: true });
+  const stop = async () => {
+    terminate();
+    await output.cancel();
+    await child.exited;
+  };
+  try {
+    let log = "";
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { value, done } = await output.read();
+      if (done) throw new Error(`Start exited before listening (${await child.exited}): ${log}`);
+      log += decoder.decode(value, { stream: true });
+      const match = log.match(/^(?:Forge dev server listening at )?(http:\/\/\S+)\s/m);
+      if (match) return { url: new URL(match[1]!), stop };
+    }
+  } catch (error) {
+    await stop();
+    throw error;
+  } finally {
+    deadline.removeEventListener("abort", terminate);
+  }
+}
+
+test("Flight config makes the legacy client boundary assertion optional", () => {
+  const automatic = { tanstackStart: { flight: { entry: flight.entry } } };
+  expect(validateForgeConfig(automatic)).toEqual(automatic);
+  expect(validateForgeConfig(config)).toEqual(config);
+  expect(() =>
+    validateForgeConfig({ tanstackStart: { flight: { ...flight, clientBoundary: "" } } }),
+  ).toThrow("tanstackStart.flight.clientBoundary");
+});
+
+test("Forge rejects implicit Flight and Flight combined with automatic RPC", async () => {
+  const options = { root: import.meta.dir, outdir: "unused-flight-test-output" };
+  await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
+  await expect(buildTanStackStart({ ...options, flight, rustCompiler: "unused" })).rejects.toThrow(
+    "Flight requires React",
+  );
+});
+
+test.each(["component", "renderServerComponent"])(
+  "Start Flight %s emits shell bytes before a suspended child completes",
+  async (mode) => {
+    const publicRender = mode === "renderServerComponent";
+    const generation = publicRender ? undefined : "0123456789abcdef0123456789abcdef";
+    const endpoint = generation ? `/_forge/start/dev-${generation}/flight` : "/_forge/start-flight";
+    const root = await mkdtemp(join(tmpdir(), "forge-start-flight-stream-"));
+    const shell = "Flight immediate shell";
+    const completion = "Flight deferred completion";
+    const gate = Promise.withResolvers<void>();
+    const gateServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        await gate.promise;
+        return new Response(completion);
+      },
+    });
+    try {
+      await Promise.all([
+        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        ...["package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file)),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      await Bun.write(
+        join(root, flight.entry),
+        `
+      import { Suspense } from "react";
+      ${publicRender ? 'import { renderServerComponent } from "@tanstack/react-start/rsc";' : ""}
+      import { Counter } from "../counter";
+      import SecondCounter from "./counter";
+      async function Deferred() {
+        const response = await fetch(${JSON.stringify(gateServer.url.href)});
+        return <><p>{await response.text()}</p><SecondCounter /></>;
+      }
+      ${publicRender ? "" : "export default "}function FlightPage() {
+        return <main><h1>${shell}</h1><Counter initial={7} /><Suspense fallback={<p>Flight pending</p>}><Deferred /></Suspense></main>;
+      }
+      ${publicRender ? "export const renderFlight = () => renderServerComponent(<FlightPage />);" : ""}
+    `,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: { entry: flight.entry },
+        flightDevGeneration: generation,
+      });
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+      const controller = new AbortController();
+      const userAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]);
+        const htmlResponse = fetch(server.url, {
+          signal,
+          headers: { "user-agent": userAgent },
+        });
+        void htmlResponse.catch(() => {});
+        const response = await fetch(new URL(endpoint, server.url), { signal });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("text/x-component");
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let payload = "";
+        while (!payload.includes(shell)) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error("Flight stream ended before sending the shell");
+          payload += decoder.decode(value, { stream: true });
+        }
+        expect(payload).not.toContain(completion);
+        const html = await htmlResponse;
+        expect(html.status).toBe(200);
+        const htmlReader = html.body!.getReader();
+        const htmlDecoder = new TextDecoder();
+        let markup = "";
+        while (!markup.includes("<p>Flight pending</p>")) {
+          const { done, value } = await htmlReader.read();
+          if (done) throw new Error("SSR stream ended before sending the fallback");
+          markup += htmlDecoder.decode(value, { stream: true });
+        }
+        expect(markup).toContain(`<h1>${shell}</h1>`);
+        expect(markup).not.toContain(completion);
+
+        const page = await browser.newPage({ userAgent });
+        page.setDefaultTimeout(5_000);
+        const flightRequests: string[] = [];
+        const errors: string[] = [];
+        page.on("request", (request) => {
+          if (new URL(request.url()).pathname === endpoint) flightRequests.push(request.url());
+        });
+        page.on("pageerror", (error) => errors.push(error.message));
+        await page.goto(server.url.href, { waitUntil: "commit" });
+        await page.getByText("Flight pending", { exact: true }).waitFor();
+        expect(await page.getByText(completion, { exact: true }).count()).toBe(0);
+
+        const abandoned = new AbortController();
+        const abandonedResponse = await handler.fetch(
+          new Request(server.url, {
+            signal: abandoned.signal,
+            headers: { "user-agent": userAgent },
+          }),
+        );
+        const abandonedReader = abandonedResponse.body!.getReader();
+        expect((await abandonedReader.read()).done).toBe(false);
+        const reason = new Error("abandon gated Flight request");
+        abandoned.abort(reason);
+        await expect(abandonedReader.read()).rejects.toThrow(reason.message);
+
+        gate.resolve();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          payload += decoder.decode(value, { stream: true });
+        }
+        expect(payload + decoder.decode()).toContain(completion);
+        for (;;) {
+          const { done, value } = await htmlReader.read();
+          if (done) break;
+          markup += htmlDecoder.decode(value, { stream: true });
+        }
+        expect(markup + htmlDecoder.decode()).toContain(`<p>${completion}</p>`);
+        await page.getByText(completion, { exact: true }).waitFor();
+        const second = page.getByRole("button", { name: "Second: 20", exact: true });
+        await second.click();
+        const hydrated = page.getByRole("button", { name: "Second: 21", exact: true });
+        expect(await hydrated.evaluate((button) => getComputedStyle(button).color)).toBe(
+          "rgb(34, 56, 78)",
+        );
+        expect(flightRequests).toEqual([]);
+        expect(errors).toEqual([]);
+      } finally {
+        gate.resolve();
+        controller.abort();
+        await browser.close();
+        await server.stop(true);
+      }
+    } finally {
+      gate.resolve();
+      await gateServer.stop(true);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  35_000,
+);
+
+test("Forge React Start discovers reachable Flight boundaries and hydrates both in Chrome", async () => {
+  const outdir = await mkdtemp(join(tmpdir(), "forge-start-flight-"));
+  try {
+    const options = { root: import.meta.dir, outdir, flight: { entry: flight.entry } };
+    const { serverEntry } = await buildTanStackStart(options);
+    const assertedDir = join(outdir, "asserted");
+    await buildTanStackStart({ ...options, outdir: assertedDir, flight });
+    await expect(
+      buildTanStackStart({
+        ...options,
+        flight: { ...flight, clientBoundary: "src/unreachable.tsx" },
+      }),
+    ).rejects.toThrow("configured Flight clientBoundary is not reachable");
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const plainUrl = new URL("/plain", server.url);
+      const [response, simultaneous, plainResponse] = await Promise.all([
+        fetch(server.url),
+        fetch(server.url),
+        fetch(plainUrl),
+      ]);
+      expect(response.status).toBe(200);
+      const html = (await response.text()).replaceAll("<!-- -->", "");
+      expect(simultaneous.status).toBe(200);
+      const simultaneousHtml = await simultaneous.text();
+      expect(plainResponse.status).toBe(200);
+      const plain = await plainResponse.text();
+      expect(html).toContain("Start Flight");
+      expect(html).toContain("Count: 7");
+      expect(html).toContain("Second: 20");
+      expect(html).toContain("$RSC");
+      const flightUrl = new URL("/_forge/start-flight", server.url);
+      const wire = await fetch(flightUrl);
+      expect(wire.headers.get("content-type")).toBe("text/x-component");
+      expect(wire.headers.get("cache-control")).toBe("no-store");
+      const payload = await wire.text();
+      const strings = new Map(
+        [...payload.matchAll(/^([\da-f]+):("forge:[\w-]+")$/gm)].map(([, row, value]) => [
+          `$${row}`,
+          JSON.parse(value!) as string,
+        ]),
+      );
+      const references = [
+        ...payload.matchAll(/:I\["([\w$:-]+)","(Counter|default)",\["\1"\]\]/g),
+      ].map(([, token, name]) => ({ id: strings.get(token!) ?? token!, name }));
+      const named = references.find(({ name }) => name === "Counter")?.id;
+      const second = references.find(({ id, name }) => name === "default" && id !== named)?.id;
+      if (!named || !second) throw new Error("Missing Flight client references");
+      expect(references).toContainEqual({ id: named, name: "default" });
+      const boundaryPaths = [named, second].map((id) => `/_forge/start/${id.slice(6)}.js`);
+      for (const path of boundaryPaths) {
+        const preload = `<link rel="modulepreload" href="${path}"`;
+        expect(html).toContain(preload);
+        expect(simultaneousHtml).toContain(preload);
+        expect(plain).not.toContain(path);
+        expect(await Bun.file(join(assertedDir, "public", path.slice(1))).exists()).toBe(true);
+      }
+      const assets = join(outdir, "public", "_forge", "start");
+      const assetNames = await readdir(assets);
+      expect(assetNames.filter((file) => /^flight-[\da-f]+\.js$/.test(file)).sort()).toEqual(
+        boundaryPaths.map((path) => basename(path)).sort(),
+      );
+      const boundaryCss = [];
+      for (const file of assetNames) {
+        const content = await Bun.file(join(assets, file)).text();
+        expect(content).not.toContain("Unreachable Flight marker");
+        if (file.endsWith(".css") && /\.(?:flight|second)-counter\b/.test(content)) {
+          const href = `/_forge/start/${file}`;
+          boundaryCss.push(href);
+          const stylesheet = `<link rel="stylesheet" href="${href}"`;
+          expect(html).toContain(stylesheet);
+          expect(simultaneousHtml).toContain(stylesheet);
+          expect(plain).not.toContain(href);
+        }
+      }
+      expect(boundaryCss).toHaveLength(2);
+      expect((await fetch(flightUrl, { method: "POST" })).status).toBe(405);
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(5_000);
+        const errors: string[] = [];
+        const flightRequests: string[] = [];
+        const browserAssets = new Set<string>();
+        page.on("request", (request) => {
+          if (request.url() === flightUrl.href) flightRequests.push(request.url());
+          browserAssets.add(new URL(request.url()).pathname);
+        });
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error")
+            errors.push(`${message.location().url}: ${message.text()}`);
+        });
+        await page.goto(server.url.href);
+        await page.locator('button[data-hydrated="true"]').waitFor();
+        const counter = page.getByRole("button", { name: "Count: 7", exact: true });
+        expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
+          "rgb(123, 45, 67)",
+        );
+        await counter.click();
+        await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
+        const secondCounter = page.getByRole("button", { name: "Second: 20", exact: true });
+        expect(await secondCounter.evaluate((button) => getComputedStyle(button).color)).toBe(
+          "rgb(34, 56, 78)",
+        );
+        await secondCounter.click();
+        await page.getByRole("button", { name: "Second: 21", exact: true }).waitFor();
+        for (const path of boundaryPaths) expect(browserAssets.has(path)).toBe(true);
+        expect(flightRequests).toEqual([]);
+        await page.goto(plainUrl.href);
+        for (const href of boundaryCss)
+          expect(await page.locator(`link[href="${href}"]`).count()).toBe(0);
+        await page.getByRole("link", { name: "Open Flight" }).click();
+        expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
+          "rgb(123, 45, 67)",
+        );
+        expect(await secondCounter.evaluate((button) => getComputedStyle(button).color)).toBe(
+          "rgb(34, 56, 78)",
+        );
+        expect(flightRequests).toEqual([flightUrl.href]);
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  } finally {
+    await rm(outdir, { recursive: true, force: true });
+  }
+}, 35_000);
+
+test.each([false, true])(
+  "Forge React Start calls a Flight Server Function from hydrated Chrome (automatic: %s)",
+  async (automatic) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-start-flight-function-"));
+    try {
+      await Promise.all([
+        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        cp(join(import.meta.dir, "package.json"), join(root, "package.json")),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      await Bun.write(
+        join(root, flight.entry),
+        automatic
+          ? `
+      import { greet as direct } from "./greetings";
+      import { greet, default as forwardedDefault, farewell } from "./forwarded.ts";
+      import { ActionButton } from "./action-button";
+      export default function FlightPage() {
+        if (greet !== direct) throw new Error("Forwarded action lost its defining binding");
+        return <ActionButton greet={greet} fallback={forwardedDefault} farewell={farewell} />;
+      }
+    `
+          : `
+      import { registerFlightServerFunction } from "forge-start:flight-functions";
+      import { ActionButton } from "./action-button";
+      const greet = registerFlightServerFunction("greet", async (name) => {
+        if (typeof name !== "string") throw new Error("Expected a name");
+        return { greeting: "Server greeted " + name, date: new Date("2026-01-02T03:04:05.000Z") };
+      });
+      export default function FlightPage() { return <ActionButton greet={greet} />; }
+    `,
+      );
+      const actionFile = join(root, "src/greetings.ts");
+      const implementation = "Server greeted ";
+      if (automatic) {
+        await Bun.write(
+          actionFile,
+          `
+        "use server";
+        async function privateGreeting(name: string) { return ${JSON.stringify(implementation)} + name; }
+        export async function greet(name: string) {
+          return { greeting: await privateGreeting(name), date: new Date("2026-01-02T03:04:05.000Z") };
+        }
+        export const farewell = async () => "Goodbye";
+        export default async function () { return "Default greeting"; }
+        export { greet as greetingAlias };
+      `,
+        );
+        await Bun.write(
+          join(root, "src/forwarded.ts"),
+          `
+          "use server";
+          export { greetingAlias as greet, default, farewell } from "./greetings.ts";
+        `,
+        );
+        await Bun.write(
+          join(root, "src/unreachable-action.ts"),
+          `
+        "use server";
+        export function unreachable() { return "UNREACHABLE_ACTION_IMPLEMENTATION"; }
+      `,
+        );
+      }
+      await Bun.write(
+        join(root, "src/action-button.tsx"),
+        `
+      "use client";
+      import { useEffect, useState } from "react";
+      ${automatic ? 'import { greet as direct } from "./forwarded.ts";' : ""}
+      export function ActionButton({ greet, fallback, farewell }) {
+        const [ready, setReady] = useState(false);
+        const [result, setResult] = useState("Waiting for greeting");
+        const [additional, setAdditional] = useState("");
+        useEffect(() => setReady(true), []);
+        return <><button disabled={!ready} onClick={async () => {
+          const value = await ${automatic ? "direct" : "greet"}("$Chrome");
+          setResult(value.greeting + " at " + value.date.toISOString());
+        }}>Greet</button><output>{result}</output>{fallback && <>
+          <button disabled={!ready} onClick={async () => {
+            setAdditional((await Promise.all([fallback(), farewell()])).join(" / "));
+          }}>Run additional actions</button><output>{additional}</output>
+        </>}</>;
+      }
+    `,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: { entry: flight.entry },
+      });
+      const idFor = (name: string) =>
+        createHash("sha256")
+          .update(JSON.stringify(["src/greetings.ts", name]))
+          .digest("hex")
+          .slice(0, 24);
+      if (automatic) {
+        const outdir = dirname(serverEntry);
+        const provider = await Bun.file(join(outdir, "flight-provider.mjs")).text();
+        expect(provider).toContain(implementation);
+        expect(provider).not.toContain("UNREACHABLE_ACTION_IMPLEMENTATION");
+        expect(provider).toContain(idFor("greet"));
+        expect(provider).toContain(idFor("farewell"));
+        expect(provider).toContain(idFor("default"));
+        expect(provider).not.toContain(idFor("privateGreeting"));
+        for await (const file of new Bun.Glob("**/*.{js,mjs}").scan(outdir)) {
+          if (file !== "flight-provider.mjs") {
+            const artifact = await Bun.file(join(outdir, file)).text();
+            expect(artifact).not.toContain(implementation);
+            expect(artifact).not.toContain("Default greeting");
+            expect(artifact).not.toContain("Goodbye");
+          }
+        }
+        await Bun.write(
+          actionFile,
+          (await Bun.file(actionFile).text()).replace(implementation, "Updated greeting "),
+        );
+        const rebuilt = await buildTanStackStart({
+          root,
+          outdir: "rebuilt",
+          flight: { entry: flight.entry },
+        });
+        const updated = await Bun.file(
+          join(dirname(rebuilt.serverEntry), "flight-provider.mjs"),
+        ).text();
+        expect(updated).toContain("Updated greeting ");
+        expect(updated).toContain(idFor("greet"));
+        expect(updated).toContain(idFor("farewell"));
+      }
+      const server = await serveBuiltStart(serverEntry);
+      try {
+        const ssr = await fetch(server.url);
+        expect(ssr.status).toBe(200);
+        expect(await ssr.text()).toContain("Waiting for greeting");
+        const wire = await fetch(new URL("/_forge/start-flight", server.url));
+        const payload = await wire.text();
+        expect(payload).toContain(
+          automatic ? `forge:file#${idFor("greet")}` : "forge:action#greet",
+        );
+        if (automatic) {
+          expect(payload).toContain(`forge:file#${idFor("default")}`);
+          expect(payload).toContain(`forge:file#${idFor("farewell")}`);
+        }
+        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        try {
+          const page = await browser.newPage();
+          page.setDefaultTimeout(5_000);
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          await page.goto(server.url.href);
+          const endpoint = new URL("/_forge/start-flight-action", server.url);
+          const response = page.waitForResponse(
+            (response) =>
+              response.url() === endpoint.href && response.request().method() === "POST",
+          );
+          await page.getByRole("button", { name: "Greet" }).click();
+          const action = await response;
+          expect(await action.request().headerValue("origin")).toBe(server.url.origin);
+          expect(action.status()).toBe(200);
+          expect(action.headers()["content-type"]).toBe("text/x-component");
+          expect(await action.request().headerValue("x-forge-flight-action")).toBe(
+            automatic ? `forge:file#${idFor("greet")}` : "forge:action#greet",
+          );
+          await page.getByText("Server greeted $Chrome at 2026-01-02T03:04:05.000Z").waitFor();
+          if (automatic) {
+            await page.getByRole("button", { name: "Run additional actions" }).click();
+            await page.getByText("Default greeting / Goodbye", { exact: true }).waitFor();
+          }
+          expect(errors).toEqual([]);
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  35_000,
+);
+
+test.each([
+  { flightResult: false, dev: false },
+  { flightResult: true, dev: false },
+  { flightResult: true, dev: true },
+])(
+  "Start action called from SSR and Chrome (Flight result: $flightResult, dev: $dev)",
+  async ({ flightResult, dev }) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-start-flight-rpc-"));
+    try {
+      await Promise.all([
+        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        ...["package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file)),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const action = "src/ordinary.functions.ts";
+      const provider = join(root, flight.entry);
+      if (flightResult) {
+        const source = await Bun.file(provider).text();
+        await Bun.write(
+          provider,
+          `
+        import { getStartContext } from "@tanstack/start-storage-context";
+        import { createCompositeComponent } from "@tanstack/react-start/rsc";
+        export const renderComposite = () => createCompositeComponent(
+          ({ heading }: { heading: (title: string) => React.ReactNode }) =>
+            <article>{heading("Flight slot argument")}<SecondCounter /></article>,
+        );
+        ${source
+          .replace("import Caption", 'import * as React from "react";\nimport Caption')
+          .replace(
+            "async function FlightPage()",
+            "async function FlightPage({ label }: { label?: string })",
+          )
+          .replace("<h1>Start Flight</h1>", '<h1>{label ?? "Start Flight"}</h1>')
+          .replace(
+            "export const renderFlight = () => renderServerComponent(<FlightPage />);",
+            `
+          export const renderFlight = async (label?: string, request?: Request) => {
+            if ("useState" in React) throw new Error("Flight provider is outside the react-server graph");
+            if (request) {
+              const context = getStartContext();
+              await Promise.resolve();
+              if (getStartContext() !== context || context.request !== request) throw new Error("Incorrect Flight request identity");
+              label += ":" + context.handlerType;
+            }
+            return renderServerComponent(<FlightPage label={label} />);
+          };
+        `,
+          )}`,
+        );
+      }
+      await Bun.write(
+        join(root, "src/result.server.ts"),
+        `
+      import { getRequest } from "@tanstack/react-start/server";
+      ${flightResult ? 'import { renderComposite, renderFlight } from "./flight-provider";' : ""}
+      export async function result(data, context) {
+        const request = getRequest();
+        const label = context.prefix + data + ":" + request.headers.get("x-flight-proof");
+        return { label, date: new Date("2026-01-02T03:04:05.000Z"),
+          ${flightResult ? "node: await renderFlight(label, request), composite: await renderComposite()," : ""}
+        };
+      }
+    `,
+      );
+      await Bun.write(
+        join(root, action),
+        `
+      import { createMiddleware, createServerFn } from "@tanstack/react-start";
+      import { result } from "./result.server";
+      const middleware = createMiddleware({ type: "function" })
+        .client(({ next }) => next({ sendContext: { prefix: "Client middleware: " } }))
+        .server(({ next, context }) => next({ context: { prefix: context.prefix + "Server middleware: " } }));
+      export const ordinary = createServerFn({ method: "POST" })
+        .middleware([middleware])
+        .validator((data: string) => data.trim())
+        .handler(({ data, context }) => result(data, context));
+    `,
+      );
+      const router = join(root, "src/router.tsx");
+      const routerSource = await Bun.file(router).text();
+      await Bun.write(
+        router,
+        routerSource
+          .replace("import { Suspense }", "import { Suspense, useState }")
+          .replace(
+            "const plainRoute =",
+            `
+        import { ordinary } from "./ordinary.functions";
+        ${flightResult ? 'import { CompositeComponent } from "@tanstack/react-start/rsc";' : ""}
+        function Plain() {
+          const [result, setResult] = useState<Awaited<ReturnType<typeof ordinary>>>();
+          const loaded = plainRoute.useLoaderData();
+          return <><p>{loaded.label}</p><Suspense fallback={null}><section aria-label="SSR result">{loaded.node}</section></Suspense><button onClick={async () => setResult(await ordinary({ data: " Chrome " }))}>Run ordinary RPC</button><output>{result && result.label + ":" + result.date.toISOString()}</output><Suspense fallback={null}><section aria-label="RPC result">{result?.node}</section></Suspense>
+            ${
+              flightResult
+                ? `<section aria-label="SSR composite"><CompositeComponent src={loaded.composite} heading={(title) => <h2>{title}: SSR slot</h2>} /></section>
+            <section aria-label="RPC composite">{result && <CompositeComponent src={result.composite} heading={(title) => <h2>{title}: RPC slot</h2>} />}</section>`
+                : ""
+            }
+            <Link to="/">Open Flight</Link></>;
+        }
+        const plainRoute =`,
+          )
+          .replace(
+            'component: () => <Link to="/">Open Flight</Link>,',
+            'loader: () => ordinary({ data: "SSR" }), component: Plain,',
+          ),
+      );
+      const compiler = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
+      const options = {
+        root,
+        outdir: "dist",
+        flight: { entry: flight.entry },
+        serverFunctionModules: [action],
+        rustCompiler: join(
+          import.meta.dir,
+          "../../crates/forge-start-compiler/target/debug",
+          compiler,
+        ),
+      };
+      const original = await Bun.file(provider).text();
+      await Bun.write(
+        provider,
+        `import { ordinary } from "./ordinary.functions";\n${original.replace("await Promise.resolve(7)", '(await ordinary({ data: "provider" })).label.length')}`,
+      );
+      await expect(buildTanStackStart(options)).rejects.toThrow(
+        "registered Start action in the Flight provider graph",
+      );
+      await Bun.write(provider, original);
+      const boundary = join(root, "src/counter.tsx");
+      const boundarySource = await Bun.file(boundary).text();
+      await Bun.write(boundary, `${boundarySource}\nexport * from "../counter";`);
+      await expect(buildTanStackStart(options)).rejects.toThrow(
+        "Flight boundary requires explicit value exports",
+      );
+      await Bun.write(boundary, boundarySource);
+      const { serverEntry, clientEntry } = await buildTanStackStart(options);
+      if (flightResult) {
+        const marker = "Flight provider is outside the react-server graph";
+        for (const dir of [dirname(serverEntry), dirname(clientEntry)]) {
+          for (const name of await readdir(dir)) {
+            if (!/\.m?js$/.test(name)) continue;
+            const contents = await Bun.file(join(dir, name)).text();
+            if (name === "flight-provider.mjs") expect(contents).toContain(marker);
+            else expect(contents).not.toContain(marker);
+          }
+        }
+      }
+      if (dev) {
+        await Bun.write(
+          join(root, "forge.config.ts"),
+          `
+        import config from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "forge.config.ts")).href)};
+        export default { ...config, server: { port: 0 }, tanstackStart: ${JSON.stringify({
+          flight: options.flight,
+          rustCompiler: options.rustCompiler,
+          serverFunctionModules: options.serverFunctionModules,
+        })} };
+      `,
+        );
+      }
+      const server = await (dev
+        ? serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root)
+        : serveBuiltStart(serverEntry));
+      try {
+        const plain = new URL("/plain", server.url);
+        const response = await fetch(plain, { headers: { "x-flight-proof": "ssr" } });
+        expect(response.status).toBe(200);
+        const html = await response.text();
+        let slotAsset: string | undefined;
+        expect(html).toContain("Client middleware: Server middleware: SSR:ssr");
+        if (flightResult) {
+          expect(html).toContain("<h1>Client middleware: Server middleware: SSR:ssr:router</h1>");
+          expect(html.replaceAll("<!-- -->", "")).toContain(
+            "<h2>Flight slot argument: SSR slot</h2>",
+          );
+          const slotId = createHash("sha256")
+            .update("@tanstack/react-start-rsc@0.1.70/ClientSlot.js")
+            .digest("hex")
+            .slice(0, 24);
+          slotAsset = [...html.matchAll(/<link rel="modulepreload" href="([^"]+)"/g)]
+            .map(([, href]) => href)
+            .find((href) => href?.endsWith(`/flight-${slotId}.js`));
+          expect(slotAsset).toMatch(
+            dev ? /^\/_forge\/start\/dev-[\da-f]+\// : /^\/_forge\/start\/flight-/,
+          );
+        }
+        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        try {
+          const page = await browser.newPage({ extraHTTPHeaders: { "x-flight-proof": "chrome" } });
+          page.setDefaultTimeout(5_000);
+          const flightRequests: string[] = [];
+          const browserAssets = new Set<string>();
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("request", (request) => {
+            const path = new URL(request.url()).pathname;
+            browserAssets.add(path);
+            if (path === "/_forge/start-flight" || path.endsWith("/flight"))
+              flightRequests.push(request.url());
+          });
+          await page.goto(plain.href);
+          if (flightResult) {
+            const result = page.getByRole("region", { name: "SSR result" });
+            await result
+              .getByRole("heading", {
+                name: "Client middleware: Server middleware: SSR:chrome:router",
+              })
+              .waitFor();
+            await result.getByRole("button", { name: "Second: 20" }).click();
+            await result.getByRole("button", { name: "Second: 21" }).waitFor();
+            const composite = page.getByRole("region", { name: "SSR composite" });
+            await composite
+              .getByRole("heading", { name: "Flight slot argument: SSR slot" })
+              .waitFor();
+            await composite.getByRole("button", { name: "Second: 20" }).click();
+            await composite.getByRole("button", { name: "Second: 21" }).waitFor();
+            expect(browserAssets.has(slotAsset!)).toBe(true);
+          }
+          const rpc = page.waitForResponse((response) =>
+            new URL(response.url()).pathname.startsWith("/_serverFn/"),
+          );
+          await page.getByRole("button", { name: "Run ordinary RPC" }).click();
+          const rpcResponse = await rpc;
+          expect(rpcResponse.request().method()).toBe("POST");
+          expect(rpcResponse.status()).toBe(200);
+          await page
+            .locator("output")
+            .getByText(
+              "Client middleware: Server middleware: Chrome:chrome:2026-01-02T03:04:05.000Z",
+            )
+            .waitFor();
+          if (flightResult) {
+            expect(rpcResponse.headers()["content-type"]).toMatch(/^application\/x-tss-framed/);
+            expect((await rpcResponse.body()).toString()).toMatch(/:I\[[^\r\n]+,"ClientSlot",\[/);
+            const result = page.getByRole("region", { name: "RPC result" });
+            await result
+              .getByRole("heading", {
+                name: "Client middleware: Server middleware: Chrome:chrome:serverFn",
+              })
+              .waitFor();
+            await result.getByRole("button", { name: "Second: 20" }).click();
+            await result.getByRole("button", { name: "Second: 21" }).waitFor();
+            const composite = page.getByRole("region", { name: "RPC composite" });
+            await composite
+              .getByRole("heading", { name: "Flight slot argument: RPC slot" })
+              .waitFor();
+            await composite.getByRole("button", { name: "Second: 20" }).click();
+            await composite.getByRole("button", { name: "Second: 21" }).waitFor();
+            expect(flightRequests).toEqual([]);
+          }
+          await page.getByRole("link", { name: "Open Flight" }).click();
+          await page.getByRole("button", { name: "Second: 20" }).waitFor();
+          expect(errors).toEqual([]);
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  35_000,
+);

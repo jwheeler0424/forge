@@ -4,10 +4,13 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { pathToFileURL } from "node:url";
 
 import type { ForgePlugin } from "../core/plugin-types.ts";
+import { compileVueSfc } from "./tanstack-router-vue.ts";
 
 const virtualTree = "virtual:tanstack-route-tree";
 const treePrefix = `\0${virtualTree}:`;
+const vuePrefix = "\0virtual:tanstack-router-vue:";
 const routeFiles = new Bun.Glob("**/*.{ts,tsx,js,jsx}");
+const vueRouteFiles = new Bun.Glob("**/*.{ts,tsx,js,jsx,vue}");
 const routeGroup = /^\([\w-]+\)$/;
 const routeSegment = /^(?:[-_]?[\da-zA-Z][\w-]*|\$[\w-]*|[\w-]*\{-?\$[\w-]+\}[\w-]*)$/;
 const escapedPart = /\[([\w.+~-]+)\]/g;
@@ -165,9 +168,11 @@ async function readRouteConfig(root: string) {
   };
 }
 
-function scanRouteFiles(directory: string): string[] {
+function scanRouteFiles(directory: string, vue: boolean): string[] {
   try {
-    return [...routeFiles.scanSync({ cwd: directory, onlyFiles: true })].sort();
+    return [
+      ...(vue ? vueRouteFiles : routeFiles).scanSync({ cwd: directory, onlyFiles: true }),
+    ].sort();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return [];
@@ -184,13 +189,14 @@ function discoverPhysicalRoutes(
     routeFileIgnorePrefix,
     ignorePattern,
     forgeRouteTypes,
+    target,
   }: Awaited<ReturnType<typeof readRouteConfig>>,
 ) {
   const files = new Map<string, RouteFile>();
   const pieces = new Map<string, RoutePieces>();
   const syntheticBases = new Map<string, RouteFile>();
   let rootFile: string | undefined;
-  for (const candidate of scanRouteFiles(directory)) {
+  for (const candidate of scanRouteFiles(directory, target === "vue")) {
     const relativeFile = candidate.replaceAll("\\", "/");
     if (
       relativeFile
@@ -206,9 +212,11 @@ function discoverPhysicalRoutes(
       continue;
     const file = relative(root, join(directory, candidate)).replaceAll("\\", "/");
     if (forgeRouteTypes && file === generatedTree) continue;
-    let filename = relativeFile.replace(/\.[jt]sx?$/, "");
+    const vue = relativeFile.endsWith(".vue");
+    let filename = relativeFile.replace(/\.(?:[jt]sx?|vue)$/, "");
     if (routeFilePrefix) filename = filename.replaceAll(routeFilePrefix, "");
     const piece = routePieces.find((suffix) => filename.endsWith(`.${suffix}`));
+    if (vue && (!piece || piece === "lazy" || piece === "loader")) continue;
     const stem = piece ? filename.slice(0, -piece.length - 1) : filename;
     const segments = stem.split(/\/|\.(?![^\[\]/]*\])/);
     if (stem.endsWith(".d")) continue;
@@ -562,7 +570,7 @@ async function buildRouteTree(root: string): Promise<string> {
         const file = companions[piece];
         return file
           ? [
-              `${piece}: lazyRouteComponent(() => import(${specifier(file)}), ${JSON.stringify(piece)})`,
+              `${piece}: lazyRouteComponent(() => import(${specifier(file)}), ${JSON.stringify(file.endsWith(".vue") ? "default" : piece)})`,
             ]
           : [];
       });
@@ -712,6 +720,33 @@ export const tanstackRouterPlugin: ForgePlugin = {
         throw new Error("TanStack Router: route tree requires a file importer");
       return { id: `${treePrefix}${encodeURIComponent(await findPackageRoot(importer))}` };
     }
+    if (importer?.startsWith(vuePrefix)) {
+      const { root, file } = vueModuleLocation(importer);
+      if (id.startsWith("./") || id.startsWith("../") || isAbsolute(id)) {
+        const path = resolve(dirname(file), id);
+        return {
+          id: path.endsWith(".vue")
+            ? vueModuleId(root, path)
+            : Bun.resolveSync(path, dirname(file)),
+        };
+      }
+    }
+    if (id.endsWith(".vue") && importer?.startsWith(treePrefix) && isAbsolute(id)) {
+      return {
+        id: vueModuleId(decodeURIComponent(importer.slice(treePrefix.length)), resolve(id)),
+      };
+    }
+    if (
+      id.endsWith(".vue") &&
+      importer &&
+      isAbsolute(importer) &&
+      (id.startsWith(".") || isAbsolute(id))
+    ) {
+      const root = await findPackageRoot(importer);
+      if ((await readRouteConfig(root)).target === "vue") {
+        return { id: vueModuleId(root, resolve(dirname(importer), id)) };
+      }
+    }
     if (!importer || !isAbsolute(importer) || !/^\.\.?\/.*routeTree\.gen(?:\.ts)?$/.test(id)) {
       return null;
     }
@@ -723,7 +758,19 @@ export const tanstackRouterPlugin: ForgePlugin = {
     return { id: `${treePrefix}${encodeURIComponent(root)}` };
   },
   async onLoad({ id }) {
+    if (id.startsWith(vuePrefix)) {
+      const { root, file } = vueModuleLocation(id);
+      return { code: await compileVueSfc(root, file) };
+    }
     if (!id.startsWith(treePrefix)) return null;
     return { code: await buildRouteTree(decodeURIComponent(id.slice(treePrefix.length))) };
   },
 };
+
+function vueModuleId(root: string, file: string): string {
+  return vuePrefix + encodeURIComponent(JSON.stringify({ root, file }));
+}
+
+function vueModuleLocation(id: string): { root: string; file: string } {
+  return JSON.parse(decodeURIComponent(id.slice(vuePrefix.length)));
+}

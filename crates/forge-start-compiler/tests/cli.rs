@@ -202,12 +202,82 @@ fn frames_syntax_diagnostics_without_partial_calls() {
 }
 
 #[test]
+fn selects_framework_with_trailing_cli_option() {
+    let action = b"import { createServerFn as action } from '@tanstack/vue-start'; export const greet = action().handler(() => 'private');";
+    let analysis = run(&["ts", "--framework", "vue"], action);
+    assert_eq!(analysis.status.code(), Some(0));
+    assert!(
+        analysis
+            .stdout
+            .starts_with(b"FORGE_START_COMPILER 1\nOK 1\n")
+    );
+    assert_eq!(
+        run(&["ts"], action).stdout,
+        b"FORGE_START_COMPILER 1\nOK 0\n"
+    );
+    for args in [
+        ["lower-v1", "ts", "path_id", "src/a.ts"].as_slice(),
+        ["lower-many-v1", "ts", "src/a.ts"].as_slice(),
+    ] {
+        let output = run(&[args, &["--framework", "vue"]].concat(), action);
+        assert_eq!(output.status.code(), Some(0));
+        let payload = String::from_utf8(output.stdout).unwrap();
+        for rpc in ["client-rpc", "ssr-rpc", "server-rpc"] {
+            assert!(payload.contains(&format!("@tanstack/vue-start/{rpc}")));
+        }
+        let output = run(&[args, &["--framework", "solid"]].concat(), action);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+    }
+}
+
+#[test]
+fn strips_only_routes_bound_to_the_selected_router() {
+    for (selected, other) in [("react", "solid"), ("vue", "react"), ("solid", "vue")] {
+        let route = format!(
+            "import {{ createFileRoute as route }} from '@tanstack/{selected}-router';
+             import {{ createFileRoute as wrongRoute }} from '@tanstack/{other}-router';
+             import {{ secret }} from './secret.server';
+             const handlers = {{ GET: () => secret('private') }};
+             const options = {{ server: {{ handlers }}, component: View }};
+             export const Route = route('/api')(options);"
+        );
+        let output = run(
+            &["route-v1", "ts", "--framework", selected],
+            route.as_bytes(),
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let frame = String::from_utf8(output.stdout).unwrap();
+        let mut fields = frame.splitn(3, '\n');
+        assert_eq!(fields.next(), Some("FORGE_START_ROUTE 1"));
+        let (browser, guard) = fields.next().unwrap().split_once(' ').unwrap();
+        let (browser_source, guard_source) =
+            fields.next().unwrap().split_at(browser.parse().unwrap());
+        assert_eq!(guard_source.len(), guard.parse::<usize>().unwrap());
+        assert!(browser_source.contains("component: View"));
+        assert!(!browser_source.contains("private"));
+        assert!(!browser_source.contains("./secret.server"));
+        assert!(guard_source.contains("__forge_route_handler__"));
+        assert!(guard_source.contains("private"));
+        let wrong = run(&["route-v1", "ts", "--framework", other], route.as_bytes());
+        assert_eq!(wrong.status.code(), Some(1));
+        assert_eq!(wrong.stdout, b"");
+    }
+}
+
+#[test]
 fn rejects_invalid_arguments_without_stdout() {
     for args in [
         [].as_slice(),
         ["js"].as_slice(),
         ["ts", "extra"].as_slice(),
         ["--abi", "ts"].as_slice(),
+        ["--abi", "--framework", "react"].as_slice(),
+        ["ts", "--framework"].as_slice(),
+        ["ts", "--framework", "svelte"].as_slice(),
+        ["ts", "--framework", "Vue"].as_slice(),
+        ["--framework", "vue", "ts"].as_slice(),
+        ["ts", "--framework", "react", "--framework", "vue"].as_slice(),
     ] {
         let output = run(args, b"");
         assert_eq!(output.status.code(), Some(2));

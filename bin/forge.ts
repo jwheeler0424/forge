@@ -9,9 +9,16 @@ import { FORGE_VERSION } from "../src/index.ts";
 import { loadForgeConfig } from "../src/config/loader.ts";
 import { createTypeScriptBridge } from "../src/core/ts-bridge.ts";
 import { ForgeDevServer } from "../src/dev/server.ts";
+import type { HmrPayload } from "../src/dev/hmr-hub.ts";
 import { buildTanStackStart, tanstackStartPlugin } from "../src/plugins/tanstack-start.ts";
 import { tanstackRouterWatchDirectories } from "../src/plugins/tanstack-router.ts";
 import { BrowserReload } from "../src/dev/browser-reload.ts";
+import { ordinaryStartReactUpdate } from "../src/dev/start-react-refresh.ts";
+import {
+  ordinaryStartAssetPaths,
+  ordinaryStartStylesheetUpdate,
+  startFlightStylesheetUpdate,
+} from "../src/dev/start-flight-css.ts";
 import { detectFrameworks } from "../src/frameworks/detection.ts";
 import { WorkspaceDag } from "../src/graph/workspace-dag.ts";
 import { WorkspaceTaskRunner } from "../src/graph/task-runner.ts";
@@ -152,6 +159,20 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
 
     const nativeStart = config.plugins?.includes(tanstackStartPlugin);
     const appLifecycle = command === "dev" || command === "build" || command === "start";
+    const startFlight = config.tanstackStart?.flight;
+    if (appLifecycle && startFlight && !nativeStart) {
+      console.error("TanStack Start Flight requires tanstackStartPlugin");
+      return 1;
+    }
+    const routeStylesheets = config.tanstackStart?.routeStylesheets;
+    if (
+      appLifecycle &&
+      !nativeStart &&
+      (routeStylesheets !== undefined || config.tanstackStart?.lazyRouteCss)
+    ) {
+      console.error("Native Start route stylesheets require the tanstackStartPlugin");
+      return 1;
+    }
     if (
       appLifecycle &&
       !nativeStart &&
@@ -175,7 +196,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           );
         }
         const outdir = resolve(projectRoot, "dist");
-        const buildStart = (outputDir: string) =>
+        const buildStart = (outputDir: string, flightDevGeneration?: string) =>
           buildTanStackStart({
             root: projectRoot,
             outdir: outputDir,
@@ -183,18 +204,52 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             serverFunctionModules: config.tanstackStart?.serverFunctionModules,
             serverFunctionDirectory: config.tanstackStart?.serverFunctionDirectory,
             reactCompiler: config.reactCompiler,
+            flight: startFlight,
+            flightDevGeneration,
+            routeStylesheets,
+            dev: command === "dev",
+            lazyRouteCss: command === "build" && config.tanstackStart?.lazyRouteCss,
           });
         if (command === "dev") {
           const scratch = await mkdtemp(resolve(tmpdir(), "forge-start-dev-"));
-          const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+          const srcRoot = resolve(projectRoot, "src");
+          const workspaceWatchers = new Map<string, FSWatcher>();
+          const workspaceChanges = new Set<string>();
+          const watchKey = (file: string) =>
+            process.platform === "win32" ? file.toLowerCase() : file;
+          let workspaceFiles = new Map<string, string>();
+          let workspaceTimer: ReturnType<typeof setTimeout> | undefined;
+          const cleanup = () => {
+            clearTimeout(workspaceTimer);
+            for (const watcher of workspaceWatchers.values()) watcher.close();
+            rmSync(scratch, { recursive: true, force: true });
+          };
           const buildGeneration = async () => {
             const generation = await mkdtemp(resolve(scratch, "generation-"));
             try {
-              const { serverEntry } = await buildStart(generation);
+              const flightDevGeneration = startFlight
+                ? crypto.randomUUID().replaceAll("-", "")
+                : undefined;
+              const {
+                serverEntry,
+                workspaceWatchFiles,
+                flightDevPrefix,
+                refreshBootstrap,
+                refreshGraph,
+              } = await buildStart(generation, flightDevGeneration);
               const { default: handler } = await import(pathToFileURL(serverEntry).href);
               const fetch: (request: Request) => Promise<Response> | Response =
                 handler.fetch.bind(handler);
-              return fetch;
+              const assetPaths = startFlight ? [] : await ordinaryStartAssetPaths(generation);
+              return {
+                directory: generation,
+                fetch,
+                workspaceWatchFiles,
+                flightDevPrefix,
+                assetPaths,
+                refreshBootstrap,
+                refreshGraph,
+              };
             } catch (error) {
               await rm(generation, { recursive: true, force: true });
               throw error;
@@ -202,35 +257,131 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           };
           try {
             let current = await buildGeneration();
+            const flightGenerations = new Map<string, typeof current.fetch>();
+            const ordinaryAssets = new Map<string, typeof current.fetch>();
+            const publishAssets = (generation: typeof current) => {
+              if (generation.flightDevPrefix)
+                flightGenerations.set(generation.flightDevPrefix, generation.fetch);
+              for (const path of generation.assetPaths) ordinaryAssets.set(path, generation.fetch);
+            };
+            publishAssets(current);
             let pending = Promise.resolve();
             const browserReload = new BrowserReload();
-            const server = await new ForgeDevServer({
+            const enqueue = <Result>(run: () => Promise<Result>) => {
+              const rebuild = pending.then(run);
+              pending = rebuild.then(
+                () => {},
+                () => {},
+              );
+              return rebuild;
+            };
+            const rebuild = async (paths: string[]): Promise<HmrPayload> => {
+              let next: typeof current | undefined;
+              try {
+                next = await buildGeneration();
+                const updateStylesheet = startFlight
+                  ? startFlightStylesheetUpdate
+                  : ordinaryStartStylesheetUpdate;
+                const stylesheet = await updateStylesheet(paths, current, next);
+                const reactRefresh =
+                  !startFlight && !stylesheet
+                    ? await ordinaryStartReactUpdate(paths, current, next)
+                    : undefined;
+                watchWorkspaceFiles(next.workspaceWatchFiles);
+                publishAssets(next);
+                current = next;
+                return {
+                  type: "update",
+                  paths,
+                  ...(stylesheet && { stylesheet }),
+                  ...(reactRefresh && { reactRefresh }),
+                };
+              } catch (error) {
+                if (next)
+                  await rm(next.directory, { recursive: true, force: true }).catch(() => {});
+                return {
+                  type: "error",
+                  message: error instanceof Error ? error.message : String(error),
+                };
+              }
+            };
+            const watchWorkspaceFiles = (files: readonly string[]) => {
+              if (startFlight)
+                files = files.filter((file) => !watchKey(file).startsWith(watchKey(srcRoot + sep)));
+              const parents = new Set(files.map((file) => dirname(file)));
+              const added = new Map<string, FSWatcher>();
+              try {
+                for (const parent of parents) {
+                  if (workspaceWatchers.has(parent)) continue;
+                  const watcher = watch(parent, (_event, filename) => {
+                    if (!filename) return;
+                    const key = watchKey(resolve(parent, filename));
+                    if (!workspaceFiles.has(key)) return;
+                    workspaceChanges.add(key);
+                    clearTimeout(workspaceTimer);
+                    workspaceTimer = setTimeout(() => {
+                      const changes = [...workspaceChanges];
+                      workspaceChanges.clear();
+                      void enqueue(async () => {
+                        const paths = changes.flatMap((file) => {
+                          const path = workspaceFiles.get(file);
+                          return path === undefined ? [] : [path];
+                        });
+                        if (!paths.length) return;
+                        const payload = await rebuild(paths);
+                        browserReload.record(payload);
+                        devServer.hmr.broadcast(payload);
+                      });
+                    }, 25);
+                  });
+                  watcher.on("error", () => {
+                    watcher.close();
+                    if (workspaceWatchers.get(parent) === watcher) workspaceWatchers.delete(parent);
+                  });
+                  added.set(parent, watcher);
+                }
+              } catch (error) {
+                for (const watcher of added.values()) watcher.close();
+                throw error;
+              }
+              for (const [parent, watcher] of workspaceWatchers) {
+                if (parents.has(parent)) continue;
+                watcher.close();
+                workspaceWatchers.delete(parent);
+              }
+              for (const [parent, watcher] of added) workspaceWatchers.set(parent, watcher);
+              workspaceFiles = new Map(files.map((file) => [watchKey(file), file]));
+            };
+            const devServer = new ForgeDevServer({
               config,
-              root: resolve(projectRoot, "src"),
+              root: srcRoot,
               browserReload,
               async fetch(request) {
+                const path = new URL(request.url).pathname;
+                if (startFlight) {
+                  const prefix = /^\/_forge\/start\/dev-[a-f0-9]{32}\//.exec(path)?.[0];
+                  if (prefix)
+                    return (
+                      flightGenerations.get(prefix)?.(request) ??
+                      new Response(null, { status: 404 })
+                    );
+                } else if (request.method === "GET" || request.method === "HEAD") {
+                  const serveAsset = ordinaryAssets.get(path);
+                  if (serveAsset) return serveAsset(request);
+                }
                 const { version } = browserReload.snapshot();
-                const response = await current(request);
+                const generation = current;
+                const response = await generation.fetch(request);
                 return request.method === "HEAD"
                   ? response
-                  : browserReload.injectResponse(response, version);
+                  : browserReload.injectResponse(response, version, generation.refreshBootstrap);
               },
-              async onChange(paths) {
-                const rebuild = pending.then(async () => {
-                  current = await buildGeneration();
-                });
-                pending = rebuild.catch(() => {});
-                try {
-                  await rebuild;
-                  return { type: "update", paths: paths.map((path) => `src/${path}`) };
-                } catch (error) {
-                  return {
-                    type: "error",
-                    message: error instanceof Error ? error.message : String(error),
-                  };
-                }
+              onChange(paths) {
+                return enqueue(() => rebuild(paths.map((path) => `src/${path}`)));
               },
-            }).start();
+            });
+            watchWorkspaceFiles(current.workspaceWatchFiles);
+            const server = await devServer.start();
             process.once("exit", cleanup);
             console.log(`Forge dev server listening at ${server.url}`);
             return 0;

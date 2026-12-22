@@ -1,17 +1,40 @@
 import type { BuildConfig, BuildOutput, BunPlugin } from "bun";
+import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import type { TanStackStartFlightConfig } from "../config/types.ts";
 import { ForgePluginHost } from "../core/plugin-host.ts";
 import { loadReactCompiler } from "../build/react-compiler.ts";
+import {
+  refreshEntryNames,
+  startReactRefresh,
+  startRefreshGraph,
+} from "../dev/start-react-refresh.ts";
 import {
   createRustStartAnalyzer,
   invokeRustStartCompiler,
   lowerRustStartFunctions,
   type RustServerFunctionCall,
+  type StartFramework,
 } from "./tanstack-start-rust.ts";
 import { tanstackRouterPlugin } from "./tanstack-router.ts";
+import { compileVueSfc } from "./tanstack-router-vue.ts";
+import {
+  browserStylesheetLoader,
+  createTanStackFlightModules,
+  flightReferenceSource,
+  loadFlightParser,
+  lowerFlightServerFile,
+  type FlightBoundary,
+} from "./tanstack-flight-modules.ts";
+import {
+  createWorkspaceSourceAdmission,
+  type AdmittedSource,
+} from "./workspace-source-admission.ts";
+import { planLazyRouteCss } from "./lazy-route-css.ts";
+import { startRouteCssClient } from "./tanstack-start-route-css-client.ts";
 
 const namespace = "forge-start";
 const clientEntryId = "forge-start:client";
@@ -22,16 +45,34 @@ const adaptersId = "#tanstack-start-plugin-adapters";
 const resolverId = "#tanstack-start-server-fn-resolver";
 const manifestId = "tanstack-start-manifest:v";
 const routeTreeId = "virtual:tanstack-route-tree";
-const clientPrefix = "/_forge/start/";
+const startAssetPrefix = "/_forge/start/";
+const flightId = "forge-start:flight";
+const nativeFormsId = "forge-start:native-forms";
+const flightUrl = "/_forge/start-flight";
+const flightProvider = "flight-provider.mjs";
 const scriptFile = /\.[cm]?[jt]sx?$/;
 const serverModule = /(?:^|[/\\])(?:server(?:[/\\.]|$)|[^/\\]+\.server\.)/;
-const unsupportedSource =
-  /\b(?:createServerFn|createServerOnlyFn|createClientOnlyFn|createIsomorphicFn)\b|["'`]use server["'`]|(?:\bserver\b|["'`]server["'`]\s*\]?)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*:/;
+const unsupportedServerTransforms =
+  /\b(?:createServerFn|createServerOnlyFn|createClientOnlyFn|createIsomorphicFn)\b|(?:\bserver\b|["'`]server["'`]\s*\]?)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*:/;
+const useServerSource = /["'`]use server["'`]/;
+const unsupportedSource = new RegExp(
+  `${unsupportedServerTransforms.source}|${useServerSource.source}`,
+);
+const routeServerShorthand =
+  /[{,](?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*server(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*[,}]/;
+const computedProperty = /\](?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*:/;
+const routeServerKey = /"server"|'server'/;
 const runtimeHelpers = new Map([
   ["getStartOptions", "() => window.__TSS_START_OPTIONS__"],
   ["getRouterInstance", "() => window.__TSR_ROUTER__"],
   ["getGlobalStartContext", "() => void 0"],
 ]);
+
+function checkUnsupportedSource(file: string, source: string, checkUseServer = true) {
+  if ((checkUseServer ? unsupportedSource : unsupportedServerTransforms).test(source)) {
+    throw new Error(`Forge TanStack Start: unsupported server or environment transform in ${file}`);
+  }
+}
 
 async function selectStartRuntime(root: string) {
   const file = Bun.file(resolve(root, "package.json"));
@@ -58,7 +99,7 @@ async function selectStartRuntime(root: string) {
   return runtimes[0] === "solid" ? "solid" : runtimes[0] === "vue" ? "vue" : "react";
 }
 
-async function checkRouteTarget(root: string, runtime: "react" | "vue" | "solid") {
+async function checkRouteTarget(root: string, runtime: StartFramework) {
   for (const name of ["tsr.config.json", "tsr.config.ts", "tsr.config.js"]) {
     const path = resolve(root, name);
     if (!(await Bun.file(path).exists())) continue;
@@ -136,14 +177,19 @@ async function requireServerCoreClient(entry: string) {
   resolveStartRuntimeExport("@tanstack/start-client-core/client-rpc", from);
 }
 
-async function requireNativeServerFunctionRuntime(root: string) {
-  const start = "@tanstack/react-start";
+async function requireNativeServerFunctionRuntime(root: string, runtime: StartFramework) {
+  const start = `@tanstack/${runtime}-start`;
+  const startServer = `${start}-server`;
   await requireStartRuntimePackage(start, "1.170.1", root);
   resolveStartRuntimeExport(`${start}/client`, root);
   const serverEntry = resolveStartRuntimeExport(`${start}/server-entry`, root);
   const server = resolveStartRuntimeExport(`${start}/server`, dirname(serverEntry));
-  await requireStartRuntimePackage("@tanstack/react-start-server", "1.167.53", dirname(server));
-  const handler = resolveStartRuntimeExport("@tanstack/react-start-server", dirname(server));
+  await requireStartRuntimePackage(
+    startServer,
+    runtime === "react" ? "1.167.53" : "1.167.51",
+    dirname(server),
+  );
+  const handler = resolveStartRuntimeExport(startServer, dirname(server));
   await requireStartRuntimePackage("@tanstack/start-server-core", "1.169.46", dirname(handler));
   const handlerCore = resolveStartRuntimeExport("@tanstack/start-server-core", dirname(handler));
   await requireServerCoreClient(handlerCore);
@@ -165,19 +211,18 @@ async function requireNativeServerFunctionRuntime(root: string) {
   return runtimeExports;
 }
 
+function scriptLoader(file: string): "js" | "jsx" | "ts" | "tsx" {
+  if (file.endsWith("tsx")) return "tsx";
+  if (file.endsWith("jsx")) return "jsx";
+  return /\.[cm]?ts$/.test(file) ? "ts" : "js";
+}
+
 function compilerInputs() {
   type Scan = ReturnType<Bun.Transpiler["scan"]>;
   const modules = new Map<string, Scan>();
   return {
     record(file: string, source: string) {
-      const loader = file.endsWith("tsx")
-        ? "tsx"
-        : file.endsWith("jsx")
-          ? "jsx"
-          : /\.[cm]?ts$/.test(file)
-            ? "ts"
-            : "js";
-      const { imports, exports } = new Bun.Transpiler({ loader }).scan(source);
+      const { imports, exports } = new Bun.Transpiler({ loader: scriptLoader(file) }).scan(source);
       modules.set(file.replaceAll("\\", "/"), { imports, exports: exports.sort() });
     },
     snapshot() {
@@ -209,7 +254,10 @@ function lowerRuntimeHelper(path: string, source: string, browser: boolean) {
   return `import { getStartContext } from "@tanstack/start-storage-context";\nexport const ${name} = ${source.slice(start, end)};`;
 }
 
-type ProviderModule = { contents: string; resolveDir: string };
+type ProviderModule = { contents: string; path: string };
+type DiscoverAction = (file: AdmittedSource, source: string) => Promise<string | undefined>;
+const actionPackagePath = /^node_modules\/(?:@[^/]+\/)?[^/]+\//;
+const actionFactory = /\bcreateServerFn\b/;
 
 async function loadSolidCompiler(root: string) {
   let core: string;
@@ -244,7 +292,7 @@ async function loadSolidCompiler(root: string) {
 function nativePlugin(
   root: string,
   router: string,
-  runtime: "react" | "vue" | "solid",
+  runtime: StartFramework,
   modules: ReadonlyMap<string, string | ProviderModule>,
   browser: boolean,
   inputs?: ReturnType<typeof compilerInputs>,
@@ -254,13 +302,38 @@ function nativePlugin(
   lazyRoutes?: Map<string, string>,
   rustCompiler?: string,
   solid?: Awaited<ReturnType<typeof loadSolidCompiler>>,
+  discoverAction?: DiscoverAction,
+  admitSource?: Awaited<ReturnType<typeof createWorkspaceSourceAdmission>>,
+  flightSource?: { entry: string; publicRender: boolean; publicComposite: boolean },
+  ownedStyles?: ReadonlyMap<string, OwnedRouteStyle>,
+  workspaceWatchFiles?: Set<string>,
 ): BunPlugin {
   const host = new ForgePluginHost();
   host.register(tanstackRouterPlugin);
+  const loadLowered = async (
+    path: string,
+    source: string,
+  ): Promise<{
+    contents: string;
+    loader: ReturnType<typeof scriptLoader>;
+    resolveDir: string;
+  }> => {
+    const compileSolid = /\.[jt]sx$/.test(path) ? solid : undefined;
+    return {
+      contents: compileSolid ? await compileSolid(path, source, browser) : source,
+      loader: compileSolid ? (path.endsWith(".tsx") ? "ts" : "js") : scriptLoader(path),
+      resolveDir: dirname(path),
+    };
+  };
   return {
     name: "forge-native-tanstack-start",
     setup(builder) {
       const resolveVirtual = ({ path }: { path: string }) => {
+        if (path === flightId && !flightSource) {
+          throw new Error(
+            "Forge TanStack Start: Flight requires an explicit tanstackStart.flight opt-in",
+          );
+        }
         if (path === routerId) return { path: router };
         if (path === routeTreeId || modules.has(path)) return { path, namespace };
         if (path.startsWith("#tanstack-") || path.startsWith("tanstack-start-")) {
@@ -283,15 +356,13 @@ function nativePlugin(
                   ` from "@tanstack/${runtime}-router";`,
                 )
               : tree;
-          if (lazyRoutes) recordLazyRoutes(contents, lazyRoutes);
-          return { contents, loader: "js", resolveDir: root };
+          const linked = lazyRoutes ? linkLazyRoutes(contents, lazyRoutes, ownedStyles) : contents;
+          return { contents: linked, loader: "js", resolveDir: root };
         }
         const module = modules.get(path)!;
-        return {
-          contents: typeof module === "string" ? module : module.contents,
-          loader: path.startsWith("forge-start:provider:") ? "tsx" : "jsx",
-          resolveDir: typeof module === "string" ? root : module.resolveDir,
-        };
+        return typeof module === "string"
+          ? { contents: module, loader: "jsx", resolveDir: root }
+          : loadLowered(module.path, module.contents);
       });
       builder.onLoad(
         {
@@ -321,19 +392,38 @@ function nativePlugin(
         builder.onResolve(
           {
             filter:
-              /^(?:node:|bun:|@tanstack\/(?:(?:react|vue|solid)-start\/(?:server|rsc|client-only)|start-server-core|(?:react|vue|solid)-start-server|start-storage-context))/,
+              /^(?:node:|bun:|@tanstack\/(?:(?:react|vue|solid)-start\/(?:server|ssr-rpc|rsc|client-only)|start-server-core|(?:react|vue|solid)-start-server|start-storage-context))/,
           },
           ({ path }) => {
+            if (flightSource && path === "@tanstack/react-start/rsc/serialization/client") return;
             throw new Error(
               `Forge TanStack Start: unsupported or server-only browser import: ${path}`,
             );
           },
         );
       }
-      builder.onLoad({ filter: /.*/ }, async ({ path }) => {
-        if (/(?:^|[/\\])node_modules[/\\]/.test(path)) return undefined;
-        const local = relative(root, path);
-        if (isAbsolute(local) || /^\.\.(?:[/\\]|$)/.test(local)) {
+      builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
+        if (resolvedPath === flightSource?.entry) {
+          if (!browser && flightSource.publicRender) {
+            return {
+              contents: `export { renderFlight${flightSource.publicComposite ? ", renderComposite" : ""} } from "forge-start:flight-stream";`,
+              loader: "js",
+              resolveDir: root,
+            };
+          }
+          throw new Error(
+            "Forge TanStack Start: import the Flight provider through forge-start:flight",
+          );
+        }
+        const admitted = await admitSource?.(resolvedPath);
+        if (admitted?.kind === "workspace") workspaceWatchFiles?.add(admitted.path);
+        const path = admitted?.path ?? resolvedPath;
+        const local = admitted?.file ?? relative(root, resolvedPath).replaceAll("\\", "/");
+        const dependency = admitted
+          ? admitted.kind !== "app"
+          : /(?:^|[/\\])node_modules[/\\]/.test(resolvedPath);
+        if (dependency && !(admitSource && actionPackagePath.test(local))) return undefined;
+        if ((admitSource && !admitted) || isAbsolute(local) || /^\.\.(?:\/|$)/.test(local)) {
           throw new Error(
             `Forge TanStack Start: native build imports a source file outside the app: ${path}`,
           );
@@ -341,21 +431,42 @@ function nativePlugin(
         if (browser && serverModule.test(local)) {
           throw new Error(`Forge TanStack Start: server-only file in the browser graph: ${local}`);
         }
+        if (runtime === "vue" && local.endsWith(".vue")) {
+          const contents = await compileVueSfc(root, path, (source) =>
+            checkUnsupportedSource(local, source),
+          );
+          return { contents, loader: "js", resolveDir: dirname(path) };
+        }
         if (scriptFile.test(local)) {
-          const caller = callers?.get(local.replaceAll("\\", "/"));
-          if (caller !== undefined)
-            return { contents: caller, loader: "js", resolveDir: dirname(path) };
+          const caller = callers?.get(local);
+          if (caller !== undefined) return loadLowered(path, caller);
           let source = await Bun.file(path).text();
+          if (admitted && actionFactory.test(source)) {
+            const replacement = await discoverAction?.(admitted, source);
+            if (replacement !== undefined) return loadLowered(path, replacement);
+            if (
+              dependency &&
+              new Bun.Transpiler({ loader: scriptLoader(local) })
+                .scanImports(source)
+                .some(({ path }) => /^@tanstack\/(?:react|vue|solid)-start$/.test(path))
+            ) {
+              throw new Error(`Forge TanStack Start: unsupported package action in ${local}`);
+            }
+          }
+          if (dependency) return undefined;
           let transformed = false;
-          await inspect?.(local.replaceAll("\\", "/"), source, browser);
+          await inspect?.(local, source, browser);
           if (
-            unsupportedSource.test(source) &&
             rustCompiler &&
-            /^src\/routes\/.*\.[jt]sx?$/.test(local.replaceAll("\\", "/"))
+            /^src\/routes\/.*\.[jt]sx?$/.test(local) &&
+            (unsupportedSource.test(source) ||
+              (/\bcreateFileRoute\b/.test(source) &&
+                (routeServerShorthand.test(source) ||
+                  (routeServerKey.test(source) && computedProperty.test(source)))))
           ) {
             const { output, code } = await invokeRustStartCompiler(
               rustCompiler,
-              ["route-v1", /\.[jt]sx$/.test(local) ? "tsx" : "ts"],
+              ["route-v1", /\.[jt]sx$/.test(local) ? "tsx" : "ts", "--framework", runtime],
               { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
             );
             const header = /^FORGE_START_ROUTE 1\n(\d+) (\d+)\n/.exec(output);
@@ -381,19 +492,10 @@ function nativePlugin(
               transformed = true;
             } else {
               inputs?.record(local, source);
-              const contents = react ? await react(path, source) : source;
-              return {
-                contents,
-                loader: /\.[jt]sx$/.test(local) ? "tsx" : "ts",
-                resolveDir: dirname(path),
-              };
+              return loadLowered(path, react ? await react(path, source) : source);
             }
           }
-          if (unsupportedSource.test(source)) {
-            throw new Error(
-              `Forge TanStack Start: unsupported server or environment transform in ${local}`,
-            );
-          }
+          checkUnsupportedSource(local, source);
           inputs?.record(local, source);
           if (solid && /\.[jt]sx$/.test(local)) {
             return {
@@ -473,32 +575,108 @@ async function discoverServerFunctionModules(root: string, canonicalRoot: string
   return modules;
 }
 
-function recordLazyRoutes(tree: string, lazyRoutes: Map<string, string>) {
-  const routes = /^export const forgeRoutes = (\[.*\]);$/m.exec(tree)?.[1];
-  if (!routes) return;
-  const ids = JSON.parse(routes) as string[];
-  const imports =
-    /^(?:const )?route(\d+)(?: = .*?)?\.lazy\(\(\) => import\(("(?:[^"\\]|\\.)*")\)\.then\(\(module\) => module\.Route\)\);$/gm;
-  for (const [, index, file] of tree.matchAll(imports)) {
-    const id = ids[Number(index)];
-    if (id !== undefined && file !== undefined) lazyRoutes.set(id, JSON.parse(file));
+type OwnedRouteStyle = {
+  source: string;
+  output: BuildOutput["outputs"][number];
+  url: string;
+  type: string;
+};
+
+async function buildOwnedRouteStyles(
+  root: string,
+  clientPrefix: string,
+  config: Readonly<Record<string, string>> = {},
+) {
+  const styles = new Map<string, OwnedRouteStyle>();
+  const urls = new Set<string>();
+  const sources = new Set<string>();
+  const canonicalRoot = Object.keys(config).length ? await realpath(root) : root;
+  for (const [id, file] of Object.entries(config)) {
+    if (
+      !/^(?:src\/)(?:[\w-]+\/)*[\w-]+\.css$/.test(file) ||
+      file.split("/").includes("node_modules") ||
+      !(await exactStartPath(root, canonicalRoot, file)).isFile()
+    ) {
+      throw new Error(`Forge TanStack Start: invalid owned route stylesheet ${file}`);
+    }
+    const source = resolve(root, file);
+    const { outputs, metafile } = await bundle({
+      entrypoints: [source],
+      target: "browser",
+      metafile: true,
+      naming: "route-[hash].[ext]",
+    });
+    const [output] = outputs;
+    const name = output?.path.replace(/^\.\//, "");
+    const inputs = Object.values(metafile?.inputs ?? {});
+    const metadata = Object.values(metafile?.outputs ?? {});
+    if (
+      outputs.length !== 1 ||
+      !output ||
+      !/^route-[\w-]+\.css$/.test(name ?? "") ||
+      inputs.length !== 1 ||
+      inputs[0]!.imports.length ||
+      metadata.length !== 1 ||
+      metadata[0]!.imports.length
+    ) {
+      throw new Error(`Forge TanStack Start: owned route stylesheet must be standalone: ${file}`);
+    }
+    const url = `${clientPrefix}${name}` as const;
+    if (urls.has(url) || sources.has(source)) {
+      throw new Error(`Forge TanStack Start: duplicate owned route stylesheet ${file}`);
+    }
+    urls.add(url);
+    sources.add(source);
+    styles.set(id, { source, output, url, type: "text/css; charset=utf-8" });
   }
+  return styles;
 }
 
-function browserArtifacts(client: BuildOutput, lazyRoutes: ReadonlyMap<string, string>) {
+function linkLazyRoutes(
+  tree: string,
+  lazyRoutes: Map<string, string>,
+  ownedStyles?: ReadonlyMap<string, OwnedRouteStyle>,
+) {
+  const routes = /^export const forgeRoutes = (\[.*\]);$/m.exec(tree)?.[1];
+  if (!routes) return tree;
+  const ids = JSON.parse(routes) as string[];
+  const imports =
+    /^((?:const )?route(\d+)(?: = .*?)?\.lazy\()\(\) => import\(("(?:[^"\\]|\\.)*")\)\.then\(\(module\) => module\.Route\)\);$/gm;
+  const linked = tree.replace(imports, (original, prefix: string, index: string, file: string) => {
+    const id = ids[Number(index)];
+    if (id === undefined) return original;
+    lazyRoutes.set(id, JSON.parse(file));
+    const style = ownedStyles?.get(id);
+    if (!style) return original;
+    return `${prefix}async () => { const [module] = await Promise.all([import(${file}), forgeLoadStylesheet(${JSON.stringify(style.url)})]); return module.Route; });`;
+  });
+  if (!ownedStyles?.size) return linked;
+  return `${browserStylesheetLoader}\n${linked}`;
+}
+
+function browserArtifacts(
+  client: BuildOutput,
+  lazyRoutes: ReadonlyMap<string, string>,
+  clientPrefix: string,
+  boundaries: readonly string[] = [],
+) {
   const entries = client.outputs.filter(
     (output) => output.kind === "entry-point" && output.path.endsWith(".js"),
   );
-  const entry = entries[0];
-  if (!entry || entries.length !== 1) {
-    throw new Error("Forge TanStack Start: expected exactly one browser JavaScript entry");
-  }
   const outputName = (path: string) => path.replaceAll("\\", "/").replace(/^\.\//, "");
+  const entry = entries.find((output) => !boundaries.includes(outputName(output.path)));
+  if (
+    !entry ||
+    entries.length !== boundaries.length + 1 ||
+    boundaries.some((boundary) => !entries.some((output) => outputName(output.path) === boundary))
+  ) {
+    throw new Error("Forge TanStack Start: unexpected browser JavaScript entries");
+  }
   const assets = new Map(
     client.outputs.map((output) => {
       const name = outputName(output.path);
       const css = name.endsWith(".css");
-      const script = name.endsWith(".js") && (output === entry || output.kind === "chunk");
+      const script = name.endsWith(".js") && (entries.includes(output) || output.kind === "chunk");
       const image = output.kind === "asset" && /\.(png|webp)$/.exec(name)?.[1];
       if ((!css && !script && !image) || !/^[\w-]+\.(?:js|css|png|webp)$/.test(name)) {
         throw new Error(
@@ -583,6 +761,605 @@ function browserArtifacts(client: BuildOutput, lazyRoutes: ReadonlyMap<string, s
     preloads: [...preloadNames].map((name) => `${clientPrefix}${name}`),
     css: [...rootStyles].map((name) => `${clientPrefix}${name}`),
     routePreloads,
+    flightDeps: new Map(
+      boundaries.map((boundary) => {
+        const scripts = staticScripts(boundary);
+        return [
+          boundary,
+          {
+            js: [...scripts].map((name) => `${clientPrefix}${name}`),
+            css: [...stylesForScripts(scripts)].map((name) => `${clientPrefix}${name}`),
+          },
+        ];
+      }),
+    ),
+  };
+}
+
+async function verifiedStartRouteCss(
+  root: string,
+  client: BuildOutput,
+  routes: ReadonlyMap<string, string>,
+  artifacts: ReturnType<typeof browserArtifacts>,
+) {
+  if (routes.size < 2 || artifacts.css.length !== 1 || artifacts.routePreloads.size !== routes.size)
+    return;
+  const { inputs, outputs } = client.metafile!;
+  const assets = new Map(artifacts.assets.map((asset) => [asset.url, asset]));
+  const metadata = (url: string) => outputs[`./${posix.basename(url)}`];
+  const entry = metadata(artifacts.clientUrl);
+  const eager = metadata(artifacts.css[0]!);
+  if (
+    !entry ||
+    !eager ||
+    eager.imports.length ||
+    entry.cssBundle !== `./${posix.basename(artifacts.css[0]!)}`
+  )
+    return;
+  const sourceOrder = Object.keys(eager.inputs);
+  const [shell] = sourceOrder;
+  if (!shell || sourceOrder.length !== routes.size + 2) return;
+  const localCss = (source: string) => {
+    const path = resolve(source);
+    return (
+      /^src\/(?:[\w-]+\/)*[\w-]+\.css$/.test(relative(root, path).replaceAll("\\", "/")) &&
+      inputs[source]?.format === "css" &&
+      !inputs[source].imports.length
+    );
+  };
+  if (
+    !sourceOrder.every(localCss) ||
+    Object.entries(inputs).some(
+      ([source, input]) => input.format === "css" && !Object.hasOwn(eager.inputs, source),
+    )
+  )
+    return;
+
+  const oldStyles = new Set(artifacts.css);
+  const claimed = new Set([shell]);
+  const routeSources = new Map<string, { reference: string; exclusive: string }>();
+  const routeOwners = new Set<string>();
+  let shared: string | undefined;
+  for (const [id, file] of routes) {
+    if (!/^\/[\w-]+$/.test(id)) return;
+    const route = artifacts.routePreloads.get(id);
+    if (!route || route.css.length !== 1) return;
+    const [reference] = route.css as [string];
+    const sheet = metadata(reference);
+    const owner = Object.keys(inputs).find((source) => resolve(source) === resolve(file));
+    const chunk = route.preloads.find((url) => metadata(url)?.entryPoint === owner);
+    if (
+      !owner ||
+      !chunk ||
+      metadata(chunk)?.cssBundle !== `./${posix.basename(reference)}` ||
+      !entry.imports.some(
+        ({ path, kind }) => kind === "dynamic-import" && path === `./${posix.basename(chunk)}`,
+      ) ||
+      !sheet ||
+      sheet.imports.length ||
+      oldStyles.has(reference)
+    )
+      return;
+    const direct = inputs[owner]?.imports.filter(({ path }) => inputs[path]?.format === "css");
+    if (
+      direct?.length !== 2 ||
+      direct.some(({ external, kind }) => external || kind !== "import-statement")
+    )
+      return;
+    const [common, exclusive] = direct.map(({ path }) => path) as [string, string];
+    if (
+      (shared && common !== shared) ||
+      common === exclusive ||
+      claimed.has(common) ||
+      claimed.has(exclusive) ||
+      Object.keys(sheet.inputs).length !== 2 ||
+      !Object.hasOwn(sheet.inputs, common) ||
+      !Object.hasOwn(sheet.inputs, exclusive)
+    )
+      return;
+    shared = common;
+    claimed.add(exclusive);
+    routeOwners.add(owner);
+    routeSources.set(id, { reference, exclusive });
+    oldStyles.add(reference);
+  }
+  if (!shared || artifacts.assets.some(({ url }) => url.endsWith(".css") && !oldStyles.has(url)))
+    return;
+  const shellOwners = Object.entries(inputs).filter(
+    ([owner, input]) =>
+      !routeOwners.has(owner) && input.imports.some(({ path }) => inputs[path]?.format === "css"),
+  );
+  const [shellOwner] = shellOwners;
+  if (
+    shellOwners.length !== 1 ||
+    !shellOwner ||
+    !/\/src\/routes\/__root\.[jt]sx?$/.test(`/${shellOwner[0]}`) ||
+    !Object.hasOwn(entry.inputs, shellOwner[0]) ||
+    shellOwner[1].imports
+      .filter(({ path }) => inputs[path]?.format === "css")
+      .some(({ path, kind, external }) => path !== shell || kind !== "import-statement" || external)
+  )
+    return;
+
+  const standalone = await bundle({
+    entrypoints: sourceOrder.map((source) => resolve(source)),
+    target: "browser",
+    metafile: true,
+    minify: { whitespace: true },
+    naming: "route-[hash].[ext]",
+  });
+  if (!standalone.metafile || standalone.outputs.length !== sourceOrder.length) return;
+  const selected = new Map<string, { href: string; bytes: Uint8Array }>();
+  const published: typeof artifacts.assets = [];
+  for (const output of standalone.outputs) {
+    const name = output.path.replace(/^\.\//, "");
+    const meta: Bun.BuildMetafile["outputs"][string] | undefined =
+      standalone.metafile.outputs[`./${name}`];
+    const source = meta?.entryPoint;
+    if (
+      !/^route-[\w-]+\.css$/.test(name) ||
+      !source ||
+      !sourceOrder.includes(source) ||
+      selected.has(source) ||
+      !meta ||
+      meta.imports.length ||
+      Object.keys(meta.inputs).length !== 1 ||
+      !Object.hasOwn(meta.inputs, source) ||
+      standalone.metafile.inputs[source]?.imports.length !== 0 ||
+      standalone.metafile.inputs[source]?.bytes !== inputs[source]?.bytes
+    )
+      return;
+    const href = `${startAssetPrefix}${name}`;
+    if (assets.has(href)) return;
+    selected.set(source, { href, bytes: new Uint8Array(await output.arrayBuffer()) });
+    published.push({ output, url: href, type: "text/css; charset=utf-8" });
+  }
+  const original = async (href: string) => ({
+    href,
+    bytes: new Uint8Array(await assets.get(href)!.output.arrayBuffer()),
+  });
+  const trimFinalLine = (bytes: Uint8Array) =>
+    Buffer.from(bytes)
+      .toString("latin1")
+      .replace(/\r?\n$/, "");
+  if (
+    trimFinalLine((await original(artifacts.css[0]!)).bytes) !==
+    sourceOrder.map((source) => trimFinalLine(selected.get(source)!.bytes)).join("")
+  )
+    return;
+  const references = new Map(
+    await Promise.all(
+      [...routeSources].map(
+        async ([id, { reference, exclusive }]) =>
+          [
+            id,
+            { reference: await original(reference), exclusive: selected.get(exclusive)! },
+          ] as const,
+      ),
+    ),
+  );
+  const plan = planLazyRouteCss(selected.get(shell)!, selected.get(shared)!, references);
+  if (!plan) return;
+  return { plan, published, oldStyles };
+}
+
+async function hasStaleStartCss(
+  outdir: string,
+  published: ReturnType<typeof browserArtifacts>["assets"],
+) {
+  const expected = new Set(published.map(({ url }) => posix.basename(url)));
+  const names = await readdir(resolve(outdir, "public", startAssetPrefix.slice(1))).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    },
+  );
+  return names.some((name) => name.endsWith(".css") && !expected.has(name));
+}
+
+async function prepareFlight(
+  root: string,
+  options: TanStackStartFlightConfig,
+  registeredActions: ReadonlyMap<string, string>,
+  clientPrefix: string,
+  actionEndpoint: string,
+  generation?: string,
+) {
+  const manifest = await Bun.file(resolve(root, "package.json")).json();
+  for (const [name, version] of [
+    ["@tanstack/react-start", "1.170.1"],
+    ["react", "19.3.1"],
+    ["react-dom", "19.3.1"],
+    ["react-server-dom-parcel", "19.3.1"],
+  ] as const) {
+    const installed = Bun.file(resolve(root, "node_modules", name, "package.json"));
+    if (
+      manifest.dependencies?.[name] !== version ||
+      !(await installed.exists()) ||
+      (await installed.json()).version !== version
+    ) {
+      throw new Error(`Forge TanStack Start Flight requires an app-local ${name}@${version}`);
+    }
+  }
+  const canonicalRoot = await realpath(root);
+  const sourcePath = async (file: string) => {
+    if (
+      !/^(?:[\w-]+\/)*[\w-]+\.tsx?$/.test(file) ||
+      file.split("/").includes("node_modules") ||
+      !(await exactStartPath(root, canonicalRoot, file)).isFile()
+    ) {
+      throw new Error(`Forge TanStack Start: invalid Flight source ${file}`);
+    }
+    return resolve(root, file);
+  };
+  const entry = await sourcePath(options.entry);
+  const actionId = (file: string, name: string) =>
+    createHash("sha256")
+      .update(JSON.stringify([file, name]))
+      .digest("hex")
+      .slice(0, 24);
+  let parser: ReturnType<typeof loadFlightParser> | undefined;
+  const actionPlans = new Map<string, ReturnType<typeof lowerFlightServerFile>>();
+  const planActions = (file: string, contents: string) => {
+    if (!contents.includes("use server")) return;
+    if (!actionPlans.has(file)) {
+      parser ??= loadFlightParser(root);
+      actionPlans.set(
+        file,
+        lowerFlightServerFile(file, contents, parser, (name) => actionId(file, name)),
+      );
+    }
+    return actionPlans.get(file);
+  };
+  const linkedActions = new Map<string, ReadonlyMap<string, string>>();
+  const linkActions = async (
+    file: string,
+    plan: NonNullable<ReturnType<typeof planActions>>,
+    chain: readonly string[] = [],
+  ): Promise<ReadonlyMap<string, string>> => {
+    if (chain.includes(file)) {
+      throw new Error(
+        `Forge TanStack Start: cyclic Flight use server forwarding: ${[...chain, file].join(" -> ")}`,
+      );
+    }
+    const cached = linkedActions.get(file);
+    if (cached) return cached;
+    const exports = new Map(plan.exports);
+    for (const [exported, { source, name }] of plan.forwards) {
+      const path = resolve(root, dirname(file), source);
+      const local = relative(root, path).replaceAll("\\", "/");
+      const ownedPath = await sourcePath(local);
+      if (resolve(Bun.resolveSync(source, dirname(resolve(root, file)))) !== ownedPath) {
+        throw new Error(
+          `Forge TanStack Start: Flight forwarding target must resolve to ${local}: ${file}`,
+        );
+      }
+      const target = planActions(local, await Bun.file(ownedPath).text());
+      const id = target && (await linkActions(local, target, [...chain, file])).get(name);
+      if (!id) {
+        throw new Error(
+          `Forge TanStack Start: Flight forwarding target must be a use server action export: ${file} -> ${source}#${name}`,
+        );
+      }
+      exports.set(exported, id);
+    }
+    linkedActions.set(file, exports);
+    return exports;
+  };
+  const nativeForms = new Map<string, string>();
+  const formSources = new Set<string>();
+  for (const [path, target] of Object.entries(options.nativeForms ?? {})) {
+    if (
+      !/^\/(?:[\w-]+(?:\/[\w-]+)*)?$/.test(path) ||
+      path.startsWith("/_") ||
+      typeof target !== "string" ||
+      !/^(?:[\w-]+\/)*[\w-]+\.tsx?#[A-Za-z_$][\w$]*$/.test(target)
+    ) {
+      throw new Error("Forge TanStack Start: invalid Flight native form declaration");
+    }
+    const [file, name] = target.split("#") as [string, string];
+    const source = await sourcePath(file);
+    const plan = planActions(file, await Bun.file(source).text());
+    const id = plan && (await linkActions(file, plan)).get(name);
+    if (!id) {
+      throw new Error(
+        `Forge TanStack Start: native form target must be a named use server export: ${target}`,
+      );
+    }
+    nativeForms.set(path, `forge:file#${id}`);
+    formSources.add(source);
+  }
+  const assertion =
+    options.clientBoundary === undefined ? undefined : await sourcePath(options.clientBoundary);
+  const directive = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*(["'])use client\1(?:\s*;|[\r\n]|$)/;
+  const scan = (path: string, code: string) =>
+    new Bun.Transpiler({ loader: scriptLoader(path) }).scan(code);
+  const entryCode = await Bun.file(entry).text();
+  const entryExports = scan(entry, entryCode).exports;
+  const publicRender = entryExports.includes("renderFlight");
+  const publicComposite = publicRender && entryExports.includes("renderComposite");
+  const tanstackRscDir = publicRender
+    ? resolve(root, "node_modules/@tanstack/react-start-rsc/dist/esm")
+    : undefined;
+  if (directive.test(entryCode) || publicRender === entryExports.includes("default")) {
+    throw new Error(
+      "Forge TanStack Start: Flight requires a default server component or a named renderFlight provider, not both",
+    );
+  }
+  if (publicRender) {
+    const installed = Bun.file(
+      resolve(root, "node_modules/@tanstack/react-start-rsc/package.json"),
+    );
+    if (!(await installed.exists()) || (await installed.json()).version !== "0.1.70") {
+      throw new Error(
+        "Forge TanStack Start Flight requires an app-local @tanstack/react-start-rsc@0.1.70",
+      );
+    }
+  }
+  const packageDir = tanstackRscDir && (await realpath(tanstackRscDir));
+  const packageFile = (path: string, file: string) =>
+    tanstackRscDir &&
+    packageDir &&
+    (resolve(path) === resolve(tanstackRscDir, file) ||
+      resolve(path) === resolve(packageDir, file));
+  const discovered = new Map<string, FlightBoundary>();
+  const sources = new Set<string>();
+  const serverFiles = new Set<string>();
+  const consumerActions = new Set<string>();
+  let boundariesFrozen = false;
+  const loadServerReferences = async (path: string) => {
+    const local = relative(root, path).replaceAll("\\", "/");
+    if (
+      path === entry ||
+      isAbsolute(local) ||
+      /^\.\.(?:\/|$)/.test(local) ||
+      local.split("/").includes("node_modules")
+    )
+      return;
+    const plan = planActions(local, await Bun.file(path).text());
+    if (!plan) return;
+    await sourcePath(local);
+    const exports = await linkActions(local, plan);
+    consumerActions.add(resolve(path));
+    return exports;
+  };
+  const registerBoundary = (source: string, identity: string, exports: string[]) => {
+    if (boundariesFrozen && !discovered.has(source)) {
+      throw new Error(
+        `Forge TanStack Start: consumer-reachable Flight action introduces a new use client boundary: ${identity}`,
+      );
+    }
+    const id = `flight-${createHash("sha256").update(identity).digest("hex").slice(0, 24)}`;
+    discovered.set(source, { id, source, exports, artifact: `${id}.js` });
+    return { contents: flightReferenceSource(id, exports), loader: "js" as const };
+  };
+  const providerId = "forge-flight-provider";
+  const functionDispatch = () => `
+    ${[...new Set([...formSources, ...[...consumerActions].sort()])].map((source) => `import ${JSON.stringify(source)};`).join("\n")}
+    import { sealFlightServerFunctions } from "forge-start:flight-functions";
+    export { dispatchFlightServerFunction } from "forge-start:flight-functions";
+    ${nativeForms.size ? 'export { dispatchNativeForm } from "forge-start:flight-functions";' : ""}
+    sealFlightServerFunctions();
+  `;
+  const guard: BunPlugin = {
+    name: "forge-start-flight-provider",
+    setup(builder) {
+      builder.onResolve(
+        { filter: /^(?:@tanstack\/.*start|forge-start:)/ },
+        ({ path, importer }) => {
+          if (
+            publicRender &&
+            path === "@tanstack/start-storage-context" &&
+            (packageFile(importer, "renderServerComponent.js") ||
+              packageFile(importer, "createCompositeComponent.js") ||
+              resolve(importer) === entry)
+          )
+            return;
+          throw new Error(`Forge TanStack Start: unsupported Flight provider import ${path}`);
+        },
+      );
+      builder.onLoad({ filter: scriptFile }, async ({ path }) => {
+        if (publicComposite && tanstackRscDir && packageFile(path, "ClientSlot.js")) {
+          return registerBoundary(
+            resolve(tanstackRscDir, "ClientSlot.js"),
+            "@tanstack/react-start-rsc@0.1.70/ClientSlot.js",
+            ["ClientSlot"],
+          );
+        }
+        if (/(?:^|[/\\])node_modules[/\\]/.test(path)) return;
+        const local = relative(root, path).replaceAll("\\", "/");
+        const contents = await Bun.file(path).text();
+        if (isAbsolute(local) || /^\.\.(?:\/|$)/.test(local)) {
+          throw new Error(`Forge TanStack Start: out-of-root Flight module ${path}`);
+        }
+        sources.add(path);
+        if (registeredActions.has(local)) {
+          throw new Error(
+            `Forge TanStack Start: registered Start action in the Flight provider graph: ${local}`,
+          );
+        }
+        const lowered = planActions(local, contents);
+        const client = directive.test(contents);
+        if (client) {
+          if (!(await exactStartPath(root, canonicalRoot, local).then((stats) => stats.isFile()))) {
+            throw new Error(`Forge TanStack Start: invalid Flight boundary ${local}`);
+          }
+          const exports = scan(path, contents).exports.sort();
+          if (!exports.length)
+            throw new Error(
+              `Forge TanStack Start: Flight boundary requires explicit value exports: ${local}`,
+            );
+          return registerBoundary(path, local, exports);
+        }
+        const loader = scriptLoader(path);
+        if (lowered) {
+          await sourcePath(local);
+          if (path === entry) {
+            throw new Error(
+              "Forge TanStack Start: the Flight provider entry cannot be a use server file",
+            );
+          }
+          checkUnsupportedSource(local, contents, false);
+          await linkActions(local, lowered);
+          serverFiles.add(resolve(path));
+          return { contents: lowered.contents, loader, resolveDir: dirname(path) };
+        }
+        checkUnsupportedSource(local, contents, false);
+      });
+    },
+  };
+  const buildProvider = () =>
+    bundle({
+      entrypoints: [providerId],
+      target: "bun",
+      conditions: ["react-server"],
+      define: {
+        "process.env.NODE_ENV": '"production"',
+        ...(generation && { "globalThis.__RSC_SSR__": `globalThis.__forgeRscSsr_${generation}` }),
+      },
+      plugins: [
+        createTanStackFlightModules({
+          root,
+          boundaries: [],
+          publicRender,
+          publicComposite,
+          tanstackRscDir,
+          nativeForms,
+        }).plugin("rsc"),
+        guard,
+        {
+          name: providerId,
+          setup(builder) {
+            builder.onResolve({ filter: /^forge-flight-provider$/ }, ({ path }) => ({
+              path,
+              namespace: providerId,
+            }));
+            builder.onLoad({ filter: /.*/, namespace: providerId }, () => ({
+              resolveDir: root,
+              loader: "jsx",
+              contents: publicRender
+                ? `
+          import { renderFlight${publicComposite ? ", renderComposite" : ""} } from ${JSON.stringify(entry)};
+          ${functionDispatch()}
+          import { runWithFlightSignal } from "virtual:tanstack-rsc-runtime";
+          function getStream(value) {
+            const stream = value?.[Symbol.for("tanstack.rsc.renderable")] === true && value[Symbol.for("tanstack.rsc.stream")];
+            if (!stream) throw new Error("Forge TanStack Start: renderFlight must return a renderServerComponent value");
+            return stream;
+          }
+          export async function render(signal, ...args) {
+            signal?.throwIfAborted();
+            const value = await runWithFlightSignal(signal, () => renderFlight(...args));
+            getStream(value);
+            return value;
+          }
+          ${
+            publicComposite
+              ? `export async function renderCompositeFlight(signal, ...args) {
+            signal?.throwIfAborted();
+            const value = await runWithFlightSignal(signal, () => renderComposite(...args));
+            if (!value?.[Symbol.for("tanstack.rsc.stream")] || value[Symbol.for("tanstack.rsc.renderable")] === true) {
+              throw new Error("Forge TanStack Start: renderComposite must return a createCompositeComponent value");
+            }
+            return value;
+          }`
+              : ""
+          }
+          export async function openFlight(signal) {
+            const value = await render(signal);
+            return getStream(value).createReplayStream().pipeThrough(new TransformStream(), { signal });
+          }
+        `
+                : `
+          import Page from ${JSON.stringify(entry)};
+          ${functionDispatch()}
+          import { renderToReadableStream } from "virtual:tanstack-rsc-runtime";
+          export function openFlight(signal) {
+            signal?.throwIfAborted();
+            return renderToReadableStream(<Page />, { signal });
+          }
+        `,
+            }));
+          },
+        },
+      ],
+    });
+  const providerAsset = async () => {
+    const provider = await buildProvider();
+    if (provider.outputs.length !== 1 || provider.outputs[0]?.kind !== "entry-point") {
+      throw new Error("Forge TanStack Start: expected one Flight provider JavaScript asset");
+    }
+    return provider.outputs[0];
+  };
+  const initialProvider = await providerAsset();
+  boundariesFrozen = true;
+  if (assertion && !discovered.has(assertion)) {
+    throw new Error(
+      `Forge TanStack Start: configured Flight clientBoundary is not reachable: ${options.clientBoundary}`,
+    );
+  }
+  const boundaries = [...discovered.values()].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+  if (!boundaries.length)
+    throw new Error("Forge TanStack Start: no reachable use client boundaries");
+  const entries = new Map(boundaries.map((boundary) => [boundary.artifact, boundary]));
+  const modules = (deps?: ReadonlyMap<string, FlightBoundary["deps"]>) =>
+    createTanStackFlightModules({
+      root,
+      assetBase: clientPrefix,
+      publicComposite,
+      tanstackRscDir,
+      actionEndpoint,
+      loadServerReferences,
+      nativeForms,
+      boundaries: boundaries.map((boundary) => ({
+        ...boundary,
+        deps: deps?.get(boundary.artifact),
+      })),
+    });
+  const boundaryEntries: BunPlugin = {
+    name: "forge-flight-boundary-entries",
+    setup(builder) {
+      builder.onResolve({ filter: /^flight-[a-f0-9]{24}\.js$/ }, ({ path, importer }) => {
+        if (!importer && entries.has(path)) return { path, namespace: "forge-flight-boundary" };
+      });
+      builder.onLoad({ filter: /.*/, namespace: "forge-flight-boundary" }, ({ path }) => {
+        const boundary = entries.get(path)!;
+        const source = JSON.stringify(boundary.source);
+        const contents = `export * from ${source};${boundary.exports.includes("default") ? `\nexport { default } from ${source};` : ""}`;
+        return { contents, resolveDir: root, loader: "js" };
+      });
+    },
+  };
+  const verifyExports = async (client: BuildOutput) => {
+    for (const output of client.outputs) {
+      const boundary =
+        output.kind === "entry-point" &&
+        entries.get(posix.basename(output.path.replaceAll("\\", "/")));
+      if (!boundary) continue;
+      const actual = scan(output.path, await output.text()).exports.sort();
+      if (JSON.stringify(actual) !== JSON.stringify(boundary.exports)) {
+        throw new Error(
+          `Forge TanStack Start: Flight boundary requires explicit value exports: ${relative(root, boundary.source)}`,
+        );
+      }
+    }
+  };
+  return {
+    entry,
+    publicRender,
+    publicComposite,
+    artifacts: [...entries.keys()],
+    modules,
+    boundaryEntries,
+    verifyExports,
+    nativeForms,
+    buildProvider: () =>
+      [...consumerActions].some((source) => !serverFiles.has(source))
+        ? providerAsset()
+        : initialProvider,
+    sources,
   };
 }
 
@@ -594,6 +1371,11 @@ export async function buildTanStackStart({
   serverFunctionModules = [],
   serverFunctionDirectory,
   reactCompiler = false,
+  flight,
+  flightDevGeneration,
+  routeStylesheets,
+  lazyRouteCss = false,
+  dev = false,
 }: {
   root: string;
   outdir: string;
@@ -602,18 +1384,38 @@ export async function buildTanStackStart({
   serverFunctionModules?: readonly string[];
   serverFunctionDirectory?: string;
   reactCompiler?: boolean;
+  flight?: TanStackStartFlightConfig;
+  flightDevGeneration?: string;
+  routeStylesheets?: Readonly<Record<string, string>>;
+  lazyRouteCss?: boolean;
+  dev?: boolean;
 }) {
   root = resolve(root);
+  if (
+    flightDevGeneration !== undefined &&
+    (!flight || !/^[a-f0-9]{32}$/.test(flightDevGeneration))
+  ) {
+    throw new Error("Forge TanStack Start: invalid Flight dev generation");
+  }
+  const flightDevPrefix = flightDevGeneration && `${startAssetPrefix}dev-${flightDevGeneration}/`;
+  const clientPrefix = flightDevPrefix || startAssetPrefix;
+  const flightEndpoint = flightDevPrefix ? `${flightDevPrefix}flight` : flightUrl;
+  const flightActionEndpoint = `${flightEndpoint}-action`;
   const runtime = await selectStartRuntime(root);
   if (
-    runtime !== "react" &&
-    (rustCompiler ||
+    flight &&
+    (runtime !== "react" ||
       reactCompiler ||
-      serverFunctionModules.length ||
-      serverFunctionDirectory !== undefined)
+      serverFunctionDirectory !== undefined ||
+      (rustCompiler !== undefined && !serverFunctionModules.length))
   ) {
     throw new Error(
-      `Forge TanStack Start: ${runtime === "vue" ? "Vue" : "Solid"} does not support Rust or React compiler options`,
+      "Forge TanStack Start: Flight requires React without React Compiler; RPC must use explicit serverFunctionModules",
+    );
+  }
+  if (runtime !== "react" && reactCompiler) {
+    throw new Error(
+      `Forge TanStack Start: ${runtime === "vue" ? "Vue" : "Solid"} does not support the React compiler`,
     );
   }
   const react = reactCompiler ? await loadReactCompiler(root) : undefined;
@@ -622,7 +1424,7 @@ export async function buildTanStackStart({
   const analyze =
     rustCompiler === undefined
       ? undefined
-      : await createRustStartAnalyzer(resolve(root, rustCompiler));
+      : await createRustStartAnalyzer(resolve(root, rustCompiler), runtime);
   const rustCalls = {
     browser: new Map<string, RustServerFunctionCall[]>(),
     server: new Map<string, RustServerFunctionCall[]>(),
@@ -650,19 +1452,60 @@ export async function buildTanStackStart({
   if (!router) {
     throw new Error("Forge TanStack Start: expected src/router to export getRouter");
   }
+  if (flight && (start || customServer || customClient)) {
+    throw new Error("Forge TanStack Start: Flight requires default Start middleware and entries");
+  }
+  const refresh =
+    dev && runtime === "react" && !flight && !reactCompiler && !customClient
+      ? await startReactRefresh(root)
+      : undefined;
+  const ownedStyles = await buildOwnedRouteStyles(root, clientPrefix, routeStylesheets);
   const rpc = {
     browser: new Map<string, string>(),
     server: new Map<string, string>(),
     providers: new Map<string, ProviderModule>(),
   };
   const registrations: string[] = [];
-  if (serverFunctionModules.length || serverFunctionDirectory !== undefined) {
+  const explicitActions = serverFunctionModules.length > 0 || serverFunctionDirectory !== undefined;
+  const automaticActions = !!rustCompiler && !explicitActions && !start && !customServer;
+  const admitSource = automaticActions ? await createWorkspaceSourceAdmission(root) : undefined;
+  let runtimeCheck: ReturnType<typeof requireNativeServerFunctionRuntime> | undefined;
+  const checkRuntime = () => (runtimeCheck ??= requireNativeServerFunctionRuntime(root, runtime));
+  const checkActionRuntime = async (file: string, path: string) => {
+    for (const [specifier, expected] of await checkRuntime()) {
+      const installed = resolveStartRuntimeExport(specifier, dirname(path));
+      if (installed !== expected) {
+        throw incompatibleStartRuntime(
+          `${specifier} resolves to a different installation in ${file}: ${installed}; expected ${expected}`,
+        );
+      }
+    }
+  };
+  const registerAction = (
+    file: string,
+    path: string,
+    compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>,
+  ) => {
+    rpc.browser.set(file, compiled.browser);
+    rpc.server.set(file, compiled.ssr);
+    for (const { id, exportName, code } of compiled.providers) {
+      const provider = `forge-start:provider:${id}`;
+      if (rpc.providers.has(provider)) {
+        throw new Error(`Duplicate Start server function provider: ${id}`);
+      }
+      rpc.providers.set(provider, { contents: code, path });
+      registrations.push(
+        `  [${JSON.stringify(id)}, () => import(${JSON.stringify(provider)}).then(module => module[${JSON.stringify(exportName)}])],`,
+      );
+    }
+  };
+  if (explicitActions) {
     if (!rustCompiler || start || customServer) {
       throw new Error(
         "Native Start server functions require rustCompiler and the default Start server and middleware",
       );
     }
-    const runtimeExports = await requireNativeServerFunctionRuntime(root);
+    await checkRuntime();
     const canonicalRoot = await realpath(root);
     const discovered =
       serverFunctionDirectory === undefined
@@ -679,43 +1522,37 @@ export async function buildTanStackStart({
       ) {
         throw new Error(`Invalid or duplicate Start server function module: ${entry}`);
       }
-      for (const [specifier, expected] of runtimeExports) {
-        const installed = resolveStartRuntimeExport(specifier, dirname(path));
-        if (installed !== expected) {
-          throw incompatibleStartRuntime(
-            `${specifier} resolves to a different installation in ${file}: ${installed}; expected ${expected}`,
-          );
-        }
-      }
+      await checkActionRuntime(file, path);
       const compiled = await lowerRustStartFunctions(
         resolve(root, rustCompiler),
         file,
         await Bun.file(path).text(),
+        runtime,
       );
-      rpc.browser.set(file, compiled.browser);
-      rpc.server.set(file, compiled.ssr);
-      for (const { id, exportName, code } of compiled.providers) {
-        const provider = `forge-start:provider:${id}`;
-        if (rpc.providers.has(provider)) {
-          throw new Error(`Duplicate Start server function provider: ${id}`);
-        }
-        rpc.providers.set(provider, { contents: code, resolveDir: dirname(path) });
-        registrations.push(
-          `  [${JSON.stringify(id)}, () => import(${JSON.stringify(provider)}).then(module => module[${JSON.stringify(exportName)}])],`,
-        );
-      }
+      registerAction(file, path, compiled);
     }
   }
-  const resolver = registrations.length
-    ? `
-    const providers = new Map([${registrations.join("\n")}]);
+  const rsc =
+    flight &&
+    (await prepareFlight(
+      root,
+      flight,
+      rpc.server,
+      clientPrefix,
+      flightActionEndpoint,
+      flightDevGeneration,
+    ));
+  const resolver = () =>
+    registrations.length
+      ? `
+    const providers = new Map([${[...registrations].sort().join("\n")}]);
     export async function getServerFnById(id) {
       const load = providers.get(id);
       if (!load) throw new Error("Unknown Start server function");
       return load();
     }
   `
-    : 'export function getServerFnById() { throw new Error("Forge TanStack Start: server functions are not supported"); }';
+      : 'export function getServerFnById() { throw new Error("Forge TanStack Start: server functions are not supported"); }';
   const shared = new Map([
     [
       startId,
@@ -728,38 +1565,103 @@ export async function buildTanStackStart({
       "export const hasPluginAdapters = false; export const pluginSerializationAdapters = [];",
     ],
   ]);
-  const define = {
+  const nativeForms =
+    rsc && rsc.nativeForms.size ? JSON.stringify([...rsc.nativeForms]) : undefined;
+  const noNativeForms = `
+    export const nativeFormEnabled = () => false;
+    export const nativeFormRouteOptions = () => ({});
+    export function nativeFormAction() { throw new Error("Flight native forms are not configured"); }
+    export const delegateNativeForm = () => new Response(null, { status: 404 });
+  `;
+  const nativeFormReferences = (browser: boolean) => `
+    import { createServerReference } from "react-server-dom-parcel/client.${browser ? "browser" : "node"}";
+    ${browser ? 'import "virtual:tanstack-rsc-browser-decode";' : ""}
+    const forms = new Map(${nativeForms});
+    const references = new Map();
+    export const nativeFormEnabled = (path) => forms.has(path);
+    export const nativeFormRouteOptions = (${browser ? "" : "handlers"}) => (${browser ? "{}" : "{ server: { handlers } }"});
+    export function nativeFormAction(path) {
+      const id = forms.get(path);
+      if (!id) throw new Error("Forge Flight: undeclared native form path: " + path);
+      if (!references.has(id)) references.set(id, createServerReference(...id.split("#")));
+      return references.get(id);
+    }
+  `;
+  const browserModules = rsc
+    ? new Map([
+        ...shared,
+        [
+          nativeFormsId,
+          nativeForms
+            ? `${nativeFormReferences(true)}
+          export function delegateNativeForm() { throw new Error("Native form delegation is server-only"); }
+        `
+            : noNativeForms,
+        ],
+        [
+          flightId,
+          `
+    import { pluginSerializationAdapters } from "virtual:tanstack-start-plugin-adapters/client";
+    export async function loadFlight(signal) {
+      const response = await fetch(${JSON.stringify(flightEndpoint)}, { signal });
+      if (!response.ok || response.headers.get("content-type") !== "text/x-component" || !response.body) {
+        throw new Error("Forge TanStack Start: Flight request failed");
+      }
+      return pluginSerializationAdapters[0].fromSerializable({ kind: "renderable", stream: response.body });
+    }
+  `,
+        ],
+      ])
+    : shared;
+  const define = () => ({
     "process.env.NODE_ENV": '"production"',
     "process.env.TSS_ROUTER_BASEPATH": '"/"',
     "process.env.TSS_SERVER_FN_BASE": registrations.length ? '"/_serverFn/"' : "undefined",
-  };
+  });
   const lazyRoutes = new Map<string, string>();
-  const client = await bundle({
-    entrypoints: [customClient ?? clientEntryId],
-    target: "browser",
-    ...(runtime === "solid" && { conditions: ["solid", "browser"] }),
-    splitting: true,
-    metafile: true,
-    loader: { ".png": "file", ".webp": "file" },
-    naming: {
-      entry: "client-[hash].[ext]",
-      chunk: "chunk-[hash].[ext]",
-      asset: "asset-[hash].[ext]",
-    },
-    define,
-    plugins: [
-      nativePlugin(
-        root,
-        router,
-        runtime,
-        customClient
-          ? shared
-          : new Map([
-              ...shared,
-              [
-                clientEntryId,
-                runtime === "vue"
-                  ? `
+  const workspaceWatchFiles = new Set<string>();
+  const browserEntryId = rsc ? "forge-flight-client" : clientEntryId;
+  const buildClient = (
+    discover?: DiscoverAction,
+    flightDeps?: ReadonlyMap<string, FlightBoundary["deps"]>,
+    cssCandidate = false,
+    verifiedCss?: ReadonlyMap<string, readonly string[]>,
+  ) =>
+    bundle({
+      entrypoints: [
+        customClient ?? browserEntryId,
+        ...(rsc?.artifacts ?? []),
+        ...(refresh?.entries ?? []),
+      ],
+      target: "browser",
+      ...(runtime === "solid" && { conditions: ["solid", "browser"] }),
+      splitting: true,
+      metafile: true,
+      ...(cssCandidate && { minify: { whitespace: true } }),
+      loader: { ".png": "file", ".webp": "file" },
+      naming: {
+        entry: rsc ? "[name].[ext]" : "client-[hash].[ext]",
+        chunk: "chunk-[hash].[ext]",
+        asset: "asset-[hash].[ext]",
+      },
+      ...(refresh && { development: true, reactFastRefresh: true }),
+      define: refresh ? { ...define(), "process.env.NODE_ENV": '"development"' } : define(),
+      plugins: [
+        ...(rsc ? [rsc.boundaryEntries, rsc.modules(flightDeps).plugin("browser")] : []),
+        nativePlugin(
+          root,
+          router,
+          runtime,
+          customClient
+            ? shared
+            : new Map([
+                ...browserModules,
+                [
+                  browserEntryId,
+                  verifiedCss
+                    ? startRouteCssClient(verifiedCss)
+                    : runtime === "vue"
+                      ? `
       import { createSSRApp } from "vue";
       import { configureHydrationSuppressions, hydrateStart, StartClient } from "@tanstack/vue-start/client";
       hydrateStart().then(router => {
@@ -768,33 +1670,42 @@ export async function buildTanStackStart({
         app.mount("#__app");
       });
     `
-                  : runtime === "solid"
-                    ? `
+                      : runtime === "solid"
+                        ? `
       import { createComponent } from "solid-js";
       import { hydrate } from "solid-js/web";
       import { hydrateStart, StartClient } from "@tanstack/solid-start/client";
       hydrateStart().then(router => hydrate(() => createComponent(StartClient, { router }), document));
     `
-                    : `
+                        : `
       import { StartClient } from "@tanstack/react-start/client";
       import { hydrateRoot } from "react-dom/client";
-      hydrateRoot(document, <StartClient />);
+      hydrateRoot(document, <StartClient />${nativeForms ? ", { formState: globalThis.__forgeNativeFormState }" : ""});
     `,
-              ],
-            ]),
-        true,
-        inputs?.browser,
-        inspect,
-        rpc.browser,
-        react,
-        lazyRoutes,
-        rustCompiler && resolve(root, rustCompiler),
-        solid,
-      ),
-    ],
-  });
-  const { assets, clientUrl, preloads, css, routePreloads } = browserArtifacts(client, lazyRoutes);
-  const manifest = {
+                ],
+              ]),
+          true,
+          discover ? undefined : inputs?.browser,
+          discover ? undefined : inspect,
+          rpc.browser,
+          react,
+          discover ? undefined : lazyRoutes,
+          !rsc && rustCompiler ? resolve(root, rustCompiler) : undefined,
+          solid,
+          discover,
+          admitSource,
+          rsc || undefined,
+          discover ? undefined : ownedStyles,
+          discover ? undefined : workspaceWatchFiles,
+        ),
+      ],
+    });
+  const makeManifest = ({
+    clientUrl,
+    preloads,
+    css,
+    routePreloads,
+  }: ReturnType<typeof browserArtifacts>) => ({
     routes: {
       ...Object.fromEntries(routePreloads),
       __root__: {
@@ -803,61 +1714,411 @@ export async function buildTanStackStart({
         css,
       },
     },
-  };
-  const server = await bundle({
-    entrypoints: [serverEntryId],
-    target: "bun",
-    ...(runtime === "solid" && { conditions: ["solid", "node"] }),
-    loader: { ".css": "empty" },
-    define: {
-      ...define,
-      "process.env.TSS_DEV_SERVER": "false",
-    },
-    plugins: [
-      nativePlugin(
-        root,
-        router,
-        runtime,
-        new Map<string, string | ProviderModule>([
-          ...shared,
-          ...rpc.providers,
-          [manifestId, `export const tsrStartManifest = () => (${JSON.stringify(manifest)});`],
-          [resolverId, resolver],
-          [
-            serverEntryId,
+  });
+  const buildServer = (
+    artifacts?: ReturnType<typeof browserArtifacts>,
+    discover?: DiscoverAction,
+  ) =>
+    bundle({
+      entrypoints: [serverEntryId, ...(rsc?.artifacts ?? [])],
+      target: "bun",
+      ...(rsc && { splitting: true, naming: { entry: "[name].[ext]", chunk: "ssr-[hash].[ext]" } }),
+      ...(runtime === "solid" && { conditions: ["solid", "node"] }),
+      define: {
+        ...define(),
+        "process.env.TSS_DEV_SERVER": "false",
+        ...(flightDevGeneration && {
+          parcelRequire: `globalThis.__forgeParcel_${flightDevGeneration}`,
+          "globalThis.parcelRequire": `globalThis.__forgeParcel_${flightDevGeneration}`,
+          "globalThis.__RSC_SSR__": `globalThis.__forgeRscSsr_${flightDevGeneration}`,
+        }),
+      },
+      plugins: [
+        ...(rsc ? [rsc.boundaryEntries, rsc.modules(artifacts?.flightDeps).plugin("ssr")] : []),
+        nativePlugin(
+          root,
+          router,
+          runtime,
+          new Map<string, string | ProviderModule>([
+            ...shared,
+            ...(rsc
+              ? ([
+                  [
+                    flightId,
+                    `
+            import { getRequest } from "@tanstack/react-start/server";
+            import "virtual:tanstack-start-plugin-adapters/server";
+            import { ${rsc.publicRender ? "render" : "openFlight"} } from "forge-start:flight-stream";
+            export async function loadFlight(routeSignal) {
+              const { signal: requestSignal } = getRequest();
+              const lifetime = new AbortController();
+              const signal = AbortSignal.any(routeSignal
+                ? [requestSignal, routeSignal, lifetime.signal] : [requestSignal, lifetime.signal]);
+              signal.throwIfAborted();
+              ${
+                rsc.publicRender
+                  ? `try {
+                const value = await render(signal);
+                signal.throwIfAborted();
+                return value;
+              } catch (error) {
+                lifetime.abort(error);
+                throw error;
+              }`
+                  : `
+              const source = await openFlight(signal);
+              const [decode, hydrate] = source.pipeThrough(new TransformStream(), { signal }).tee();
+              const branches = [decode, hydrate];
+              const replay = { createReplayStream() {
+                const branch = branches.shift();
+                if (!branch) throw new Error("Forge TanStack Start: Flight replay already consumed");
+                return branch;
+              } };
+              const ssr = globalThis.__RSC_SSR__;
+              try {
+                const decoded = await ssr.decode(replay);
+                signal.throwIfAborted();
+                return ssr.createRenderableProxy(replay, decoded);
+              } catch (error) {
+                lifetime.abort(error);
+                void hydrate.cancel(error).catch(() => {});
+                throw error;
+              }`
+              }
+            }
+          `,
+                  ],
+                  [
+                    "forge-start:flight-stream",
+                    `
+            const loadProvider = () => import(new URL(${JSON.stringify(`./${flightProvider}`)}, import.meta.url).href);
+            ${flightDevGeneration ? "await loadProvider();" : ""}
+            export async function dispatchFlightServerFunction(request) {
+              return (await loadProvider()).dispatchFlightServerFunction(request);
+            }
+            ${
+              nativeForms
+                ? `export async function dispatchNativeForm(request) {
+              return (await loadProvider()).dispatchNativeForm(request);
+            }`
+                : ""
+            }
+            ${
+              rsc.publicRender
+                ? `
+              import { getStartContext } from "@tanstack/start-storage-context";
+              import "virtual:tanstack-start-plugin-adapters/server";
+              export async function render(signal, ...args) { return (await loadProvider()).render(signal, ...args); }
+              export function renderFlight(...args) { return render(getStartContext().request.signal, ...args); }
+              ${
+                rsc.publicComposite
+                  ? `export async function renderComposite(...args) {
+                const { signal } = getStartContext().request;
+                return (await loadProvider()).renderCompositeFlight(signal, ...args);
+              }`
+                  : ""
+              }
             `
-        import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};
+                : ""
+            }
+            export async function openFlight(signal) {
+              const provider = await loadProvider();
+              return provider.openFlight(signal);
+            }
+          `,
+                  ],
+                ] as const)
+              : []),
+            ...(discover ? [] : rpc.providers),
+            ...(rsc
+              ? [
+                  [
+                    nativeFormsId,
+                    nativeForms
+                      ? `${nativeFormReferences(false)}
+              import { dispatchNativeForm } from "forge-start:flight-stream";
+              export async function delegateNativeForm(request, next) {
+                const state = await dispatchNativeForm(request);
+                if (state instanceof Response) return state;
+                if (request.headers.get("accept") === "application/json") {
+                  return Response.json(state[0], { headers: { "cache-control": "no-store" } });
+                }
+                return next({ context: { __forgeNativeFormState: state } });
+              }
+            `
+                      : noNativeForms,
+                  ] as const,
+                ]
+              : []),
+            [
+              manifestId,
+              `export const tsrStartManifest = () => (${JSON.stringify(artifacts ? makeManifest(artifacts) : { routes: {} })});`,
+            ],
+            [resolverId, discover ? "export function getServerFnById() {}" : resolver()],
+            [
+              serverEntryId,
+              `
+        ${
+          nativeForms
+            ? `
+        import { createStartHandler, StartServer, defaultStreamHandler } from "@tanstack/react-start/server";
+        import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
+        import { renderToReadableStream } from "react-dom/server";
+        const formPaths = new Map(${nativeForms});
+        const handler = { fetch: createStartHandler(async (ctx) => {
+          const { request, router, responseHeaders } = ctx;
+          const formState = router.options.additionalContext?.serverContext?.__forgeNativeFormState;
+          if (!formPaths.has(new URL(request.url).pathname)) return defaultStreamHandler(ctx);
+          try {
+            const stream = await renderToReadableStream(<StartServer router={router} />, {
+              signal: request.signal, nonce: router.options.ssr?.nonce, formState,
+              bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + JSON.stringify(formState).replaceAll("<", "\\\\u003c") + ";",
+            });
+            await waitForRequest(stream.allReady, request.signal);
+            if (formState) responseHeaders.set("cache-control", "no-store");
+            return createSsrStreamResponse(router, new Response(transformReadableStreamWithRouter(router, stream, {
+              signal: request.signal, rendererSafePoint: "script-close",
+            }), { status: getSsrStatus(router), headers: responseHeaders }));
+          } catch (error) {
+            router.serverSsr?.cleanup();
+            throw error;
+          }
+        }) };
+        `
+            : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};`
+        }
+        ${rsc ? 'import { dispatchFlightServerFunction, openFlight } from "forge-start:flight-stream";' : ""}
         if (typeof handler?.fetch !== "function") throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
-        const assets = new Map(${JSON.stringify(assets.map(({ url, type }) => [url, type]))});
+        const assets = new Map(${JSON.stringify(artifacts?.assets.map(({ url, type }) => [url, type]) ?? [])});
         export default { fetch(request, ...options) {
           const path = new URL(request.url).pathname;
+          ${rsc ? `if (path === ${JSON.stringify(flightActionEndpoint)}) return dispatchFlightServerFunction(request);` : ""}
+          ${
+            rsc
+              ? `if (path === ${JSON.stringify(flightEndpoint)}) {
+            if (request.method !== "GET") return new Response(null, { status: 405, headers: { allow: "GET" } });
+            return openFlight(request.signal).then(stream => new Response(stream, {
+              headers: { "content-type": "text/x-component", "cache-control": "no-store" },
+            }));
+          }`
+              : ""
+          }
           const type = assets.get(path);
           if (type && (request.method === "GET" || request.method === "HEAD")) {
             const file = Bun.file(new URL("./public" + path, import.meta.url));
             return new Response(request.method === "HEAD" ? null : file, {
-              headers: { "content-type": type, "cache-control": "public, max-age=31536000, immutable" },
+              headers: { "content-type": type, "cache-control": ${JSON.stringify(rsc ? "no-cache" : "public, max-age=31536000, immutable")} },
             });
           }
-          if (path.startsWith(${JSON.stringify(clientPrefix)})) return new Response(null, { status: 404 });
+          if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
           return handler.fetch(request, ...options);
         } };
       `,
-          ],
-        ]),
-        false,
-        inputs?.server,
-        inspect,
-        rpc.server,
-        react,
-        undefined,
-        rustCompiler && resolve(root, rustCompiler),
-        solid,
-      ),
-    ],
-  });
-  const serverAsset = server.outputs[0];
-  if (!serverAsset || serverAsset.kind !== "entry-point" || server.outputs.length !== 1) {
-    throw new Error("Forge TanStack Start: expected one server JavaScript asset");
+            ],
+          ]),
+          false,
+          discover ? undefined : inputs?.server,
+          discover ? undefined : inspect,
+          rpc.server,
+          react,
+          undefined,
+          !rsc && rustCompiler ? resolve(root, rustCompiler) : undefined,
+          solid,
+          discover,
+          admitSource,
+          rsc || undefined,
+          undefined,
+          discover ? undefined : workspaceWatchFiles,
+        ),
+      ],
+    });
+  if (automaticActions && analyze && rustCompiler) {
+    const canonicalRoot = await realpath(root);
+    const candidates = new Map<string, Promise<void>>();
+    let pending = Promise.resolve();
+    const discover =
+      (browser: boolean): DiscoverAction =>
+      async ({ file, path, kind }, source) => {
+        if (!/^(?:src\/|node_modules\/).*\.tsx?$/.test(file)) return undefined;
+        let candidate = candidates.get(file);
+        if (!candidate) {
+          if (candidates.size >= 128) {
+            throw new Error(
+              "Forge TanStack Start: automatic action discovery exceeded 128 candidates",
+            );
+          }
+          candidate = pending.then(async () => {
+            if (!(await analyze(file, source)).length) return;
+            if (
+              kind !== "workspace" &&
+              !(await exactStartPath(root, canonicalRoot, file)).isFile()
+            ) {
+              throw new Error(`Forge TanStack Start: expected an action source file: ${file}`);
+            }
+            await checkActionRuntime(file, path);
+            const compiled = await lowerRustStartFunctions(
+              resolve(root, rustCompiler),
+              file,
+              source,
+              runtime,
+            );
+            registerAction(file, path, compiled);
+          });
+          pending = candidate;
+          candidates.set(file, candidate);
+        }
+        await candidate;
+        return (browser ? rpc.browser : rpc.server).get(file);
+      };
+    await buildClient(discover(true));
+    await buildServer(undefined, discover(false));
+  }
+  let client = await buildClient();
+  let artifacts = browserArtifacts(
+    client,
+    lazyRoutes,
+    clientPrefix,
+    refresh ? refreshEntryNames(client, refresh.entries) : rsc?.artifacts,
+  );
+  if (
+    lazyRouteCss &&
+    !refresh &&
+    runtime === "react" &&
+    !flight &&
+    !start &&
+    !customClient &&
+    !customServer &&
+    !reactCompiler &&
+    !rustCompiler &&
+    !ownedStyles.size &&
+    lazyRoutes.size >= 2
+  ) {
+    const candidateRoutes = new Map(lazyRoutes);
+    const candidate = await buildClient(undefined, undefined, true);
+    const candidateArtifacts = browserArtifacts(candidate, candidateRoutes, clientPrefix);
+    const verified = await verifiedStartRouteCss(
+      root,
+      candidate,
+      candidateRoutes,
+      candidateArtifacts,
+    );
+    if (verified) {
+      const final = await buildClient(undefined, undefined, true, verified.plan.byRoute);
+      const finalArtifacts = browserArtifacts(final, candidateRoutes, clientPrefix);
+      const checked = await verifiedStartRouteCss(root, final, candidateRoutes, finalArtifacts);
+      if (
+        checked &&
+        JSON.stringify([...checked.plan.byRoute]) === JSON.stringify([...verified.plan.byRoute]) &&
+        !(await hasStaleStartCss(outdir, checked.published))
+      ) {
+        const { plan, published, oldStyles } = checked;
+        finalArtifacts.assets = [
+          ...finalArtifacts.assets.filter(({ url }) => !oldStyles.has(url)),
+          ...published,
+        ];
+        finalArtifacts.css = plan.eager;
+        for (const [id, css] of plan.byRoute) finalArtifacts.routePreloads.get(id)!.css = [...css];
+        client = final;
+        artifacts = finalArtifacts;
+      }
+    }
+  }
+  const flightCss = (deps: typeof artifacts.flightDeps) =>
+    [...deps].map(([artifact, { css }]) => [artifact, css]);
+  const initialFlightDeps = artifacts.flightDeps;
+  if ([...initialFlightDeps.values()].some(({ css }) => css.length)) {
+    const cssOnly = new Map(
+      [...initialFlightDeps].map(([artifact, { css }]) => [artifact, { js: [], css }]),
+    );
+    workspaceWatchFiles.clear();
+    client = await buildClient(undefined, cssOnly);
+    artifacts = browserArtifacts(client, lazyRoutes, clientPrefix, rsc?.artifacts);
+    if (
+      JSON.stringify(flightCss(artifacts.flightDeps)) !==
+      JSON.stringify(flightCss(initialFlightDeps))
+    ) {
+      throw new Error(
+        "Forge TanStack Start: Flight browser stylesheet URLs changed between builds",
+      );
+    }
+  }
+  await rsc?.verifyExports(client);
+  if (ownedStyles.size) {
+    const pathKey = (path: string) => (process.platform === "win32" ? path.toLowerCase() : path);
+    const cssInputs = Object.keys(client.metafile!.inputs).filter((file) => /\.css$/i.test(file));
+    const inputPaths = new Set(cssInputs.flatMap((file) => [resolve(file), resolve(root, file)]));
+    const canonicalInputs = await Promise.all(
+      [...inputPaths].map((path) => realpath(path).catch(() => path)),
+    );
+    const browserInputs = new Set([...inputPaths, ...canonicalInputs].map(pathKey));
+    for (const [id, style] of ownedStyles) {
+      if (browserInputs.has(pathKey(style.source))) {
+        throw new Error(
+          `Forge TanStack Start: owned route stylesheet is also imported by the browser graph: ${style.source}`,
+        );
+      }
+      if (!lazyRoutes.has(id)) {
+        throw new Error(
+          `Forge TanStack Start: owned stylesheet requires a generated lazy route: ${id}`,
+        );
+      }
+      if (artifacts.assets.some(({ url }) => url === style.url)) {
+        throw new Error(`Forge TanStack Start: duplicate browser asset ${style.url}`);
+      }
+      const route = artifacts.routePreloads.get(id) ?? { preloads: [], css: [] };
+      route.css.push(style.url);
+      artifacts.routePreloads.set(id, route);
+      artifacts.assets.push(style);
+    }
+  }
+  const { assets, clientUrl } = artifacts;
+  if (refresh) assets.push(refresh.asset);
+  const server = await buildServer(artifacts);
+  const provider = rsc && (await rsc.buildProvider());
+  if (flightDevPrefix && rsc) {
+    for (const source of rsc.sources) workspaceWatchFiles.add(source);
+    for (const input of Object.keys(client.metafile!.inputs)) {
+      for (const source of new Set([resolve(input), resolve(root, input)])) {
+        const local = relative(root, source);
+        if (
+          isAbsolute(local) ||
+          /^\.\.(?:[/\\]|$)/.test(local) ||
+          local.split(/[/\\]/).includes("node_modules")
+        )
+          continue;
+        if (await Bun.file(source).exists()) workspaceWatchFiles.add(source);
+      }
+    }
+  }
+  const outputName = (path: string) => posix.basename(path.replaceAll("\\", "/"));
+  const serverRuntimeOutputs = server.outputs.filter(
+    ({ kind, path }) => kind !== "asset" || !path.endsWith(".css"),
+  );
+  const serverEntries = serverRuntimeOutputs.filter((output) => output.kind === "entry-point");
+  const serverAsset = serverEntries.find(
+    (output) => !rsc?.artifacts.includes(outputName(output.path)),
+  );
+  if (
+    !serverAsset ||
+    serverEntries.length !== (rsc?.artifacts.length ?? 0) + 1 ||
+    (!rsc && serverRuntimeOutputs.length !== 1) ||
+    rsc?.artifacts.some(
+      (artifact) => !serverEntries.some((output) => outputName(output.path) === artifact),
+    )
+  ) {
+    throw new Error(
+      `Forge TanStack Start: expected one server JavaScript asset; emitted ${server.outputs
+        .map(({ path, kind, loader }) => `${path} (${kind}/${loader})`)
+        .join(", ")}`,
+    );
+  }
+  if (provider) {
+    await Promise.all([
+      Bun.write(resolve(outdir, flightProvider), provider),
+      ...serverRuntimeOutputs
+        .filter((output) => output !== serverAsset)
+        .map((output) => Bun.write(resolve(outdir, outputName(output.path)), output)),
+    ]);
   }
   const serverEntry = resolve(outdir, "server.mjs");
   const clientEntry = resolve(outdir, "public", clientUrl.slice(1));
@@ -869,6 +2130,12 @@ export async function buildTanStackStart({
     serverEntry,
     clientEntry,
     clientUrl,
+    ...(flightDevPrefix && { flightDevPrefix }),
+    ...(refresh && {
+      refreshBootstrap: refresh.asset.url,
+      refreshGraph: startRefreshGraph(client, refresh.leaves),
+    }),
+    workspaceWatchFiles: [...workspaceWatchFiles].sort(),
     ...(inspect && {
       rustAnalysis: {
         browser: Object.fromEntries([...rustCalls.browser].sort()),

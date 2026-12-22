@@ -1,0 +1,13 @@
+/* src/global.css */
+.forge-global {
+  color: green;
+}
+
+/* src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}

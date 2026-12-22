@@ -6,12 +6,14 @@ use std::{
 };
 
 use forge_start_compiler::{
-    Syntax, analyze_server_functions, lower_browser_caller, lower_many_server_functions_for_file,
-    lower_route_handler, lower_server_provider, lower_ssr_caller,
+    Framework, Syntax, analyze_server_functions_for_framework, lower_browser_caller_for_framework,
+    lower_many_server_functions_for_file_for_framework, lower_route_handler_for_framework,
+    lower_server_provider_for_framework, lower_ssr_caller_for_framework,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const USAGE: &str = "usage: forge-start-compiler --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | route-v1 <ts|tsx>) [--framework react|vue|solid]";
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|_| fail(4, "could not write stdout"))
@@ -21,48 +23,44 @@ fn run() -> io::Result<ExitCode> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
     let first = first.as_deref().and_then(OsStr::to_str);
-    let second = args.next();
     let lower = first == Some("lower-v1");
     let lower_many = first == Some("lower-many-v1");
     let route = first == Some("route-v1");
-    let syntax = match (first, second.as_deref().and_then(OsStr::to_str)) {
-        (Some("--abi"), None) => {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(ABI_HEADER)?;
-            stdout.flush()?;
-            return Ok(ExitCode::SUCCESS);
+    if first == Some("--abi") {
+        if args.next().is_some() {
+            return Ok(fail(2, USAGE));
         }
-        (Some("ts"), None) | (Some("lower-v1" | "lower-many-v1" | "route-v1"), Some("ts")) => {
-            Syntax::Ts
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(ABI_HEADER)?;
+        stdout.flush()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let syntax_arg;
+    let syntax = match first {
+        Some("lower-v1" | "lower-many-v1" | "route-v1") => {
+            syntax_arg = args.next();
+            syntax_arg.as_deref().and_then(OsStr::to_str)
         }
-        (Some("tsx"), None) | (Some("lower-v1" | "lower-many-v1" | "route-v1"), Some("tsx")) => {
-            Syntax::Tsx
-        }
-        _ => {
-            return Ok(fail(
-                2,
-                "usage: forge-start-compiler <ts|tsx> | --abi | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | route-v1 <ts|tsx>",
-            ));
-        }
+        _ => first,
+    };
+    let syntax = match syntax {
+        Some("ts") => Syntax::Ts,
+        Some("tsx") => Syntax::Tsx,
+        _ => return Ok(fail(2, USAGE)),
     };
     let lowering = if lower {
-        let (Some(id), Some(filename), None) = (args.next(), args.next(), args.next()) else {
+        let (Some(id), Some(filename)) = (args.next(), args.next()) else {
             return Ok(fail(2, "lower-v1 requires an ID and filename"));
         };
         let (Ok(id), Ok(filename)) = (id.into_string(), filename.into_string()) else {
             return Ok(fail(2, "lower-v1 arguments must be UTF-8"));
         };
         Some((id, filename))
-    } else if lower_many {
-        None
     } else {
-        if args.next().is_some() {
-            return Ok(fail(2, "unexpected argument"));
-        }
         None
     };
     let many_arguments = if lower_many {
-        let (Some(filename), None) = (args.next(), args.next()) else {
+        let Some(filename) = args.next() else {
             return Ok(fail(2, "lower-many-v1 requires a filename"));
         };
         let Ok(filename) = filename.into_string() else {
@@ -71,6 +69,16 @@ fn run() -> io::Result<ExitCode> {
         Some(filename)
     } else {
         None
+    };
+    let framework = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => Framework::React,
+        (Some(flag), Some(value), None) if flag == "--framework" => match value.to_str() {
+            Some("react") => Framework::React,
+            Some("vue") => Framework::Vue,
+            Some("solid") => Framework::Solid,
+            _ => return Ok(fail(2, USAGE)),
+        },
+        _ => return Ok(fail(2, USAGE)),
     };
 
     let mut input = Vec::new();
@@ -94,19 +102,19 @@ fn run() -> io::Result<ExitCode> {
     };
 
     if route {
-        return write_route(source, syntax);
+        return write_route(source, syntax, framework);
     }
     if let Some((id, filename)) = lowering {
-        return write_lowering(source, syntax, id, &filename);
+        return write_lowering(source, syntax, id, &filename, framework);
     }
     if let Some(filename) = many_arguments {
-        return write_many_lowering(source, syntax, &filename);
+        return write_many_lowering(source, syntax, &filename, framework);
     }
-    write_analysis(source, syntax)
+    write_analysis(source, syntax, framework)
 }
 
-fn write_analysis(source: &str, syntax: Syntax) -> io::Result<ExitCode> {
-    let analysis = analyze_server_functions(source, syntax);
+fn write_analysis(source: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {
+    let analysis = analyze_server_functions_for_framework(source, syntax, framework);
     let mut stdout = io::stdout().lock();
     stdout.write_all(ABI_HEADER)?;
     let status = match analysis {
@@ -149,8 +157,8 @@ fn write_analysis(source: &str, syntax: Syntax) -> io::Result<ExitCode> {
     Ok(status)
 }
 
-fn write_route(source: &str, syntax: Syntax) -> io::Result<ExitCode> {
-    let Ok((browser, guard)) = lower_route_handler(source, syntax) else {
+fn write_route(source: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {
+    let Ok((browser, guard)) = lower_route_handler_for_framework(source, syntax, framework) else {
         return Ok(fail(1, "unsupported file route handler module"));
     };
     let mut stdout = io::stdout().lock();
@@ -171,10 +179,12 @@ fn write_lowering(
     syntax: Syntax,
     id: String,
     filename: &str,
+    framework: Framework,
 ) -> io::Result<ExitCode> {
-    let result = lower_ssr_caller(source, syntax, &id).and_then(|ssr| {
-        let provider = lower_server_provider(source, syntax, &id, filename)?;
-        let browser = lower_browser_caller(source, syntax, id)?;
+    let result = lower_ssr_caller_for_framework(source, syntax, &id, framework).and_then(|ssr| {
+        let provider =
+            lower_server_provider_for_framework(source, syntax, &id, filename, framework)?;
+        let browser = lower_browser_caller_for_framework(source, syntax, id, framework)?;
         Ok((browser, ssr, provider))
     });
     let Ok((browser, ssr, provider)) = result else {
@@ -196,8 +206,15 @@ fn write_lowering(
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_many_lowering(source: &str, syntax: Syntax, filename: &str) -> io::Result<ExitCode> {
-    let Ok(result) = lower_many_server_functions_for_file(source, syntax, filename) else {
+fn write_many_lowering(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    framework: Framework,
+) -> io::Result<ExitCode> {
+    let Ok(result) =
+        lower_many_server_functions_for_file_for_framework(source, syntax, filename, framework)
+    else {
         return Ok(fail(1, "unsupported isolated server function module"));
     };
     let mut stdout = io::stdout().lock();

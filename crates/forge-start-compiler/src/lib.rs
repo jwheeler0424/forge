@@ -1,14 +1,19 @@
 //! Analyze `createServerFn` calls and emit isolated `TanStack` Start modules.
 
-use std::{collections::HashMap, error::Error, fmt, fmt::Write as _};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+    fmt::Write as _,
+};
 
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        ArrayExpressionElement, BindingPattern, CallExpression, Declaration, Expression,
-        IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ObjectPropertyKind,
-        Program, PropertyKey, Statement, VariableDeclarationKind,
+        BindingPattern, CallExpression, Declaration, Expression, IdentifierReference,
+        ImportDeclaration, ImportDeclarationSpecifier, ObjectPropertyKind, Program, PropertyKey,
+        Statement, VariableDeclarationKind,
     },
 };
 use oxc_diagnostics::Diagnostics;
@@ -17,10 +22,39 @@ use oxc_semantic::{Scoping, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 
 mod route_handler;
-pub use route_handler::lower_route_handler;
+pub use route_handler::{lower_route_handler, lower_route_handler_for_framework};
 
-const START_MODULE: &str = "@tanstack/react-start";
 const FACTORY: &str = "createServerFn";
+
+/// Selects the `TanStack` Start and Router package family to recognize and emit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Framework {
+    /// `@tanstack/react-start` and `@tanstack/react-router`.
+    #[default]
+    React,
+    /// `@tanstack/vue-start` and `@tanstack/vue-router`.
+    Vue,
+    /// `@tanstack/solid-start` and `@tanstack/solid-router`.
+    Solid,
+}
+
+impl Framework {
+    const fn start_module(self) -> &'static str {
+        match self {
+            Self::React => "@tanstack/react-start",
+            Self::Vue => "@tanstack/vue-start",
+            Self::Solid => "@tanstack/solid-start",
+        }
+    }
+
+    const fn router_module(self) -> &'static str {
+        match self {
+            Self::React => "@tanstack/react-router",
+            Self::Vue => "@tanstack/vue-router",
+            Self::Solid => "@tanstack/solid-router",
+        }
+    }
+}
 
 /// TypeScript parser mode. Both variants parse ECMAScript modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,17 +237,39 @@ pub type BrowserCallerError = ServerFunctionLoweringError;
 /// declaration or `const` initialized directly with a function.
 /// One additional leading named value import from a relative `.server` module
 /// is allowed when its binding is used only in the inline handler.
-/// An imported `createMiddleware` factory may create directly declared server-only
-/// function middleware values, each used exactly once in one middleware array.
+/// An imported `createMiddleware` factory may create local function middleware
+/// with inline JavaScript client callbacks, inline server callbacks, and arrays
+/// of earlier middleware.
 /// A supported validator may appear before or after that middleware call.
-/// The additional import, validator, middleware, and handler are not emitted
-/// in the caller.
+/// Callers keep the middleware graph when it has a client phase, but omit
+/// server callbacks, the server-only import, validator, and handler.
 pub fn lower_browser_caller(
     source: &str,
     syntax: Syntax,
     function_id: String,
 ) -> Result<String, BrowserCallerError> {
-    lower_caller(source, syntax, function_id, "client-rpc", "createClientRpc")
+    lower_browser_caller_for_framework(source, syntax, function_id, Framework::React)
+}
+
+/// Like [`lower_browser_caller`], but matches and emits the selected framework.
+///
+/// # Errors
+///
+/// Rejects invalid syntax, invalid function IDs, and unsupported modules.
+pub fn lower_browser_caller_for_framework(
+    source: &str,
+    syntax: Syntax,
+    function_id: String,
+    framework: Framework,
+) -> Result<String, BrowserCallerError> {
+    lower_caller(
+        source,
+        syntax,
+        function_id,
+        "client-rpc",
+        "createClientRpc",
+        framework,
+    )
 }
 
 /// Emits the JavaScript SSR caller for the same isolated subset as [`lower_browser_caller`].
@@ -227,7 +283,28 @@ pub fn lower_ssr_caller(
     syntax: Syntax,
     function_id: &str,
 ) -> Result<String, ServerFunctionLoweringError> {
-    lower_caller(source, syntax, function_id, "ssr-rpc", "createSsrRpc")
+    lower_ssr_caller_for_framework(source, syntax, function_id, Framework::React)
+}
+
+/// Like [`lower_ssr_caller`], but matches and emits the selected framework.
+///
+/// # Errors
+///
+/// Rejects invalid syntax, invalid function IDs, and unsupported modules.
+pub fn lower_ssr_caller_for_framework(
+    source: &str,
+    syntax: Syntax,
+    function_id: &str,
+    framework: Framework,
+) -> Result<String, ServerFunctionLoweringError> {
+    lower_caller(
+        source,
+        syntax,
+        function_id,
+        "ssr-rpc",
+        "createSsrRpc",
+        framework,
+    )
 }
 
 /// A private provider module and the named RPC export to register for its function ID.
@@ -268,6 +345,20 @@ pub fn lower_many_server_functions_for_file(
     syntax: Syntax,
     filename: &str,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    lower_many_server_functions_for_file_for_framework(source, syntax, filename, Framework::React)
+}
+
+/// Like [`lower_many_server_functions_for_file`], for the selected framework.
+///
+/// # Errors
+///
+/// Rejects filenames containing a zero byte, invalid syntax, and unsupported modules.
+pub fn lower_many_server_functions_for_file_for_framework(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    framework: Framework,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
     if filename.contains('\0') {
@@ -277,17 +368,19 @@ pub fn lower_many_server_functions_for_file(
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
     let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
-    let bindings: Vec<String> = if let Some(isolated) = isolated_plan(&program, &semantic) {
-        vec![isolated.function.export_name]
-    } else {
-        let count = analyze_module(&semantic).inspections.len();
-        many_module_parts(&program, &semantic, count)
-            .ok_or(UnsupportedModule)?
-            .1
-            .into_iter()
-            .map(|(_, binding, _)| binding.to_owned())
-            .collect()
-    };
+    let start_module = framework.start_module();
+    let bindings: Vec<String> =
+        if let Some(isolated) = isolated_plan(&program, &semantic, start_module) {
+            vec![isolated.function.export_name]
+        } else {
+            let count = analyze_module(&semantic, start_module).inspections.len();
+            many_module_parts(&program, &semantic, count, start_module)
+                .ok_or(UnsupportedModule)?
+                .exports
+                .into_iter()
+                .map(|(_, binding, _)| binding.to_owned())
+                .collect()
+        };
     let ids: Vec<String> = bindings
         .iter()
         .map(|binding| {
@@ -307,7 +400,7 @@ pub fn lower_many_server_functions_for_file(
         .zip(&ids)
         .map(|(binding, id)| (binding.as_str(), id.as_str()))
         .collect();
-    lower_many_server_functions(source, syntax, &pairs, filename)
+    lower_many_server_functions_for_framework(source, syntax, &pairs, filename, framework)
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -335,9 +428,9 @@ fn base64url(bytes: &[u8]) -> String {
 
 /// Lowers a bounded module using an explicit, complete binding-to-ID mapping.
 ///
-/// Multiple actions must be separate direct exports, without private declarations
-/// or references to other actions. Each may use at most one relative server import,
-/// subject to the same handler-only checks as single-action lowering.
+/// Multiple actions must be separate direct exports without references to other actions.
+/// Only static function middleware declarations may be shared. Each action may use
+/// at most one relative server import, subject to the single-action handler-only checks.
 ///
 /// # Errors
 ///
@@ -347,6 +440,21 @@ pub fn lower_many_server_functions(
     syntax: Syntax,
     ids: &[(&str, &str)],
     filename: &str,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    lower_many_server_functions_for_framework(source, syntax, ids, filename, Framework::React)
+}
+
+/// Like [`lower_many_server_functions`], but matches and emits the selected framework.
+///
+/// # Errors
+///
+/// Rejects invalid syntax, IDs, incomplete or duplicate mappings, and unsupported modules.
+pub fn lower_many_server_functions_for_framework(
+    source: &str,
+    syntax: Syntax,
+    ids: &[(&str, &str)],
+    filename: &str,
+    framework: Framework,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
@@ -358,7 +466,8 @@ pub fn lower_many_server_functions(
     if semantic.scoping().root_scope_flags().contains_direct_eval() {
         return Err(UnsupportedModule);
     }
-    if let Some(isolated) = isolated_plan(&program, &semantic) {
+    let start_module = framework.start_module();
+    if let Some(isolated) = isolated_plan(&program, &semantic, start_module) {
         let [(binding, id)] = ids else {
             return Err(UnsupportedModule);
         };
@@ -366,59 +475,89 @@ pub fn lower_many_server_functions(
             return Err(UnsupportedModule);
         }
         return Ok(ServerFunctionModule {
-            browser: lower_browser_caller(source, syntax, (*id).into())?,
-            ssr: lower_ssr_caller(source, syntax, id)?,
+            browser: lower_caller(
+                source,
+                syntax,
+                id,
+                "client-rpc",
+                "createClientRpc",
+                framework,
+            )?,
+            ssr: lower_ssr_caller_for_framework(source, syntax, id, framework)?,
             providers: vec![NamedServerProvider {
                 binding: (*binding).into(),
                 id: (*id).into(),
-                provider: lower_server_provider(source, syntax, id, filename)?,
+                provider: lower_server_provider_for_framework(
+                    source, syntax, id, filename, framework,
+                )?,
             }],
         });
     }
-    let (imports, exports) =
-        many_module_parts(&program, &semantic, ids.len()).ok_or(UnsupportedModule)?;
-    let scoping = semantic.scoping();
-    let mut used_imports = vec![false; imports.len()];
+    let parts =
+        many_module_parts(&program, &semantic, ids.len(), start_module).ok_or(UnsupportedModule)?;
+    if !parts.middleware.is_empty() {
+        return lower_many_with_middleware(
+            source,
+            syntax,
+            ids,
+            filename,
+            start_module,
+            &semantic,
+            &parts,
+        );
+    }
+    lower_many_without_middleware(
+        source,
+        syntax,
+        ids,
+        filename,
+        start_module,
+        &semantic,
+        &parts,
+    )
+}
+
+fn lower_many_without_middleware(
+    source: &str,
+    syntax: Syntax,
+    ids: &[(&str, &str)],
+    filename: &str,
+    start_module: &str,
+    semantic: &Semantic<'_>,
+    parts: &ManyModuleParts<'_, '_>,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let mut used_imports = vec![false; parts.imports.len()];
     let mut browser = format!(
-        "import {{ createServerFn }} from \"{START_MODULE}\";\nimport {{ createClientRpc }} from \"{START_MODULE}/client-rpc\";\n"
+        "import {{ createServerFn }} from \"{start_module}\";\nimport {{ createClientRpc }} from \"{start_module}/client-rpc\";\n"
     );
     let mut ssr = format!(
-        "import {{ createServerFn }} from \"{START_MODULE}\";\nimport {{ createSsrRpc }} from \"{START_MODULE}/ssr-rpc\";\n"
+        "import {{ createServerFn }} from \"{start_module}\";\nimport {{ createSsrRpc }} from \"{start_module}/ssr-rpc\";\n"
     );
     let mut providers = Vec::new();
-    for (index, (export_span, binding, _)) in exports.iter().enumerate() {
+    for (index, (export_span, binding, _)) in parts.exports.iter().enumerate() {
         let id = ids
             .iter()
             .find(|(name, _)| name == binding)
             .map(|(_, id)| *id)
             .ok_or(UnsupportedModule)?;
-        let mut spans = Vec::new();
-        for (import_index, (span, symbol)) in imports.iter().enumerate() {
-            let include = symbol.is_none_or(|symbol| {
-                scoping.get_resolved_references(symbol).any(|reference| {
-                    let reference_span = semantic.nodes().get_node(reference.node_id()).span();
-                    reference_span.start >= export_span.start
-                        && reference_span.end <= export_span.end
-                })
-            });
-            if include {
-                used_imports[import_index] = true;
-                spans.push(*span);
-            }
-        }
-        spans.push(*export_span);
-        spans.sort_unstable_by_key(|span| span.start);
-        let mut isolated_source = String::new();
-        for span in spans {
-            isolated_source.push_str(source_slice(source, span).ok_or(UnsupportedModule)?);
-            isolated_source.push('\n');
-        }
+        let isolated_source = action_source(
+            source,
+            *export_span,
+            &parts.imports,
+            &mut used_imports,
+            semantic,
+            &[],
+            None,
+        )
+        .ok_or(UnsupportedModule)?;
         let isolated_allocator = Allocator::default();
         let isolated_program = parse_module(&isolated_allocator, &isolated_source, syntax)
             .map_err(ServerFunctionLoweringError::Syntax)?;
         let isolated_semantic =
             module_semantic(&isolated_program).map_err(ServerFunctionLoweringError::Syntax)?;
-        let plan = isolated_plan(&isolated_program, &isolated_semantic)
+        let plan = isolated_plan(&isolated_program, &isolated_semantic, start_module)
             .ok_or(UnsupportedModule)?
             .function;
         let method = match plan.method {
@@ -434,7 +573,14 @@ pub fn lower_many_server_functions(
         providers.push(NamedServerProvider {
             binding: (*binding).into(),
             id: id.into(),
-            provider: lower_server_provider_ordered(&isolated_source, syntax, id, filename, true)?,
+            provider: lower_server_provider_ordered(
+                &isolated_source,
+                syntax,
+                id,
+                filename,
+                true,
+                start_module,
+            )?,
         });
     }
     if used_imports.contains(&false) {
@@ -450,6 +596,250 @@ pub fn lower_many_server_functions(
 type ManyImport = (SourceSpan, Option<SymbolId>);
 type ManyExport<'source> = (SourceSpan, &'source str, SymbolId);
 
+struct ManyModuleParts<'source, 'arena> {
+    imports: Vec<ManyImport>,
+    exports: Vec<ManyExport<'source>>,
+    start_import: &'source ImportDeclaration<'arena>,
+    middleware: Vec<MiddlewareBinding>,
+}
+
+impl ManyModuleParts<'_, '_> {
+    fn middleware_references_are_only_edges(&self, scoping: &Scoping, roots: usize) -> bool {
+        let nested = self
+            .middleware
+            .iter()
+            .filter_map(|binding| binding.nested.as_ref())
+            .map(|nested| nested.symbols.len())
+            .sum::<usize>();
+        let references = self
+            .middleware
+            .iter()
+            .map(|binding| scoping.get_resolved_references(binding.symbol).count())
+            .sum::<usize>();
+        references == roots + nested
+    }
+
+    fn middleware_dependencies(
+        &self,
+        semantic: &Semantic<'_>,
+        export: SourceSpan,
+    ) -> (HashSet<SymbolId>, Vec<SourceSpan>) {
+        let mut selected = HashSet::new();
+        for binding in self.middleware.iter().rev() {
+            if selected.contains(&binding.symbol)
+                || symbol_used_in(semantic, binding.symbol, export)
+            {
+                selected.insert(binding.symbol);
+                if let Some(nested) = &binding.nested {
+                    selected.extend(nested.symbols.iter().copied());
+                }
+            }
+        }
+        let declarations = self
+            .middleware
+            .iter()
+            .filter(|binding| selected.contains(&binding.symbol))
+            .map(|binding| binding.declaration)
+            .collect();
+        (selected, declarations)
+    }
+
+    fn factory_name(&self) -> Option<&str> {
+        self.start_import
+            .specifiers
+            .as_ref()?
+            .iter()
+            .find_map(|specifier| match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(named)
+                    if named.imported.name() == FACTORY =>
+                {
+                    Some(named.local.name.as_str())
+                }
+                _ => None,
+            })
+    }
+}
+
+fn lower_many_with_middleware(
+    source: &str,
+    syntax: Syntax,
+    ids: &[(&str, &str)],
+    filename: &str,
+    start_module: &str,
+    semantic: &Semantic<'_>,
+    parts: &ManyModuleParts<'_, '_>,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let scoping = semantic.scoping();
+    let start_span = SourceSpan::from_oxc(parts.start_import.span);
+    let middleware_factory =
+        middleware_import_symbol(parts.start_import).ok_or(UnsupportedModule)?;
+    let factory = parts.factory_name().ok_or(UnsupportedModule)?;
+    let factory_import =
+        format!("import {{ createServerFn as {factory} }} from \"{start_module}\";");
+    let rpc = fresh_module_name(scoping, "__forgeCallerRpc");
+    let mut used_imports = vec![false; parts.imports.len()];
+    let mut used_middleware = HashSet::new();
+    let mut client_middleware = HashSet::new();
+    let mut roots = 0;
+    let mut actions = String::new();
+    let mut providers = Vec::new();
+    for (export_span, binding, _) in &parts.exports {
+        let id = ids
+            .iter()
+            .find(|(name, _)| name == binding)
+            .map(|(_, id)| *id)
+            .ok_or(UnsupportedModule)?;
+        let (selected, declarations) = parts.middleware_dependencies(semantic, *export_span);
+        if declarations.is_empty() && symbol_used_in(semantic, middleware_factory, *export_span) {
+            return Err(UnsupportedModule);
+        }
+        let replacement = declarations
+            .is_empty()
+            .then_some((start_span, factory_import.as_str()));
+        let isolated_source = action_source(
+            source,
+            *export_span,
+            &parts.imports,
+            &mut used_imports,
+            semantic,
+            &declarations,
+            replacement,
+        )
+        .ok_or(UnsupportedModule)?;
+        let allocator = Allocator::default();
+        let program = parse_module(&allocator, &isolated_source, syntax)
+            .map_err(ServerFunctionLoweringError::Syntax)?;
+        let isolated_semantic =
+            module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+        let plan =
+            isolated_plan(&program, &isolated_semantic, start_module).ok_or(UnsupportedModule)?;
+        roots += plan.middleware_root_count;
+        used_middleware.extend(selected.iter().copied());
+        if plan.client_middleware.is_some() {
+            client_middleware.extend(selected);
+        }
+        emit_many_action(
+            &mut actions,
+            &isolated_source,
+            &plan,
+            factory,
+            isolated_semantic.scoping(),
+        )?;
+        writeln!(actions, ".handler({rpc}(\"{id}\"));").expect("writing to a string cannot fail");
+        providers.push(NamedServerProvider {
+            binding: (*binding).into(),
+            id: id.into(),
+            provider: lower_server_provider_ordered(
+                &isolated_source,
+                syntax,
+                id,
+                filename,
+                true,
+                start_module,
+            )?,
+        });
+    }
+    if used_imports.contains(&false)
+        || used_middleware.len() != parts.middleware.len()
+        || !parts.middleware_references_are_only_edges(scoping, roots)
+    {
+        return Err(UnsupportedModule);
+    }
+    let mut declarations = String::new();
+    for binding in &parts.middleware {
+        if client_middleware.contains(&binding.symbol) {
+            emit_client_middleware(&mut declarations, source, binding, scoping)?;
+        }
+    }
+    let start_import = source_slice(source, start_span).ok_or(UnsupportedModule)?;
+    let caller = |path, import| {
+        format!(
+            "{start_import}\nimport {{ {import} as {rpc} }} from \"{start_module}/{path}\";\n{declarations}{actions}"
+        )
+    };
+    Ok(ServerFunctionModule {
+        browser: caller("client-rpc", "createClientRpc"),
+        ssr: caller("ssr-rpc", "createSsrRpc"),
+        providers,
+    })
+}
+
+fn emit_many_action(
+    output: &mut String,
+    source: &str,
+    plan: &IsolatedPlan,
+    factory: &str,
+    scoping: &Scoping,
+) -> Result<(), ServerFunctionLoweringError> {
+    let binding = &plan.function.export_name;
+    if let Some(client) = &plan.client_middleware {
+        let action_factory = source_slice(source, client.action_factory)
+            .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+        write!(output, "export const {binding} = {action_factory}")
+            .expect("writing to a string cannot fail");
+        emit_middleware_array(output, source, &client.roots, scoping)?;
+    } else {
+        let method = match plan.function.method {
+            ServerFunctionMethod::Get => "GET",
+            ServerFunctionMethod::Post => "POST",
+        };
+        write!(
+            output,
+            "export const {binding} = {factory}({{ method: \"{method}\" }})"
+        )
+        .expect("writing to a string cannot fail");
+    }
+    Ok(())
+}
+
+fn symbol_used_in(semantic: &Semantic<'_>, symbol: SymbolId, span: SourceSpan) -> bool {
+    semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .any(|reference| {
+            let reference_span = semantic.nodes().get_node(reference.node_id()).span();
+            reference_span.start >= span.start && reference_span.end <= span.end
+        })
+}
+
+fn action_source(
+    source: &str,
+    export_span: SourceSpan,
+    imports: &[ManyImport],
+    used_imports: &mut [bool],
+    semantic: &Semantic<'_>,
+    declarations: &[SourceSpan],
+    replacement: Option<(SourceSpan, &str)>,
+) -> Option<String> {
+    let mut spans = vec![export_span];
+    spans.extend_from_slice(declarations);
+    for ((span, symbol), used) in imports.iter().zip(used_imports) {
+        let include = symbol.is_none_or(|symbol| {
+            symbol_used_in(semantic, symbol, export_span)
+                || declarations
+                    .iter()
+                    .any(|declaration| symbol_used_in(semantic, symbol, *declaration))
+        });
+        if include {
+            *used = true;
+            spans.push(*span);
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut isolated_source = String::new();
+    for span in spans {
+        if let Some((_, import)) = replacement.filter(|(original, _)| *original == span) {
+            isolated_source.push_str(import);
+        } else {
+            isolated_source.push_str(source_slice(source, span)?);
+        }
+        isolated_source.push('\n');
+    }
+    Some(isolated_source)
+}
+
 fn validate_many_ids(ids: &[(&str, &str)]) -> Result<(), ServerFunctionLoweringError> {
     for (index, (binding, id)) in ids.iter().enumerate() {
         validate_function_id(id)?;
@@ -463,17 +853,19 @@ fn validate_many_ids(ids: &[(&str, &str)]) -> Result<(), ServerFunctionLoweringE
     Ok(())
 }
 
-fn many_module_parts<'source>(
-    program: &'source Program<'_>,
+fn many_module_parts<'source, 'arena>(
+    program: &'source Program<'arena>,
     semantic: &Semantic<'_>,
     id_count: usize,
-) -> Option<(Vec<ManyImport>, Vec<ManyExport<'source>>)> {
+    start_module: &str,
+) -> Option<ManyModuleParts<'source, 'arena>> {
     if program.hashbang.is_some() || !program.directives.is_empty() {
         return None;
     }
     let mut imports = Vec::new();
     let mut exports = Vec::new();
-    let mut start_count = 0;
+    let mut start_import = None;
+    let mut middleware = Vec::new();
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(import)
@@ -482,9 +874,12 @@ fn many_module_parts<'source>(
                 imports.push((SourceSpan::from_oxc(import.span), None));
             }
             Statement::ImportDeclaration(import)
-                if import.source.value == START_MODULE && valid_start_import(import, false) =>
+                if valid_start_import(import, false, start_module)
+                    || valid_start_import(import, true, start_module) =>
             {
-                start_count += 1;
+                if start_import.replace(&**import).is_some() {
+                    return None;
+                }
                 imports.push((SourceSpan::from_oxc(import.span), None));
             }
             Statement::ImportDeclaration(import) => {
@@ -514,10 +909,23 @@ fn many_module_parts<'source>(
                     binding.symbol_id.get()?,
                 ));
             }
+            statement if exports.is_empty() => {
+                let symbol = middleware_import_symbol(start_import?)?;
+                middleware.push(middleware_binding(
+                    statement,
+                    symbol,
+                    &middleware,
+                    semantic.scoping(),
+                )?);
+            }
             _ => return None,
         }
     }
-    if start_count != 1 || exports.len() < 2 || exports.len() != id_count {
+    let start_import = start_import?;
+    if !valid_start_import(start_import, !middleware.is_empty(), start_module)
+        || exports.len() < 2
+        || exports.len() != id_count
+    {
         return None;
     }
     for (span, _, symbol) in &exports {
@@ -532,7 +940,12 @@ fn many_module_parts<'source>(
             return None;
         }
     }
-    Some((imports, exports))
+    Some(ManyModuleParts {
+        imports,
+        exports,
+        start_import,
+        middleware,
+    })
 }
 
 /// Emits the private provider for the isolated subset accepted by [`lower_browser_caller`].
@@ -548,7 +961,29 @@ pub fn lower_server_provider(
     function_id: &str,
     filename: &str,
 ) -> Result<ServerProvider, ServerFunctionLoweringError> {
-    lower_server_provider_ordered(source, syntax, function_id, filename, false)
+    lower_server_provider_for_framework(source, syntax, function_id, filename, Framework::React)
+}
+
+/// Like [`lower_server_provider`], but matches and emits the selected framework.
+///
+/// # Errors
+///
+/// Rejects invalid syntax, invalid function IDs, unsupported modules, and direct `eval`.
+pub fn lower_server_provider_for_framework(
+    source: &str,
+    syntax: Syntax,
+    function_id: &str,
+    filename: &str,
+    framework: Framework,
+) -> Result<ServerProvider, ServerFunctionLoweringError> {
+    lower_server_provider_ordered(
+        source,
+        syntax,
+        function_id,
+        filename,
+        false,
+        framework.start_module(),
+    )
 }
 
 fn lower_server_provider_ordered(
@@ -557,6 +992,7 @@ fn lower_server_provider_ordered(
     function_id: &str,
     filename: &str,
     source_order: bool,
+    start_module: &str,
 ) -> Result<ServerProvider, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
@@ -569,7 +1005,7 @@ fn lower_server_provider_ordered(
     if scoping.root_scope_flags().contains_direct_eval() {
         return Err(UnsupportedModule);
     }
-    let mut isolated = isolated_plan(&program, &semantic).ok_or(UnsupportedModule)?;
+    let mut isolated = isolated_plan(&program, &semantic, start_module).ok_or(UnsupportedModule)?;
     if source_order {
         isolated
             .import_spans
@@ -611,7 +1047,7 @@ fn lower_server_provider_ordered(
     let filename = js_string(filename);
     let code = format!(
         "{imports}\
-         import {{ createServerRpc as {rpc_factory} }} from \"{START_MODULE}/server-rpc\";\n\
+         import {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\n\
          {private_declarations}\
          const {rpc} = {rpc_factory}({{ id: \"{function_id}\", name: {name}, filename: {filename} }}, \
          (options) => {function_name}.__executeServer(options));\n\
@@ -638,27 +1074,93 @@ fn lower_caller(
     function_id: impl AsRef<str>,
     rpc_path: &str,
     rpc_factory: &str,
+    framework: Framework,
 ) -> Result<String, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
     let function_id = function_id.as_ref();
     validate_function_id(function_id)?;
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
     let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
-    let plan = isolated_plan(&program, &semantic)
-        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
-        .function;
+    let start_module = framework.start_module();
+    let isolated = isolated_plan(&program, &semantic, start_module).ok_or(UnsupportedModule)?;
+    let plan = isolated.function;
     let export_name = plan.export_name;
     let method = match plan.method {
         ServerFunctionMethod::Get => "GET",
         ServerFunctionMethod::Post => "POST",
     };
+    if let Some(client) = isolated.client_middleware {
+        let scoping = semantic.scoping();
+        let rpc = fresh_module_name(scoping, rpc_factory);
+        let start_import = source_slice(source, client.start_import).ok_or(UnsupportedModule)?;
+        let mut output = format!(
+            "{start_import}\nimport {{ {rpc_factory} as {rpc} }} from \"{start_module}/{rpc_path}\";\n"
+        );
+        for binding in client.bindings {
+            emit_client_middleware(&mut output, source, &binding, scoping)?;
+        }
+        let factory = source_slice(source, client.action_factory).ok_or(UnsupportedModule)?;
+        write!(output, "export const {export_name} = {factory}")
+            .expect("writing to a string cannot fail");
+        emit_middleware_array(&mut output, source, &client.roots, scoping)?;
+        writeln!(output, ".handler({rpc}(\"{function_id}\"));")
+            .expect("writing to a string cannot fail");
+        return Ok(output);
+    }
     Ok(format!(
-        "import {{ createServerFn }} from \"{START_MODULE}\";\n\
-         import {{ {rpc_factory} }} from \"{START_MODULE}/{rpc_path}\";\n\
+        "import {{ createServerFn }} from \"{start_module}\";\n\
+         import {{ {rpc_factory} }} from \"{start_module}/{rpc_path}\";\n\
          const caller = createServerFn({{ method: \"{method}\" }}).handler({rpc_factory}(\"{function_id}\"));\n\
          export {{ caller as {export_name} }};\n"
     ))
+}
+
+fn emit_client_middleware(
+    output: &mut String,
+    source: &str,
+    binding: &MiddlewareBinding,
+    scoping: &Scoping,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let name = scoping.symbol_name(binding.symbol);
+    let factory = source_slice(source, binding.factory).ok_or(UnsupportedModule)?;
+    write!(output, "const {name} = {factory}").expect("writing to a string cannot fail");
+    if let Some(nested) = &binding.nested {
+        emit_middleware_array(output, source, nested, scoping)?;
+    }
+    if let Some(callback) = binding.client {
+        let callback = source_slice(source, callback).ok_or(UnsupportedModule)?;
+        write!(output, ".client({callback})").expect("writing to a string cannot fail");
+    }
+    output.push_str(";\n");
+    Ok(())
+}
+
+fn emit_middleware_array(
+    output: &mut String,
+    source: &str,
+    array: &MiddlewareArray,
+    scoping: &Scoping,
+) -> Result<(), ServerFunctionLoweringError> {
+    if array.is_runtime() {
+        let expression = source_slice(source, array.span)
+            .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+        write!(output, ".middleware({expression})").expect("writing to a string cannot fail");
+        return Ok(());
+    }
+    output.push_str(".middleware([");
+    for (index, symbol) in array.symbols.iter().enumerate() {
+        if index != 0 {
+            output.push_str(", ");
+        }
+        output.push_str(scoping.symbol_name(*symbol));
+    }
+    output.push_str("])");
+    Ok(())
 }
 
 fn source_slice(source: &str, span: SourceSpan) -> Option<&str> {
@@ -698,9 +1200,98 @@ struct IsolatedPlan {
     import_spans: Vec<SourceSpan>,
     private_declaration_spans: Vec<SourceSpan>,
     declaration_span: SourceSpan,
+    middleware_root_count: usize,
+    client_middleware: Option<ClientMiddleware>,
 }
 
-fn isolated_plan(program: &Program<'_>, semantic: &Semantic<'_>) -> Option<IsolatedPlan> {
+struct ClientMiddleware {
+    start_import: SourceSpan,
+    action_factory: SourceSpan,
+    bindings: Vec<MiddlewareBinding>,
+    roots: MiddlewareArray,
+}
+
+impl ClientMiddleware {
+    fn new(
+        source: &str,
+        semantic: &Semantic<'_>,
+        validator: Option<SymbolId>,
+        start_import: Span,
+        action_factory: Span,
+        bindings: Vec<MiddlewareBinding>,
+        roots: Option<MiddlewareArray>,
+    ) -> Result<Option<Self>, ServerFunctionLoweringError> {
+        let callbacks: Vec<_> = bindings
+            .iter()
+            .filter_map(|binding| binding.client)
+            .collect();
+        if callbacks.is_empty() {
+            return Ok(None);
+        }
+        let roots = roots.ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+        let scoping = semantic.scoping();
+        if middleware_arrays(&roots, &bindings).any(|array| !array.opaque_selectors.is_empty())
+            || callbacks
+                .iter()
+                .any(|span| !source_slice(source, *span).is_some_and(javascript_callback))
+            || scoping.root_scope_flags().contains_direct_eval()
+            || validator.is_some_and(|symbol| {
+                scoping.get_resolved_references(symbol).any(|reference| {
+                    let span = semantic.nodes().get_node(reference.node_id()).span();
+                    callbacks
+                        .iter()
+                        .any(|client| client.start <= span.start && span.end <= client.end)
+                })
+            })
+        {
+            return Err(ServerFunctionLoweringError::UnsupportedModule);
+        }
+        Ok(Some(Self {
+            start_import: SourceSpan::from_oxc(start_import),
+            action_factory: SourceSpan::from_oxc(action_factory),
+            bindings,
+            roots,
+        }))
+    }
+}
+
+struct MiddlewareBinding {
+    symbol: SymbolId,
+    declaration: SourceSpan,
+    factory: SourceSpan,
+    nested: Option<MiddlewareArray>,
+    client: Option<SourceSpan>,
+}
+
+struct MiddlewareArray {
+    span: SourceSpan,
+    symbols: Vec<SymbolId>,
+    selectors: usize,
+    opaque_selectors: Vec<SourceSpan>,
+}
+
+impl MiddlewareArray {
+    fn is_runtime(&self) -> bool {
+        self.selectors != 0
+    }
+}
+
+fn middleware_arrays<'plan>(
+    roots: &'plan MiddlewareArray,
+    bindings: &'plan [MiddlewareBinding],
+) -> impl Iterator<Item = &'plan MiddlewareArray> {
+    std::iter::once(roots).chain(
+        bindings
+            .iter()
+            .filter_map(|binding| binding.nested.as_ref()),
+    )
+}
+
+fn isolated_plan(
+    program: &Program<'_>,
+    semantic: &Semantic<'_>,
+    start_module: &str,
+) -> Option<IsolatedPlan> {
     let mut import_spans = Vec::new();
     let mut remaining = program.body.iter().filter(|statement| {
         if let Statement::ImportDeclaration(import) = statement
@@ -723,7 +1314,7 @@ fn isolated_plan(program: &Program<'_>, semantic: &Semantic<'_>) -> Option<Isola
     } else {
         None
     };
-    let (import, server_import) = if first_import.source.value == START_MODULE {
+    let (import, server_import) = if first_import.source.value == start_module {
         (first_import, second_import)
     } else {
         (second_import?, Some(first_import))
@@ -736,10 +1327,10 @@ fn isolated_plan(program: &Program<'_>, semantic: &Semantic<'_>) -> Option<Isola
         match next {
             Statement::ExportDeclaration(export) => break export,
             statement => {
-                if let Some(symbol) = middleware_import.and_then(|symbol| {
-                    server_middleware_symbol(statement, symbol, semantic.scoping())
+                if let Some(binding) = middleware_import.and_then(|symbol| {
+                    middleware_binding(statement, symbol, &middleware_bindings, semantic.scoping())
                 }) {
-                    middleware_bindings.push(symbol);
+                    middleware_bindings.push(binding);
                 } else {
                     let symbol = named_validator_symbol(statement)?;
                     if validator_binding.replace(symbol).is_some() {
@@ -751,17 +1342,96 @@ fn isolated_plan(program: &Program<'_>, semantic: &Semantic<'_>) -> Option<Isola
             }
         }
     };
-    if remaining.next().is_some() {
-        return None;
-    }
-    if program.hashbang.is_some()
+    if remaining.next().is_some()
+        || program.hashbang.is_some()
         || !program.directives.is_empty()
-        || !valid_start_import(import, !middleware_bindings.is_empty())
+        || !valid_start_import(import, !middleware_bindings.is_empty(), start_module)
     {
         return None;
     }
 
-    let Declaration::VariableDeclaration(declaration) = &export.declaration else {
+    let (handler, declaration_span) = exported_handler(&export.declaration)?;
+    let (factory, roots) = isolated_handler_factory(
+        handler,
+        validator_binding,
+        &middleware_bindings,
+        semantic.scoping(),
+    )?;
+
+    let plan = inspect_isolated_factory(
+        semantic,
+        factory,
+        !middleware_bindings.is_empty(),
+        start_module,
+    )
+    .filter(|plan| plan.initializer_span == SourceSpan::from_oxc(handler.span))?;
+    inspect_middleware_projection(
+        roots.as_ref(),
+        &middleware_bindings,
+        semantic,
+        plan.handler_span,
+        server_import.map(std::ops::Deref::deref),
+    )?;
+    import_spans.push(SourceSpan::from_oxc(first_import.span));
+    if let Some(second_import) = second_import {
+        import_spans.push(SourceSpan::from_oxc(second_import.span));
+    }
+    Some(IsolatedPlan {
+        function: plan,
+        import_spans,
+        private_declaration_spans,
+        declaration_span,
+        middleware_root_count: roots.as_ref().map_or(0, |roots| roots.symbols.len()),
+        client_middleware: ClientMiddleware::new(
+            program.source_text,
+            semantic,
+            validator_binding,
+            import.span,
+            factory.span,
+            middleware_bindings,
+            roots,
+        )
+        .ok()?,
+    })
+}
+
+fn inspect_middleware_projection(
+    roots: Option<&MiddlewareArray>,
+    bindings: &[MiddlewareBinding],
+    semantic: &Semantic<'_>,
+    handler: SourceSpan,
+    server_import: Option<&ImportDeclaration<'_>>,
+) -> Option<()> {
+    let mut spans = vec![handler];
+    let runtime =
+        roots.filter(|roots| middleware_arrays(roots, bindings).any(MiddlewareArray::is_runtime));
+    if let Some(roots) = runtime {
+        let scoping = semantic.scoping();
+        let edges: usize = middleware_arrays(roots, bindings)
+            .map(|array| array.symbols.len())
+            .sum();
+        let references: usize = bindings
+            .iter()
+            .map(|binding| scoping.get_resolved_references(binding.symbol).count())
+            .sum();
+        if references != edges || scoping.root_scope_flags().contains_direct_eval() {
+            return None;
+        }
+        if bindings.iter().all(|binding| binding.client.is_none()) {
+            for array in middleware_arrays(roots, bindings) {
+                spans.extend_from_slice(&array.opaque_selectors);
+            }
+        }
+    }
+    server_import
+        .is_none_or(|import| provider_only_server_import(import, &spans, semantic))
+        .then_some(())
+}
+
+fn exported_handler<'node, 'arena>(
+    export: &'node Declaration<'arena>,
+) -> Option<(&'node CallExpression<'arena>, SourceSpan)> {
+    let Declaration::VariableDeclaration(declaration) = export else {
         return None;
     };
     let [declarator] = declaration.declarations.as_slice() else {
@@ -770,37 +1440,25 @@ fn isolated_plan(program: &Program<'_>, semantic: &Semantic<'_>) -> Option<Isola
     let Some(Expression::CallExpression(handler)) = &declarator.init else {
         return None;
     };
-    let factory = isolated_handler_factory(
-        handler,
-        validator_binding,
-        &middleware_bindings,
-        semantic.scoping(),
-    )?;
+    Some((handler, SourceSpan::from_oxc(declaration.span)))
+}
 
-    let [inspection] = <[_; 1]>::try_from(analyze_module(semantic).inspections).ok()?;
-    let plan = if middleware_bindings.is_empty() {
-        inspection.outcome.ok()?
-    } else {
-        let node = semantic.nodes().iter().find(|node| matches!(node.kind(), AstKind::CallExpression(call) if call.node_id.get() == factory.node_id.get()))?;
-        inspect_factory(factory, semantic.nodes().ancestor_kinds(node.id()), true).ok()?
-    };
-    if let Some(server_import) = server_import
-        && !handler_only_server_import(server_import, plan.handler_span, semantic)
-    {
+fn inspect_isolated_factory(
+    semantic: &Semantic<'_>,
+    factory: &CallExpression<'_>,
+    has_middleware: bool,
+    start_module: &str,
+) -> Option<ServerFunctionPlan> {
+    let [inspection] =
+        <[_; 1]>::try_from(analyze_module(semantic, start_module).inspections).ok()?;
+    if inspection.factory_span != SourceSpan::from_oxc(factory.span) {
         return None;
     }
-    import_spans.push(SourceSpan::from_oxc(first_import.span));
-    if let Some(second_import) = second_import {
-        import_spans.push(SourceSpan::from_oxc(second_import.span));
+    if !has_middleware {
+        return inspection.outcome.ok();
     }
-    (inspection.factory_span == SourceSpan::from_oxc(factory.span)
-        && plan.initializer_span == SourceSpan::from_oxc(handler.span))
-    .then_some(IsolatedPlan {
-        function: plan,
-        import_spans,
-        private_declaration_spans,
-        declaration_span: SourceSpan::from_oxc(declaration.span),
-    })
+    let node = semantic.nodes().iter().find(|node| matches!(node.kind(), AstKind::CallExpression(call) if call.node_id.get() == factory.node_id.get()))?;
+    inspect_factory(factory, semantic.nodes().ancestor_kinds(node.id()), true).ok()
 }
 
 fn middleware_import_symbol(import: &ImportDeclaration<'_>) -> Option<SymbolId> {
@@ -818,11 +1476,15 @@ fn middleware_import_symbol(import: &ImportDeclaration<'_>) -> Option<SymbolId> 
         })
 }
 
-fn valid_start_import(import: &ImportDeclaration<'_>, middleware: bool) -> bool {
+fn valid_start_import(
+    import: &ImportDeclaration<'_>,
+    middleware: bool,
+    start_module: &str,
+) -> bool {
     let Some(specifiers) = import.specifiers.as_ref() else {
         return false;
     };
-    import.source.value == START_MODULE
+    import.source.value == start_module
         && !import.import_kind.is_type()
         && import.with_clause.is_none()
         && specifiers.len() == if middleware { 2 } else { 1 }
@@ -830,9 +1492,9 @@ fn valid_start_import(import: &ImportDeclaration<'_>, middleware: bool) -> bool 
         && (!middleware || middleware_import_symbol(import).is_some())
 }
 
-fn handler_only_server_import(
+fn provider_only_server_import(
     import: &ImportDeclaration<'_>,
-    handler: SourceSpan,
+    provider_only: &[SourceSpan],
     semantic: &Semantic<'_>,
 ) -> bool {
     let Some(specifier) = import.source.value.as_str() else {
@@ -870,7 +1532,10 @@ fn handler_only_server_import(
     let mut has_value_use = false;
     for reference in scoping.get_resolved_references(symbol) {
         let span = semantic.nodes().get_node(reference.node_id()).span();
-        if span.start < handler.start || span.end > handler.end {
+        if !provider_only
+            .iter()
+            .any(|allowed| allowed.start <= span.start && span.end <= allowed.end)
+        {
             return false;
         }
         has_value_use |= reference.is_value();
@@ -881,16 +1546,17 @@ fn handler_only_server_import(
 fn isolated_handler_factory<'node, 'arena>(
     handler: &'node CallExpression<'arena>,
     validator_symbol: Option<SymbolId>,
-    middleware_symbols: &[SymbolId],
+    middleware_bindings: &[MiddlewareBinding],
     scoping: &Scoping,
-) -> Option<&'node CallExpression<'arena>> {
+) -> Option<(&'node CallExpression<'arena>, Option<MiddlewareArray>)> {
     let Expression::StaticMemberExpression(member) = &handler.callee else {
         return None;
     };
     let Expression::CallExpression(receiver) = &member.object else {
         return None;
     };
-    let factory = if middleware_symbols.is_empty() {
+    let mut roots = None;
+    let factory = if middleware_bindings.is_empty() {
         isolated_factory(receiver, validator_symbol, scoping)?
     } else {
         let validator_after_middleware = matches!(&receiver.callee, Expression::StaticMemberExpression(member) if member.property.name == "validator");
@@ -902,22 +1568,16 @@ fn isolated_handler_factory<'node, 'arena>(
         let Expression::StaticMemberExpression(member) = &receiver.callee else {
             return None;
         };
-        let [argument] = receiver.arguments.as_slice() else {
-            return None;
-        };
-        let Some(Expression::ArrayExpression(array)) = argument.as_expression() else {
-            return None;
-        };
-        let mut matched = Vec::new();
-        for element in &array.elements {
-            let ArrayExpressionElement::Identifier(reference) = element else {
-                return None;
-            };
-            let symbol = resolved_symbol(scoping, reference)?;
-            if !middleware_symbols.contains(&symbol) || matched.contains(&symbol) {
+        let array = middleware_array(receiver, middleware_bindings, scoping)?;
+        let mut reachable: HashSet<_> = array.symbols.iter().copied().collect();
+        roots = Some(array);
+        for binding in middleware_bindings.iter().rev() {
+            if !reachable.contains(&binding.symbol) {
                 return None;
             }
-            matched.push(symbol);
+            if let Some(nested) = &binding.nested {
+                reachable.extend(nested.symbols.iter().copied());
+            }
         }
         let Expression::CallExpression(factory) = &member.object else {
             return None;
@@ -926,7 +1586,6 @@ fn isolated_handler_factory<'node, 'arena>(
             || receiver.optional
             || member.optional
             || receiver.type_arguments.is_some()
-            || matched.len() != middleware_symbols.len()
         {
             return None;
         }
@@ -949,14 +1608,105 @@ fn isolated_handler_factory<'node, 'arena>(
     {
         return None;
     }
-    Some(factory)
+    Some((factory, roots))
 }
 
-fn server_middleware_symbol(
+fn middleware_array(
+    call: &CallExpression<'_>,
+    available: &[MiddlewareBinding],
+    scoping: &Scoping,
+) -> Option<MiddlewareArray> {
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    let Expression::ArrayExpression(array) = argument.as_expression()? else {
+        return None;
+    };
+    let mut array_plan = MiddlewareArray {
+        span: SourceSpan::from_oxc(array.span),
+        symbols: Vec::new(),
+        selectors: 0,
+        opaque_selectors: Vec::new(),
+    };
+    let mut previous = HashSet::new();
+    for element in &array.elements {
+        let start = array_plan.symbols.len();
+        middleware_choice(
+            element.as_expression()?,
+            available,
+            scoping,
+            &mut array_plan,
+        )?;
+        let slot: HashSet<_> = array_plan.symbols[start..].iter().copied().collect();
+        if !previous.is_disjoint(&slot) {
+            return None;
+        }
+        previous.extend(slot);
+    }
+    (!array_plan.symbols.is_empty()).then_some(array_plan)
+}
+
+fn middleware_choice(
+    choice: &Expression<'_>,
+    available: &[MiddlewareBinding],
+    scoping: &Scoping,
+    array: &mut MiddlewareArray,
+) -> Option<()> {
+    match choice {
+        Expression::Identifier(reference) => {
+            let symbol = resolved_symbol(scoping, reference)?;
+            if !available.iter().any(|binding| binding.symbol == symbol) {
+                return None;
+            }
+            array.symbols.push(symbol);
+        }
+        Expression::ParenthesizedExpression(group) => {
+            middleware_choice(&group.expression, available, scoping, array)?;
+        }
+        Expression::ConditionalExpression(branch) => {
+            array.selectors += 1;
+            if !projectable_middleware_selector(&branch.test, scoping) {
+                array
+                    .opaque_selectors
+                    .push(SourceSpan::from_oxc(branch.test.span()));
+            }
+            middleware_choice(&branch.consequent, available, scoping, array)?;
+            middleware_choice(&branch.alternate, available, scoping, array)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn projectable_middleware_selector(test: &Expression<'_>, scoping: &Scoping) -> bool {
+    match test {
+        Expression::BooleanLiteral(_) => true,
+        Expression::ParenthesizedExpression(group) => {
+            projectable_middleware_selector(&group.expression, scoping)
+        }
+        Expression::StaticMemberExpression(member) if !member.optional => {
+            matches!(&member.object, Expression::Identifier(reference)
+                if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+        }
+        _ => false,
+    }
+}
+
+fn javascript_callback(source: &str) -> bool {
+    let allocator = Allocator::default();
+    let wrapped = format!("({source});");
+    Parser::new(&allocator, &wrapped, SourceType::mjs())
+        .parse()
+        .diagnostics
+        .is_empty()
+}
+
+fn middleware_binding(
     statement: &Statement<'_>,
     imported: SymbolId,
+    available: &[MiddlewareBinding],
     scoping: &Scoping,
-) -> Option<SymbolId> {
+) -> Option<MiddlewareBinding> {
     let Statement::VariableDeclaration(declaration) = statement else {
         return None;
     };
@@ -969,19 +1719,46 @@ fn server_middleware_symbol(
     let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
         return None;
     };
-    let Some(Expression::CallExpression(server)) = &declarator.init else {
+    let Some(Expression::CallExpression(initializer)) = &declarator.init else {
         return None;
     };
-    let Expression::StaticMemberExpression(member) = &server.callee else {
-        return None;
-    };
-    let Expression::CallExpression(factory) = &member.object else {
-        return None;
-    };
+    let mut call = &**initializer;
+    let mut nested = None;
+    let mut client = None;
+    let mut server = false;
+    while let Expression::StaticMemberExpression(member) = &call.callee {
+        if member.optional || call.optional || call.type_arguments.is_some() || nested.is_some() {
+            return None;
+        }
+        let [argument] = call.arguments.as_slice() else {
+            return None;
+        };
+        let argument = argument.as_expression()?;
+        match member.property.name.as_str() {
+            "middleware" => nested = Some(middleware_array(call, available, scoping)?),
+            "client" | "server"
+                if matches!(
+                    argument,
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                ) =>
+            {
+                if member.property.name == "client" && client.is_none() {
+                    client = Some(SourceSpan::from_oxc(argument.span()));
+                } else if member.property.name == "server" && !server {
+                    server = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let Expression::CallExpression(receiver) = &member.object else {
+            return None;
+        };
+        call = receiver;
+    }
+    let factory = call;
     let Expression::Identifier(reference) = &factory.callee else {
-        return None;
-    };
-    let [argument] = server.arguments.as_slice() else {
         return None;
     };
     let [options] = factory.arguments.as_slice() else {
@@ -995,24 +1772,23 @@ fn server_middleware_symbol(
     };
     let is_type = matches!(&property.key, PropertyKey::StaticIdentifier(key) if key.name == "type")
         || matches!(&property.key, PropertyKey::StaticStringLiteral(key) if key.value == "type");
-    if member.property.name != "server"
-        || member.optional
-        || server.optional
-        || server.type_arguments.is_some()
+    if (!server && client.is_none() && nested.is_none())
         || factory.optional
         || factory.type_arguments.is_some()
         || property.shorthand
         || !is_type
         || !matches!(&property.value, Expression::StringLiteral(value) if value.value == "function")
         || resolved_symbol(scoping, reference) != Some(imported)
-        || !matches!(
-            argument.as_expression(),
-            Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-        )
     {
         return None;
     }
-    binding.symbol_id.get()
+    Some(MiddlewareBinding {
+        symbol: binding.symbol_id.get()?,
+        declaration: SourceSpan::from_oxc(statement.span()),
+        factory: SourceSpan::from_oxc(factory.span),
+        nested,
+        client,
+    })
 }
 
 fn isolated_factory<'node, 'arena>(
@@ -1084,9 +1860,25 @@ fn named_validator_symbol(statement: &Statement<'_>) -> Option<SymbolId> {
 ///
 /// Returns owned diagnostics if Oxc reports parser or semantic syntax errors.
 pub fn analyze_server_functions(source: &str, syntax: Syntax) -> Result<Analysis, AnalysisError> {
+    analyze_server_functions_for_framework(source, syntax, Framework::React)
+}
+
+/// Like [`analyze_server_functions`], but only recognizes the selected Start package.
+///
+/// # Errors
+///
+/// Returns owned diagnostics if Oxc reports parser or semantic syntax errors.
+pub fn analyze_server_functions_for_framework(
+    source: &str,
+    syntax: Syntax,
+    framework: Framework,
+) -> Result<Analysis, AnalysisError> {
     let allocator = Allocator::default();
     let program = parse_module(&allocator, source, syntax)?;
-    Ok(analyze_module(&module_semantic(&program)?))
+    Ok(analyze_module(
+        &module_semantic(&program)?,
+        framework.start_module(),
+    ))
 }
 
 fn parse_module<'arena>(
@@ -1119,7 +1911,7 @@ fn module_semantic<'arena>(
     Ok(built.semantic)
 }
 
-fn analyze_module(semantic: &Semantic<'_>) -> Analysis {
+fn analyze_module(semantic: &Semantic<'_>, start_module: &str) -> Analysis {
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();
     let mut imports = HashMap::new();
@@ -1127,7 +1919,7 @@ fn analyze_module(semantic: &Semantic<'_>) -> Analysis {
         let AstKind::ImportDeclaration(import) = node.kind() else {
             continue;
         };
-        if import.source.value != START_MODULE || import.import_kind.is_type() {
+        if import.source.value != start_module || import.import_kind.is_type() {
             continue;
         }
         for specifier in import.specifiers.iter().flatten() {

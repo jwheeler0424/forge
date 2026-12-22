@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { cp, mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 
-test("preloads the matched lazy route chunk but not on an unrelated route", async () => {
-  const root = await mkdtemp(join(import.meta.dir, ".native-route-preloads-test-"));
+test("deploys verified direct-import route CSS through Start", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-lazy-css-"));
   try {
     await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
     await rm(join(root, "src/server.ts"));
@@ -14,89 +14,314 @@ test("preloads the matched lazy route chunk but not on an unrelated route", asyn
     const rootRoute = join(root, "src/routes/__root.tsx");
     await Bun.write(
       rootRoute,
-      `import "../global.css";\n${(await Bun.file(rootRoute).text())
+      `import "./shell.css";\n${(await Bun.file(rootRoute).text())
         .replace("createRootRoute,", "createRootRoute, Link,")
-        .replace("<body>", '<body><Link to="/reports">Reports</Link>')}`,
+        .replace("<body>", '<body><Link to="/alpha">Alpha</Link><Link to="/beta">Beta</Link>')}`,
     );
-    await Bun.write(join(root, "src/global.css"), ".forge-global { color: green; }");
-    await Bun.write(join(root, "src/routes/reports.css"), ".forge-reports { color: red; }");
+    const home = join(root, "src/routes/index.tsx");
+    await Bun.write(home, (await Bun.file(home).text()).replace(/^import .*home\.css.*$/m, ""));
     await Bun.write(
-      join(root, "src/routes/reports.tsx"),
-      `import { createFileRoute } from "@tanstack/react-router";
-export const Route = createFileRoute("/reports")({});`,
+      join(root, "src/routes/shell.css"),
+      ".forge-proof{--shell-proof:yes;color:green}",
     );
     await Bun.write(
-      join(root, "src/routes/reports.lazy.tsx"),
-      `import { createLazyFileRoute } from "@tanstack/react-router";
-    import "../global.css";
-    import "./reports.css";
-    export const Route = createLazyFileRoute("/reports")({ component: () => <h1 className="forge-reports">Forge lazy reports</h1> });`,
+      join(root, "src/routes/shared.css"),
+      ".forge-proof{--shared-proof:yes;color:purple}",
     );
-
-    const { serverEntry, clientUrl } = await buildTanStackStart({ root, outdir: "dist" });
-    const { default: handler } = await import(pathToFileURL(serverEntry).href);
-    const reportsUrl = new URL("http://localhost/reports");
-    const options = { responseLinkHeader: true };
-    const reports = await handler.fetch(new Request(reportsUrl), options);
-    expect(reports.status).toBe(200);
-    const reportsHtml = await reports.text();
-    expect(reportsHtml).toContain("Forge lazy reports");
-    const home = await handler.fetch(new Request(new URL("/", reportsUrl)), options);
-    expect(home.status).toBe(200);
-    const homeHtml = await home.text();
-    expect(homeHtml).toContain("TanStack Start + Forge");
-    const homeLinks = home.headers.get("link") ?? "";
-    expect(homeLinks).toContain(`<${clientUrl}>; rel=modulepreload`);
-
-    const routeChunks = [
-      ...(reports.headers.get("link") ?? "").matchAll(
-        /<(\/_forge\/start\/chunk-[\w-]+\.js)>; rel=modulepreload/g,
-      ),
-    ]
-      .map((match) => match[1]!)
-      .filter((url) => !homeLinks.includes(`<${url}>`));
-    const scripts = await Promise.all(
-      routeChunks.map(async (url) => {
-        const chunk = await handler.fetch(new Request(new URL(url, reportsUrl)));
-        expect(chunk.status).toBe(200);
-        return chunk.text();
-      }),
-    );
-    expect(scripts.some((source) => source.includes("Forge lazy reports"))).toBe(true);
-
-    const stylesheetUrls = (html: string) =>
-      [...html.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map(
-        (match) => match[1]!,
+    for (const [id, color] of [
+      ["alpha", "red"],
+      ["beta", "blue"],
+    ]) {
+      await Bun.write(
+        join(root, `src/routes/${id}.css`),
+        `.forge-proof{--${id}-proof:yes;color:${color}}`,
       );
-    const reportsStyles = stylesheetUrls(reportsHtml);
-    const homeStyles = stylesheetUrls(homeHtml);
-    const styles = await Promise.all(
-      reportsStyles.map(async (url) => {
-        const response = await handler.fetch(new Request(new URL(url, reportsUrl)));
-        expect(response.status).toBe(200);
-        return { url, text: await response.text() };
-      }),
+      await Bun.write(
+        join(root, `src/routes/${id}.tsx`),
+        `import { createFileRoute } from "@tanstack/react-router";
+export const Route = createFileRoute("/${id}")({});`,
+      );
+      await Bun.write(
+        join(root, `src/routes/${id}.lazy.tsx`),
+        `import { createLazyFileRoute } from "@tanstack/react-router";
+import { useEffect } from "react";
+import "./shared.css";
+import "./${id}.css";
+function Page() {
+  useEffect(() => { document.body.dataset.hydrated = 'true'; }, []);
+  return <h1 className="forge-proof">${id}</h1>;
+}
+export const Route = createLazyFileRoute("/${id}")({ component: Page });`,
+      );
+    }
+    const forge = resolve(import.meta.dir, "../../bin/forge.ts");
+    const plugin = pathToFileURL(
+      resolve(import.meta.dir, "../../src/plugins/tanstack-start.ts"),
+    ).href;
+    await Bun.write(
+      join(root, "forge.config.ts"),
+      `import { tanstackStartPlugin } from ${JSON.stringify(plugin)};
+export default { plugins: [tanstackStartPlugin], tanstackStart: { lazyRouteCss: true } };`,
     );
-    const globalStyle = styles.find(({ text }) => text.includes(".forge-global"));
-    const routeStyle = styles.find(
-      ({ url, text }) => !homeStyles.includes(url) && text.includes(".forge-reports"),
-    );
-    expect(globalStyle).toBeDefined();
-    expect(routeStyle).toBeDefined();
-    expect(homeStyles).toContain(globalStyle!.url);
-    expect(homeStyles).not.toContain(routeStyle!.url);
-    expect(reports.headers.get("link")).toContain(`<${routeStyle!.url}>; rel=preload; as=style`);
-    expect(homeLinks).not.toContain(`<${routeStyle!.url}>`);
-    expect(new Set(reportsStyles).size).toBe(reportsStyles.length);
-    expect(reportsStyles.filter((url) => url === globalStyle!.url)).toHaveLength(1);
-    expect((reports.headers.get("link") ?? "").split(`<${globalStyle!.url}>`).length - 1).toBe(1);
-
-    const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
-    let view: Bun.WebView | undefined;
+    const build = Bun.spawnSync([process.execPath, forge, "build"], { cwd: root });
+    if (build.exitCode !== 0) throw new Error(build.stderr.toString());
+    const serverEntry = join(root, "dist/server.mjs");
+    const files = async (outdir: string) => {
+      const directory = join(root, outdir, "public/_forge/start");
+      return Promise.all(
+        (await readdir(directory))
+          .filter((file) => file.endsWith(".css"))
+          .sort()
+          .map(async (file) => [file, await Bun.file(join(directory, file)).text()] as const),
+      );
+    };
+    const published = await files("dist");
+    const css = published.map(([, text]) => text);
+    expect(css).toHaveLength(4);
+    for (const marker of ["shell", "shared", "alpha", "beta"]) {
+      expect(css.join("\n").split(`--${marker}-proof`).length - 1).toBe(1);
+    }
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const requests: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return handler.fetch(request);
+      },
+    });
     try {
-      view = new Bun.WebView({ backend: { type: "chrome", url: false } });
       const origin = `http://localhost:${server.port}`;
-      const loaded = (url: string) => `new Promise((resolve, reject) => {
+      const html = await (await fetch(`${origin}/alpha`)).text();
+      const urls = (markup: string) =>
+        [...markup.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map(
+          (match) => match[1],
+        );
+      const sheet = (marker: string) =>
+        `/_forge/start/${published.find(([, text]) => text.includes(`--${marker}-proof`))?.[0]}`;
+      expect(html).toContain('class="forge-proof">alpha</h1>');
+      expect(urls(html)).toEqual([sheet("shell"), sheet("shared"), sheet("alpha")]);
+      expect(urls(await (await fetch(origin)).text())).toEqual([sheet("shell")]);
+      expect(urls(await (await fetch(`${origin}/beta`)).text())).toEqual([
+        sheet("shell"),
+        sheet("shared"),
+        sheet("beta"),
+      ]);
+      for (const [file] of published) {
+        const asset = await fetch(`${origin}/_forge/start/${file}`, { redirect: "error" });
+        expect(asset.status).toBe(200);
+        expect(asset.headers.get("content-type")).toBe("text/css; charset=utf-8");
+        expect(new Uint8Array(await asset.arrayBuffer())).toEqual(
+          await Bun.file(join(root, "dist/public/_forge/start", file)).bytes(),
+        );
+      }
+      await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      const styled = (id: string, color: string) =>
+        view.evaluate(`new Promise((resolve, reject) => {
+        const start = performance.now();
+        function check() {
+          const heading = document.querySelector('h1.forge-proof');
+          const style = heading && getComputedStyle(heading);
+          if (heading?.textContent === ${JSON.stringify(id)} && style.color === ${JSON.stringify(color)} &&
+              !style.getPropertyValue(${JSON.stringify(id === "alpha" ? "--beta-proof" : "--alpha-proof")})) return resolve(true);
+          if (performance.now() - start > 4000) return reject(new Error('Route stylesheet did not settle'));
+          requestAnimationFrame(check);
+        }
+        check();
+      })`);
+      const hydrated = () =>
+        view.evaluate(`new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => { clearInterval(timer); reject(new Error('Start did not hydrate')); }, 4000);
+        const timer = setInterval(() => {
+          if (document.querySelector('[data-hydrated="true"]')) { clearTimeout(timeout); clearInterval(timer); resolve(true); }
+        }, 20);
+      })`);
+      await view.navigate(`${origin}/alpha`);
+      expect(await styled("alpha", "rgb(255, 0, 0)")).toBe(true);
+      await hydrated();
+      await view.click('a[href="/beta"]');
+      expect(await styled("beta", "rgb(0, 0, 255)")).toBe(true);
+      requests.length = 0;
+      await view.navigate(origin);
+      await hydrated();
+      expect(await view.evaluate("document.querySelectorAll('link[rel=stylesheet]').length")).toBe(
+        1,
+      );
+      const timeOrigin = await view.evaluate("performance.timeOrigin");
+      await view.click('a[href="/alpha"]');
+      expect(await styled("alpha", "rgb(255, 0, 0)")).toBe(true);
+      await view.click('a[href="/beta"]');
+      expect(await styled("beta", "rgb(0, 0, 255)")).toBe(true);
+      await view.evaluate("history.back()");
+      expect(await styled("alpha", "rgb(255, 0, 0)")).toBe(true);
+      expect(await view.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      expect(
+        await view.evaluate(`[...document.querySelectorAll('link[rel="stylesheet"]')]
+        .filter(link => link.media !== 'not all').map(link => link.getAttribute('href'))`),
+      ).toEqual([sheet("shell"), sheet("shared"), sheet("alpha")]);
+      expect(
+        requests.filter((path) => path === "/" || path === "/alpha" || path === "/beta"),
+      ).toEqual(["/"]);
+    } finally {
+      server.stop(true);
+    }
+    const beta = join(root, "src/routes/beta.lazy.tsx");
+    await Bun.write(
+      beta,
+      (await Bun.file(beta).text()).replace(
+        'import "./shared.css";\nimport "./beta.css";',
+        'import "./beta.css";\nimport "./shared.css";',
+      ),
+    );
+    const ordinary = await buildTanStackStart({ root, outdir: "ordinary" });
+    const fallback = await buildTanStackStart({ root, outdir: "fallback", lazyRouteCss: true });
+    expect(await files("fallback")).toEqual(await files("ordinary"));
+    expect(await Bun.file(fallback.clientEntry).text()).toBe(
+      await Bun.file(ordinary.clientEntry).text(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20000);
+
+test.each([false, true])(
+  "preloads matched lazy route assets only (owned CSS: %s)",
+  async (owned) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-route-preloads-test-"));
+    try {
+      await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+      await rm(join(root, "src/server.ts"));
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      const rootRoute = join(root, "src/routes/__root.tsx");
+      await Bun.write(
+        rootRoute,
+        `import "../global.css";\n${(await Bun.file(rootRoute).text())
+          .replace("createRootRoute,", "createRootRoute, Link,")
+          .replace("<body>", '<body><Link to="/reports">Reports</Link>')}`,
+      );
+      await Bun.write(join(root, "src/global.css"), ".forge-global { color: green; }");
+      await Bun.write(join(root, "src/routes/reports.css"), ".forge-reports { color: red; }");
+      await Bun.write(
+        join(root, "src/routes/reports.tsx"),
+        `import { createFileRoute } from "@tanstack/react-router";
+export const Route = createFileRoute("/reports")({});`,
+      );
+      await Bun.write(
+        join(root, "src/routes/reports.lazy.tsx"),
+        `import { createLazyFileRoute } from "@tanstack/react-router";
+    ${owned ? "" : 'import "../global.css"; import "./reports.css";'}
+    export const Route = createLazyFileRoute("/reports")({ component: () => <h1 className="forge-reports">Forge lazy reports</h1> });`,
+      );
+
+      const buildOptions = {
+        root,
+        outdir: "dist",
+        ...(owned && { routeStylesheets: { "/reports": "src/routes/reports.css" } }),
+      };
+      const output = owned
+        ? await (async () => {
+            const forge = resolve(import.meta.dir, "../../bin/forge.ts");
+            const plugin = pathToFileURL(
+              resolve(import.meta.dir, "../../src/plugins/tanstack-start.ts"),
+            ).href;
+            await Bun.write(
+              join(root, "forge.config.ts"),
+              `import { tanstackStartPlugin } from ${JSON.stringify(plugin)};
+export default { plugins: [tanstackStartPlugin], tanstackStart: { routeStylesheets: ${JSON.stringify(buildOptions.routeStylesheets)} } };`,
+            );
+            const result = Bun.spawnSync([process.execPath, forge, "build"], { cwd: root });
+            if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+            const client = (await readdir(join(root, "dist/public/_forge/start"))).find((file) =>
+              /^client-.*\.js$/.test(file),
+            );
+            expect(client).toBeDefined();
+            return {
+              serverEntry: join(root, "dist/server.mjs"),
+              clientUrl: `/_forge/start/${client}`,
+            };
+          })()
+        : await buildTanStackStart(buildOptions);
+      const { serverEntry, clientUrl } = output;
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const reportsUrl = new URL("http://localhost/reports");
+      const options = { responseLinkHeader: true };
+      const reports = await handler.fetch(new Request(reportsUrl), options);
+      expect(reports.status).toBe(200);
+      const reportsHtml = await reports.text();
+      expect(reportsHtml).toContain("Forge lazy reports");
+      const home = await handler.fetch(new Request(new URL("/", reportsUrl)), options);
+      expect(home.status).toBe(200);
+      const homeHtml = await home.text();
+      expect(homeHtml).toContain("TanStack Start + Forge");
+      const homeLinks = home.headers.get("link") ?? "";
+      expect(homeLinks).toContain(`<${clientUrl}>; rel=modulepreload`);
+
+      const routeChunks = [
+        ...(reports.headers.get("link") ?? "").matchAll(
+          /<(\/_forge\/start\/chunk-[\w-]+\.js)>; rel=modulepreload/g,
+        ),
+      ]
+        .map((match) => match[1]!)
+        .filter((url) => !homeLinks.includes(`<${url}>`));
+      const scripts = await Promise.all(
+        routeChunks.map(async (url) => {
+          const chunk = await handler.fetch(new Request(new URL(url, reportsUrl)));
+          expect(chunk.status).toBe(200);
+          return chunk.text();
+        }),
+      );
+      expect(scripts.some((source) => source.includes("Forge lazy reports"))).toBe(true);
+
+      const stylesheetUrls = (html: string) =>
+        [...html.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map(
+          (match) => match[1]!,
+        );
+      const reportsStyles = stylesheetUrls(reportsHtml);
+      const homeStyles = stylesheetUrls(homeHtml);
+      const styles = await Promise.all(
+        reportsStyles.map(async (url) => {
+          const response = await handler.fetch(new Request(new URL(url, reportsUrl)));
+          expect(response.status).toBe(200);
+          return { url, text: await response.text() };
+        }),
+      );
+      const globalStyle = styles.find(({ text }) => text.includes(".forge-global"));
+      const routeStyle = styles.find(
+        ({ url, text }) => !homeStyles.includes(url) && text.includes(".forge-reports"),
+      );
+      expect(globalStyle).toBeDefined();
+      expect(routeStyle).toBeDefined();
+      expect(homeStyles).toContain(globalStyle!.url);
+      expect(homeStyles).not.toContain(routeStyle!.url);
+      expect(reports.headers.get("link")).toContain(`<${routeStyle!.url}>; rel=preload; as=style`);
+      expect(homeLinks).not.toContain(`<${routeStyle!.url}>`);
+      expect(new Set(reportsStyles).size).toBe(reportsStyles.length);
+      expect(reportsStyles.filter((url) => url === globalStyle!.url)).toHaveLength(1);
+      expect((reports.headers.get("link") ?? "").split(`<${globalStyle!.url}>`).length - 1).toBe(1);
+      if (owned) {
+        const publicRoot = join(root, "dist/public");
+        const cssDir = join(publicRoot, "_forge/start");
+        const published = await Promise.all(
+          (await readdir(cssDir))
+            .filter((file) => file.endsWith(".css"))
+            .map(async (file) => ({ file, text: await Bun.file(join(cssDir, file)).text() })),
+        );
+        expect(
+          published.filter(({ text }) => text.includes(".forge-reports")).map(({ file }) => file),
+        ).toEqual([routeStyle!.url.split("/").at(-1)!]);
+        expect(published.filter(({ text }) => text.includes(".forge-global"))).toHaveLength(1);
+        const response = await handler.fetch(new Request(new URL(routeStyle!.url, reportsUrl)));
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+          await Bun.file(join(publicRoot, routeStyle!.url.slice(1))).bytes(),
+        );
+      }
+
+      const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+      let view: Bun.WebView | undefined;
+      try {
+        view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        const origin = `http://localhost:${server.port}`;
+        const loaded = (url: string) => `new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("stylesheet did not load")); }, 5000);
         const interval = setInterval(() => {
           const heading = document.querySelector(".forge-reports");
@@ -106,10 +331,10 @@ export const Route = createFileRoute("/reports")({});`,
           }
         }, 20);
       })`;
-      await view.navigate(`${origin}/reports`);
-      expect(await view.evaluate(loaded(routeStyle!.url))).toBeGreaterThan(0);
-      await view.navigate(origin);
-      await view.evaluate(`new Promise((resolve, reject) => {
+        await view.navigate(`${origin}/reports`);
+        expect(await view.evaluate(loaded(routeStyle!.url))).toBeGreaterThan(0);
+        await view.navigate(origin);
+        await view.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);
         const interval = setInterval(() => {
           if (document.querySelector('[data-hydrated="true"]')) {
@@ -117,15 +342,44 @@ export const Route = createFileRoute("/reports")({});`,
           }
         }, 20);
       })`);
-      const timeOrigin = await view.evaluate("performance.timeOrigin");
-      await view.click('a[href="/reports"]');
-      expect(await view.evaluate(loaded(globalStyle!.url))).toBeGreaterThan(0);
-      expect(await view.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+        const timeOrigin = await view.evaluate("performance.timeOrigin");
+        if (owned) {
+          expect(
+            await view.evaluate(
+              `performance.getEntriesByName(location.origin + ${JSON.stringify(routeStyle!.url)}).length`,
+            ),
+          ).toBe(0);
+        }
+        await view.click('a[href="/reports"]');
+        expect(
+          await view.evaluate(loaded(owned ? routeStyle!.url : globalStyle!.url)),
+        ).toBeGreaterThan(0);
+        expect(await view.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+        if (owned) {
+          expect(
+            await view.evaluate(
+              `performance.getEntriesByName(location.origin + ${JSON.stringify(routeStyle!.url)}).length`,
+            ),
+          ).toBe(1);
+        }
+      } finally {
+        view?.close();
+        server.stop(true);
+      }
+      if (owned) {
+        const lazy = join(root, "src/routes/reports.lazy.tsx");
+        const source = await Bun.file(lazy).text();
+        await Bun.write(lazy, `import "./reports.css";\n${source}`);
+        await expect(buildTanStackStart(buildOptions)).rejects.toThrow(
+          "also imported by the browser graph",
+        );
+        await Bun.write(lazy, source);
+        await Bun.write(join(root, "src/routes/reports.css"), '@import "../global.css";');
+        await expect(buildTanStackStart(buildOptions)).rejects.toThrow("must be standalone");
+      }
     } finally {
-      view?.close();
-      server.stop(true);
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}, 15000);
+  },
+  15000,
+);

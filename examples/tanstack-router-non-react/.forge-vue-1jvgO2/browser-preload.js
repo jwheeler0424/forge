@@ -1,0 +1,1 @@
+globalThis.window = { document: { addEventListener() {} } };

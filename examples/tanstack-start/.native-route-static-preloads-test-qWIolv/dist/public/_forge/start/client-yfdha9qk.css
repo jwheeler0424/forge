@@ -1,0 +1,23 @@
+/* .native-route-static-preloads-test-qWIolv/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* .native-route-static-preloads-test-qWIolv/src/shared.css */
+.forge-shared {
+  color: green;
+}
+
+/* .native-route-static-preloads-test-qWIolv/src/routes/exports.css */
+.forge-exports {
+  color: red;
+}
+
+/* .native-route-static-preloads-test-qWIolv/src/routes/reports.css */
+.forge-reports {
+  color: red;
+}

@@ -1,7 +1,19 @@
+export interface HmrStylesheet {
+  from: string;
+  to: string;
+}
+
+export interface HmrReactRefresh {
+  id: string;
+  url: string;
+}
+
 export interface HmrPayload {
   type: "update" | "restart" | "error";
   paths?: string[];
   message?: string;
+  stylesheet?: HmrStylesheet;
+  reactRefresh?: HmrReactRefresh;
 }
 
 export type HmrClient = (payload: HmrPayload) => void;

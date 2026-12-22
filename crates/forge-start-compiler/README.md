@@ -21,7 +21,7 @@ assert_eq!(analysis.calls[0].local_name, "make");
 
 The analyzer resolves lexical bindings rather than matching identifier text. It
 recognizes named value imports and static dot or string-literal members of value
-namespace imports from exactly `@tanstack/react-start`. It excludes type-only
+namespace imports from exactly the selected Start package. It excludes type-only
 imports, shadowed names, and dynamic properties. It does not follow assignments
 or re-exports, perform TypeScript type checking, or emit code from the analysis API.
 
@@ -51,6 +51,48 @@ module to multiple actions changes its IDs to path-and-binding IDs, so reload
 clients from the matching build. `lower-v1` remains available for one action.
 No executable is needed to run the emitted app.
 
+## Framework Selection
+
+Existing Rust functions and CLI invocations default to React. Explicit selection
+matches resolved value bindings from the exact selected package, not the spelling
+of a local alias or the presence of a different framework's import:
+
+| CLI value | Rust variant       | Action and RPC package  | File route package       |
+| --------- | ------------------ | ----------------------- | ------------------------ |
+| `react`   | `Framework::React` | `@tanstack/react-start` | `@tanstack/react-router` |
+| `vue`     | `Framework::Vue`   | `@tanstack/vue-start`   | `@tanstack/vue-router`   |
+| `solid`   | `Framework::Solid` | `@tanstack/solid-start` | `@tanstack/solid-router` |
+
+In Rust, append `framework: Framework` to the existing argument list and use
+`analyze_server_functions_for_framework`, `lower_browser_caller_for_framework`,
+`lower_ssr_caller_for_framework`, `lower_server_provider_for_framework`,
+`lower_many_server_functions_for_framework`,
+`lower_many_server_functions_for_file_for_framework`, or
+`lower_route_handler_for_framework`. Return types, function IDs, provider export
+names, and parser modes are unchanged.
+
+For native build integration, pass two trailing argv tokens (`--framework`,
+then the lowercase value) to each source command. Keep passing the module as
+UTF-8 on stdin:
+
+```text
+forge-start-compiler <ts|tsx> [--framework react|vue|solid]
+forge-start-compiler lower-v1 <ts|tsx> <id> <filename> [--framework react|vue|solid]
+forge-start-compiler lower-many-v1 <ts|tsx> <filename> [--framework react|vue|solid]
+forge-start-compiler route-v1 <ts|tsx> [--framework react|vue|solid]
+forge-start-compiler --abi
+```
+
+The flag is optional, trailing, and accepted at most once; `--abi` takes no
+flag and still reports `FORGE_START_COMPILER 1`. Invalid arguments exit 2 with
+no stdout. A wrong-framework factory contributes no calls to analysis; an
+unsupported lowering or route exits 1 with no stdout. Existing version 1
+headers, UTF-8 byte lengths, payload order, and analysis diagnostics are
+unchanged. Generated browser, SSR, and provider RPC imports use the selected
+Start package with `/client-rpc`, `/ssr-rpc`, and `/server-rpc` respectively.
+The Rust executable does not infer a framework or check installed package
+versions; the caller must select the matching framework and runtime.
+
 ## Isolated browser caller lowering
 
 `lower_browser_caller(source, syntax, function_id)` emits a separate JavaScript
@@ -61,9 +103,9 @@ The factory options must resolve to `GET` (the default) or `POST`. One inline
 `.validator(...)` may precede the handler; it runs only in the provider. Extra
 runtime imports, declarations, directives, and unsupported fluent steps are rejected.
 Explicit, attribute-free `import type` declarations stay in the private provider.
-Neither the handler nor any other source expression is copied into the output.
+Handler and validator expressions are omitted from callers.
 
-The emitted wrapper targets `@tanstack/react-start` **1.170.1** with
+The default React wrapper targets `@tanstack/react-start` **1.170.1** with
 `@tanstack/start-client-core` **1.170.40** and `@tanstack/start-server-core`
 **1.169.46**. Forge checks this tuple before lowering. The browser uses the official
 `@tanstack/react-start/client-rpc` export and retains the `createServerFn`
@@ -80,19 +122,29 @@ declaration or function-valued `const`. One named value import from a relative
 `.server` module is supported only when its resolved references stay inside the
 inline handler. Neither is copied into a caller.
 
-An isolated action may import `createMiddleware` from `@tanstack/react-start`,
+An isolated action may import `createMiddleware` from the selected Start package,
 declare private constants initialized directly with
-`createMiddleware({ type: 'function' }).server(inlineFunction)`, and attach them
-using `.middleware([first, second])` before the optional validator and handler.
-Bindings are checked and middleware runs in list order through Start's official
-runtime. Client and nested middleware and other middleware options are unsupported.
+`createMiddleware({ type: 'function' })`, and attach them with `.middleware(...)`.
+The supported graph includes inline client and server callbacks and arrays of
+earlier middleware. Callers preserve the client graph and omit server callbacks;
+the provider keeps the full graph. Bindings are checked and middleware runs in
+list order through Start's runtime.
 
 Multi-action modules support separate direct exports with inline handlers and
-optional inline validators. They reject cross-action references, middleware and
-private declarations. App modules can import or re-export generated callers;
-arbitrary package graph lowering is not implemented.
+optional inline validators. Actions can share the static function middleware
+described above. Browser and SSR callers emit shared client middleware once and
+omit server callbacks; each provider keeps only its action's middleware graph.
+Cross-action references, opaque middleware graphs, and other private declarations
+are rejected. App modules can import or re-export generated callers; arbitrary
+package graph lowering is not implemented.
 
-`route-v1` supports static `server.handlers` in React file routes with the
-configured Rust compiler. The server keeps the handlers for Start to dispatch;
-the browser omits the handler definitions and proven handler-only `.server`
-imports. Computed or opaque options and route-handler middleware are unsupported.
+`route-v1` handles statically proven server options on file routes from the
+selected Router package, including supported local aliases for route options,
+handlers, and middleware. `server.handlers` may be a ternary whose condition
+is a boolean literal or resolves to one through private local `const` aliases.
+Both branches must resolve to supported handler maps, even the inactive branch.
+The browser projection removes the server options and their proven private
+declarations and imports. The guard projection keeps
+the original source with the recognized server key masked, for the downstream
+guard check; it is not the server bundle input. The server build retains the
+original route for Start to dispatch. Opaque options are rejected.

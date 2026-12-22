@@ -1,0 +1,764 @@
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+
+type FlightGraph = "browser" | "ssr" | "rsc";
+
+export interface FlightBoundary {
+  id: string;
+  source: string;
+  exports: readonly string[];
+  artifact: string;
+  deps?: { js: readonly string[]; css: readonly string[] };
+}
+
+const runtimeId = "virtual:tanstack-rsc-runtime";
+const browserId = "virtual:tanstack-rsc-browser-decode";
+const ssrId = "virtual:tanstack-rsc-ssr-decode";
+const hmrId = "virtual:tanstack-rsc-hmr";
+const adapterId = "#tanstack-start-plugin-adapters";
+const clientAdapterId = "virtual:tanstack-start-plugin-adapters/client";
+const serverAdapterId = "virtual:tanstack-start-plugin-adapters/server";
+const publicRscId = "@tanstack/react-start/rsc";
+const functionsId = "forge-start:flight-functions";
+const virtualIds = new Set([
+  runtimeId,
+  browserId,
+  ssrId,
+  hmrId,
+  adapterId,
+  clientAdapterId,
+  serverAdapterId,
+  functionsId,
+]);
+const namespace = "forge-tanstack-flight";
+const parcel = "react-server-dom-parcel";
+const literal = JSON.stringify;
+
+interface SyntaxNode {
+  type: string;
+  start: number;
+  end: number;
+  name?: string;
+  value?: string | SyntaxNode;
+  id?: SyntaxNode | null;
+  init?: SyntaxNode | null;
+  declaration?: SyntaxNode | null;
+  declarations?: SyntaxNode[];
+  specifiers?: SyntaxNode[];
+  attributes?: SyntaxNode[];
+  expression?: SyntaxNode;
+  local?: SyntaxNode;
+  exported?: SyntaxNode;
+  source?: SyntaxNode | null;
+  kind?: string;
+  exportKind?: string;
+  async?: boolean;
+  generator?: boolean;
+  declare?: boolean;
+}
+
+type FlightParser = (
+  code: string,
+  options: {
+    sourceType: "module";
+    sourceFilename: string;
+    plugins: string[];
+    createParenthesizedExpressions: true;
+    tokens: true;
+  },
+) => {
+  program: { directives: SyntaxNode[]; body: SyntaxNode[] };
+  tokens: { start: number; end: number; value?: unknown; type: { label?: string } }[];
+};
+
+export function loadFlightParser(root: string): FlightParser {
+  try {
+    const app = createRequire(resolve(root, "package.json"));
+    const start = createRequire(app.resolve("@tanstack/react-start/package.json"));
+    const routerUtils = start.resolve("@tanstack/router-utils");
+    return (createRequire(routerUtils)("@babel/parser") as { parse: FlightParser }).parse;
+  } catch (cause) {
+    throw new Error(
+      "Forge TanStack Start: Flight use server requires the installed TanStack Babel parser",
+      { cause },
+    );
+  }
+}
+
+function asyncFunction(node: SyntaxNode | null | undefined): boolean {
+  while (
+    node &&
+    [
+      "ParenthesizedExpression",
+      "TSAsExpression",
+      "TSSatisfiesExpression",
+      "TSTypeAssertion",
+      "TSNonNullExpression",
+    ].includes(node.type)
+  )
+    node = node.expression;
+  return (
+    !!node?.async &&
+    !node.generator &&
+    ["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(node.type)
+  );
+}
+
+function isDirective(node: SyntaxNode, value: string) {
+  return node.type === "Directive" && typeof node.value === "object" && node.value.value === value;
+}
+
+function hasNestedServerDirective(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasNestedServerDirective);
+  if (!value || typeof value !== "object" || !("type" in value)) return false;
+  return (
+    isDirective(value as SyntaxNode, "use server") ||
+    Object.values(value).some(hasNestedServerDirective)
+  );
+}
+
+export function lowerFlightServerFile(
+  file: string,
+  contents: string,
+  parse: FlightParser,
+  targetId: (name: string) => string,
+) {
+  if (!contents.includes("use server")) return;
+  const { program, tokens } = parse(contents, {
+    sourceType: "module",
+    sourceFilename: file,
+    plugins: [
+      ...(/\.[cm]?tsx?$/.test(file) ? ["typescript"] : []),
+      ...(/\.[jt]sx$/.test(file) ? ["jsx"] : []),
+    ],
+    createParenthesizedExpressions: true,
+    tokens: true,
+  });
+  if (hasNestedServerDirective(program.body)) {
+    throw new Error(
+      `Forge TanStack Start: Flight use server requires a file-level directive: ${file}`,
+    );
+  }
+  if (!program.directives.some((node) => isDirective(node, "use server"))) return;
+  if (program.directives.some((node) => isDirective(node, "use client"))) {
+    throw new Error(
+      `Forge TanStack Start: Flight module cannot use both use client and use server: ${file}`,
+    );
+  }
+  const unsupported = (reason: string): never => {
+    throw new Error(
+      `Forge TanStack Start: unsupported Flight use server export in ${file}: ${reason}`,
+    );
+  };
+  const identifierNames = new Set(
+    tokens.filter(({ type }) => type.label === "name").map(({ value }) => value),
+  );
+  const unique = (name: string) => {
+    while (identifierNames.has(name) || bindings.has(name)) name += "_";
+    return name;
+  };
+  const bindings = new Set<string>();
+  const exposed = new Map<string, string>();
+  const forwards = new Map<string, { source: string; name: string }>();
+  let defaultBinding: string | undefined;
+  const edits: { start: number; end: number; text: string }[] = [];
+  const define = (declaration: SyntaxNode, exported: boolean) => {
+    if (
+      declaration.type === "TSInterfaceDeclaration" ||
+      declaration.type === "TSTypeAliasDeclaration"
+    )
+      return;
+    if (
+      declaration.type === "FunctionDeclaration" &&
+      declaration.id?.name &&
+      asyncFunction(declaration)
+    ) {
+      bindings.add(declaration.id.name);
+      if (exported) exposed.set(declaration.id.name, declaration.id.name);
+      return;
+    }
+    if (
+      declaration.type === "VariableDeclaration" &&
+      declaration.kind === "const" &&
+      !declaration.declare
+    ) {
+      for (const { id, init } of declaration.declarations ?? []) {
+        if (id?.type === "Identifier" && id.name && asyncFunction(init)) {
+          bindings.add(id.name);
+          if (exported) exposed.set(id.name, id.name);
+        } else if (exported) unsupported("expected a const initialized with an async function");
+      }
+      return;
+    }
+    if (exported) unsupported("expected a top-level async function or const async initializer");
+  };
+  for (const statement of program.body) {
+    if (statement.exportKind === "type") continue;
+    if (statement.type === "ExportAllDeclaration")
+      unsupported("wildcard exports are not supported");
+    if (
+      statement.type === "TSExportAssignment" ||
+      statement.type === "TSNamespaceExportDeclaration"
+    ) {
+      unsupported("expected an ES module action export");
+    }
+    if (statement.type === "ExportNamedDeclaration") {
+      if (statement.declaration) define(statement.declaration, true);
+      for (const specifier of statement.specifiers ?? []) {
+        if (specifier.exportKind === "type") continue;
+        const name = specifier.local?.name ?? unsupported("expected an explicit named export");
+        const exported =
+          specifier.exported?.name ?? unsupported("expected an identifier export name");
+        if (statement.source) {
+          if (statement.attributes?.length)
+            unsupported("forwarding exports cannot have import attributes");
+          const source = statement.source.value;
+          if (
+            typeof source !== "string" ||
+            !/^(?:\.\.?\/)+(?:[\w-]+\/)*[\w-]+\.tsx?$/.test(source)
+          ) {
+            unsupported("forwarding exports require an explicit relative .ts or .tsx source");
+          } else {
+            forwards.set(exported, { source, name });
+          }
+        } else {
+          exposed.set(exported, name);
+        }
+      }
+    } else if (statement.type === "ExportDefaultDeclaration" && statement.declaration) {
+      const declaration = statement.declaration;
+      if (declaration.type === "TSInterfaceDeclaration") continue;
+      if (!asyncFunction(declaration)) unsupported("default export must be an async function");
+      const name =
+        (declaration.type === "FunctionDeclaration" && declaration.id?.name) ||
+        unique("__forgeDefaultFlightFile");
+      bindings.add(name);
+      defaultBinding = name;
+      exposed.set("default", name);
+      if (declaration.type === "FunctionDeclaration") {
+        if (!declaration.id) {
+          const keyword = tokens.find(
+            ({ start, type }) => start >= declaration.start && type.label === "function",
+          )!;
+          edits.push({ start: keyword.end, end: keyword.end, text: ` ${name}` });
+        }
+      } else {
+        edits.push({
+          start: statement.start,
+          end: declaration.start,
+          text: `const { default: ${name} } = { default: `,
+        });
+        edits.push({
+          start: declaration.end,
+          end: declaration.end,
+          text: ` }; export default ${name};`,
+        });
+      }
+    } else {
+      define(statement, false);
+    }
+  }
+  if (!exposed.size && !forwards.size) unsupported("expected at least one runtime action export");
+  const targets = new Map<string, string>();
+  for (const [name, local] of exposed) {
+    if (!bindings.has(local))
+      unsupported(`${name} must refer to a top-level async function or const async initializer`);
+    if (!targets.has(local))
+      targets.set(local, targetId(local === defaultBinding ? "default" : local));
+  }
+  let transformed = contents;
+  for (const { start, end, text } of edits.reverse()) {
+    transformed = transformed.slice(0, start) + text + transformed.slice(end);
+  }
+  const binding = unique("__forgeRegisterFlightFile");
+  return {
+    exports: new Map([...exposed].map(([name, local]) => [name, targets.get(local)!])),
+    forwards,
+    contents: targets.size
+      ? `${transformed}\nimport { registerFlightFileFunction as ${binding} } from ${literal(functionsId)};\n${[...targets].map(([local, id]) => `${binding}(${literal(id)}, ${local});`).join("\n")}`
+      : transformed,
+  };
+}
+
+export function flightReferenceSource(id: string, names: readonly string[]) {
+  const token = `forge:${id}`;
+  if (
+    !names.length ||
+    new Set(names).size !== names.length ||
+    names.some((name) => !/^[$\w]+$/.test(name) || /^\d/.test(name))
+  ) {
+    throw new Error(`Invalid Flight export list: ${id}`);
+  }
+  return `import { createClientReference } from "${parcel}/server.node";\n${names
+    .map(
+      (name, index) =>
+        `const ref${index} = createClientReference(${literal(token)}, ${literal(name)}, [${literal(token)}]); export { ref${index} as ${name} };`,
+    )
+    .join("\n")}`;
+}
+
+export const browserStylesheetLoader = `const forgeStylesheets = new Map();
+function forgeLoadStylesheet(href) {
+  if (forgeStylesheets.has(href)) return forgeStylesheets.get(href);
+  const url = new URL(href, location.href).href;
+  const existing = [...document.querySelectorAll('link[rel="stylesheet"]')].find(link => link.href === url);
+  if (existing?.sheet) return;
+  const link = existing && document.readyState !== "complete" ? existing : document.createElement("link");
+  const ready = new Promise((resolve, reject) => {
+    link.addEventListener("load", resolve, { once: true });
+    link.addEventListener("error", () => reject(new Error("Start stylesheet failed: " + href)), { once: true });
+  });
+  forgeStylesheets.set(href, ready);
+  if (link !== existing) {
+    link.rel = "stylesheet";
+    link.href = href;
+    document.head.append(link);
+  }
+  return ready;
+}`;
+
+export function createTanStackFlightModules({
+  root,
+  boundaries,
+  assetBase = "/assets/",
+  publicRender = false,
+  publicComposite = false,
+  tanstackRscDir,
+  actionEndpoint,
+  loadServerReferences,
+  nativeForms,
+}: {
+  root: string;
+  boundaries: readonly FlightBoundary[];
+  assetBase?: string;
+  publicRender?: boolean;
+  publicComposite?: boolean;
+  tanstackRscDir?: string;
+  actionEndpoint?: string;
+  loadServerReferences?: (path: string) => Promise<ReadonlyMap<string, string> | undefined>;
+  nativeForms?: ReadonlyMap<string, string>;
+}) {
+  root = resolve(root);
+  if (!/^\/(?:[\w-]+\/)*$/.test(assetBase)) throw new Error("Invalid Flight asset base");
+  const references = new Map<string, string>();
+  const entries = new Map<
+    string,
+    { artifact: string; browser: string; deps: { js: readonly string[]; css: readonly string[] } }
+  >();
+  const artifacts = new Set<string>();
+  for (const boundary of boundaries) {
+    const path = resolve(root, boundary.source);
+    const within = relative(root, path);
+    if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
+      throw new Error(`Flight boundary is outside the root: ${path}`);
+    }
+    const token = `forge:${boundary.id}`;
+    if (!/^[\w-]+$/.test(boundary.id))
+      throw new Error(`Invalid Flight boundary ID: ${boundary.id}`);
+    const artifact = boundary.artifact;
+    if (!/^[\w-]+\.m?js$/.test(artifact)) throw new Error(`Invalid Flight artifact: ${artifact}`);
+    if (references.has(path) || entries.has(token) || artifacts.has(artifact.toLowerCase())) {
+      throw new Error(`Duplicate Flight boundary or artifact: ${boundary.id}`);
+    }
+    references.set(path, flightReferenceSource(boundary.id, boundary.exports));
+    const browser = assetBase + artifact;
+    const deps = {
+      js: [...new Set([browser, ...(boundary.deps?.js ?? [])])],
+      css: [...new Set(boundary.deps?.css ?? [])],
+    };
+    if (
+      [...deps.js, ...deps.css].some(
+        (href) =>
+          !href.startsWith(assetBase) || !/^\/(?:[\w-]+\/)*[\w.-]+\.(?:m?js|css)$/.test(href),
+      )
+    ) {
+      throw new Error(`Invalid Flight asset dependency: ${boundary.id}`);
+    }
+    entries.set(token, { artifact, browser, deps });
+    artifacts.add(artifact.toLowerCase());
+  }
+
+  function decoder(isSsr: boolean): string {
+    const manifest = [...entries]
+      .map(
+        ([token, entry]) => `[${literal(token)}, {
+      url: ${isSsr ? `new URL(${literal(`./${entry.artifact}`)}, import.meta.url).href` : literal(entry.browser)},
+      deps: ${literal(entry.deps)}
+    }]`,
+      )
+      .join(",\n");
+    return `import * as codec from "${parcel}/client.${isSsr ? "node" : "browser"}";
+${
+  isSsr
+    ? `import { AsyncLocalStorage } from "node:async_hooks";
+const seenByDecode = new AsyncLocalStorage();
+let onClientReference;
+export function setOnClientReference(callback) { onClientReference = callback; }`
+    : ""
+}
+const entries = new Map([${manifest}]);
+const pending = new Map();
+const loaded = new Map();
+${isSsr ? "" : browserStylesheetLoader}
+function resolve(token) {
+  const entry = entries.get(token);
+  if (!entry) throw new Error("Unknown Flight reference: " + token);
+  return entry;
+}
+function requireModule(token) {
+  resolve(token);
+  const namespace = loaded.get(token);
+  if (!namespace) throw new Error("Flight reference not loaded: " + token);
+  return namespace;
+}
+const hook = Object.assign(requireModule, {
+  async load(token) {
+    const { url, deps } = resolve(token);
+    ${
+      isSsr
+        ? `const seen = seenByDecode.getStore();
+    if (seen && !seen.has(token)) {
+      seen.add(token);
+      onClientReference?.({ id: token, deps: { js: [...deps.js], css: [...deps.css] } });
+    }`
+        : ""
+    }
+    if (!pending.has(token)) pending.set(token, ${isSsr ? "import(url)" : "Promise.all([import(url), ...deps.css.map(forgeLoadStylesheet)]).then(([value]) => value)"}.then((value) => { loaded.set(token, value); }));
+    await pending.get(token);
+  },
+  extendImportMap(map) {
+    if (Object.keys(map).length) throw new Error("Flight does not accept a wire import map");
+  },
+  meta: {},
+});
+if (globalThis.parcelRequire !== undefined) throw new Error("Flight requires an isolated Parcel decoder realm");
+globalThis.parcelRequire = hook;
+${
+  !isSsr && actionEndpoint
+    ? `${nativeForms?.size ? `const forms = new Map(${literal([...nativeForms])});` : ""}
+codec.setServerCallback(async (id, args) => {
+  ${
+    nativeForms?.size
+      ? `if (args.length === 2 && args[1] instanceof FormData && forms.get(location.pathname) === id) {
+    const [previous, data] = args;
+    const fields = new FormData();
+    for (const [name, value] of data) if (!name.startsWith("$ACTION_")) fields.append(name, value);
+    fields.append("$ACTION_REF_forge", "");
+    fields.append("$ACTION_forge:0", JSON.stringify({ id, bound: "$@1" }));
+    fields.append("$ACTION_forge:1", JSON.stringify([typeof previous === "string" && previous.startsWith("$") ? "$" + previous : previous]));
+    fields.append("$ACTION_KEY", "p" + location.pathname);
+    const response = await fetch(location.pathname, { method: "POST", body: fields, credentials: "same-origin",
+      mode: "same-origin", redirect: "error", headers: { accept: "application/json" } });
+    if (!response.ok || response.headers.get("content-type")?.split(";", 1)[0] !== "application/json") {
+      throw new Error("Forge Flight native form request failed: " + response.status);
+    }
+    return response.json();
+  }`
+      : ""
+  }
+  const body = await codec.encodeReply(args);
+  if (typeof body !== "string") throw new Error("Forge Flight only supports scalar Server Function arguments");
+  const response = await fetch(${literal(actionEndpoint)}, {
+    method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
+    headers: { "content-type": "text/plain", "x-forge-flight-action": id }, body,
+  });
+  if (!response.ok || response.headers.get("content-type") !== "text/x-component") {
+    throw new Error("Forge Flight Server Function request failed: " + response.status);
+  }
+  return codec.createFromFetch(Promise.resolve(response));
+});`
+    : ""
+}
+export function createFromReadableStream(stream) {
+  return ${
+    isSsr
+      ? `seenByDecode.run(new Set(), () => codec.createFromReadableStream(stream, {
+    encodeFormAction() { throw new Error("Forge Flight does not support native React action forms or useActionState"); },
+  }))`
+      : "codec.createFromReadableStream(stream)"
+  };
+}
+${isSsr ? "" : "export function createFromFetch(response) { return codec.createFromFetch(response); }"}`;
+  }
+
+  function source(graph: FlightGraph, id: string): string {
+    if (graph === "rsc" && id === functionsId) {
+      return `import { ${nativeForms?.size ? "decodeFormState, " : ""}decodeReply, registerServerReference, renderToReadableStream } from "${parcel}/server.node";
+const actions = new Map();
+const registered = new WeakSet();
+const asyncPrototype = Object.getPrototypeOf(async function () {});
+let sealed = false;
+function register(moduleId, name, fn) {
+  const id = moduleId + "#" + name;
+  if (sealed || actions.has(id) ||
+      typeof fn !== "function" || Object.getPrototypeOf(fn) !== asyncPrototype || registered.has(fn)) {
+    throw new Error("Forge Flight requires a unique top-level async Server Function registration");
+  }
+  actions.set(id, registerServerReference(fn, moduleId, name));
+  registered.add(fn);
+  return fn;
+}
+export function registerFlightServerFunction(name, fn) {
+  if (typeof name !== "string" || !/^[\\w-]{1,64}$/.test(name)) {
+    throw new Error("Forge Flight requires a unique top-level async Server Function registration");
+  }
+  return register("forge:action", name, fn);
+}
+export function registerFlightFileFunction(name, fn) {
+  if (typeof name !== "string" || !/^[a-f0-9]{24}$/.test(name)) {
+    throw new Error("Forge Flight requires a valid file Server Function target");
+  }
+  return register("forge:file", name, fn);
+}
+export function sealFlightServerFunctions() { sealed = true; }
+${
+  nativeForms?.size
+    ? `
+const forms = new Map(${literal([...nativeForms])});
+const formLimit = 65_536;
+const formError = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+const scalar = (value) => value === null || typeof value === "boolean" ||
+  typeof value === "string" || Number.isFinite(value);
+export async function dispatchNativeForm(request) {
+  if (request.method !== "POST") return formError(405);
+  const url = new URL(request.url);
+  const id = forms.get(url.pathname);
+  const action = actions.get(id);
+  if (!action) return formError(404);
+  if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return formError(403);
+  const type = request.headers.get("content-type") ?? "";
+  if (!/^multipart\\/form-data\\s*;\\s*boundary=(?:"[\\w'+.()-]{1,70}"|[\\w'+.()-]{1,70})$/i.test(type) || !request.body) return formError(415);
+  const length = request.headers.get("content-length");
+  if (length !== null && !/^\\d+$/.test(length)) return formError(400);
+  if (length !== null && Number(length) > formLimit) return formError(413);
+  const reader = request.body.getReader();
+  const abort = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]);
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  let submitted;
+  try {
+    abort.throwIfAborted();
+    abort.addEventListener("abort", cancel, { once: true });
+    const bytes = new Uint8Array(formLimit);
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      abort.throwIfAborted();
+      if (done) break;
+      if (size + value.byteLength > formLimit) { cancel(); return formError(413); }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    if (length !== null && Number(length) !== size) return formError(400);
+    submitted = await new Response(bytes.subarray(0, size), { headers: { "content-type": type } }).formData();
+  } catch { return formError(abort.aborted ? 408 : 400); }
+  finally {
+    abort.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+  let reference;
+  let count = 0;
+  const metadata = new Map();
+  const fields = new FormData();
+  for (const [name, value] of submitted) {
+    if (++count > 128 || name.length > 256 || typeof value !== "string") return formError(400);
+    if (!name.startsWith("$ACTION_")) { fields.append(name, value); continue; }
+    if (metadata.has(name)) return formError(400);
+    metadata.set(name, value);
+    if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
+  }
+  if (!reference || !/^\\$ACTION_REF_[\\w-]{1,64}$/.test(reference) || metadata.get(reference) !== "" || metadata.size !== 4) return formError(400);
+  const key = metadata.get("$ACTION_KEY");
+  if (key !== "p" + url.pathname && !/^k\\d{1,10}$/.test(key ?? "")) return formError(400);
+  const prefix = "$ACTION_" + reference.slice(12) + ":";
+  let previous;
+  let state;
+  try {
+    const model = JSON.parse(metadata.get(prefix + "0"));
+    if (!model || Object.keys(model).length !== 2 || model.id !== id || model.bound !== "$@1") return formError(400);
+    const bound = JSON.parse(metadata.get(prefix + "1"));
+    if (!Array.isArray(bound) || bound.length !== 1 || !scalar(bound[0])) return formError(400);
+    previous = bound[0];
+    if (typeof previous === "string" && previous.startsWith("$")) {
+      if (!previous.startsWith("$$")) return formError(400);
+      previous = previous.slice(1);
+    }
+    const safeMetadata = new FormData();
+    safeMetadata.set(reference, "");
+    safeMetadata.set("$ACTION_KEY", key);
+    safeMetadata.set(prefix + "0", JSON.stringify({ id, bound: "$@1" }));
+    safeMetadata.set(prefix + "1", JSON.stringify(bound));
+    state = await decodeFormState(null, safeMetadata);
+    if (!state || state[2] !== id || state[3] !== 0) return formError(400);
+  } catch { return formError(400); }
+  try {
+    request.signal.throwIfAborted();
+    const result = await action(previous, fields);
+    if (!scalar(result)) return formError(500);
+    state[0] = result;
+    return state;
+  } catch { return formError(500); }
+}
+`
+    : ""
+}
+export async function dispatchFlightServerFunction(request) {
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+  if (request.headers.get("origin") !== new URL(request.url).origin) return new Response(null, { status: 403 });
+  const action = actions.get(request.headers.get("x-forge-flight-action"));
+  if (!action) return new Response(null, { status: 404 });
+  if (request.headers.get("content-type") !== "text/plain" || !request.body) return new Response(null, { status: 415 });
+  let args;
+  try {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let bytes = 0;
+    let body = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 16_384) {
+          void reader.cancel().catch(() => {});
+          return new Response(null, { status: 413 });
+        }
+        body += decoder.decode(value, { stream: true });
+      }
+      body += decoder.decode();
+    } finally { reader.releaseLock(); }
+    const model = JSON.parse(body);
+    if (!Array.isArray(model) || model.length > 32 || !model.every(value => value === null ||
+      typeof value === "boolean" || Number.isFinite(value) ||
+      (typeof value === "string" && (!value.startsWith("$") || value.startsWith("$$"))))) {
+      return new Response(null, { status: 400 });
+    }
+    args = await decodeReply(body);
+  } catch { return new Response(null, { status: 400 }); }
+  try {
+    request.signal.throwIfAborted();
+    const result = await action(...args);
+    const stream = renderToReadableStream(result, { signal: request.signal, onError: () => {} });
+    return new Response(stream, { headers: { "content-type": "text/x-component", "cache-control": "no-store" } });
+  } catch { return new Response(null, { status: 500, headers: { "cache-control": "no-store" } }); }
+}`;
+    }
+    if (id === publicRscId && tanstackRscDir && (graph === "rsc" || publicComposite)) {
+      const leaf = (name: string) => literal(resolve(tanstackRscDir, `${name}.js`));
+      return graph === "rsc"
+        ? `export { renderServerComponent } from ${leaf("renderServerComponent")};${
+            publicComposite
+              ? `
+      export { createCompositeComponent } from ${leaf("createCompositeComponent")};`
+              : ""
+          }`
+        : `export { CompositeComponent } from ${leaf("CompositeComponent")};`;
+    }
+    if (graph === "rsc" && id === runtimeId) {
+      return `${
+        publicRender
+          ? `import { AsyncLocalStorage } from "node:async_hooks";
+import { renderToReadableStream as encode } from "${parcel}/server.node";
+const renderSignal = new AsyncLocalStorage();
+export function runWithFlightSignal(signal, render) { return renderSignal.run(signal, render); }
+export function renderToReadableStream(node, options) {
+  const signal = renderSignal.getStore();
+  return encode(node, signal ? { ...options, signal } : options);
+}
+`
+          : `export { renderToReadableStream } from "${parcel}/server.node";`
+      }
+export { createTemporaryReferenceSet, decodeReply } from "${parcel}/server.node";
+const unsupported = () => { throw new Error("Forge Flight does not support RSC-side decoding or React server actions"); };
+export { unsupported as createFromReadableStream, unsupported as loadServerAction, unsupported as decodeAction, unsupported as decodeFormState };`;
+    }
+    if (graph === "browser" && id === browserId) return decoder(false);
+    if (graph === "ssr" && id === ssrId) return decoder(true);
+    if (graph === "browser" && id === hmrId) return "export function setupRscHmr() {}";
+    if (
+      (graph === "browser" && (id === adapterId || id === clientAdapterId)) ||
+      (graph === "ssr" && (id === adapterId || id === serverAdapterId))
+    ) {
+      return `import { rscSerializationAdapter } from "@tanstack/react-start/rsc/serialization/${graph === "browser" ? "client" : "server"}";
+export const pluginSerializationAdapters = rscSerializationAdapter();
+export const hasPluginAdapters = true;`;
+    }
+    throw new Error(`Unexpected Flight module ${id} in the ${graph} graph`);
+  }
+
+  function referenceSource(path: string): string | undefined {
+    return references.get(resolve(root, path));
+  }
+
+  function plugin(graph: FlightGraph): Bun.BunPlugin {
+    return {
+      name: `${namespace}-${graph}`,
+      setup(builder) {
+        if (graph !== "rsc" && loadServerReferences) {
+          builder.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
+            const exports = await loadServerReferences(path);
+            if (!exports) return;
+            const refs = new Map<string, string>();
+            const statements = [
+              `import { createServerReference } from "${parcel}/client.${graph === "browser" ? "browser" : "node"}";`,
+            ];
+            if (graph === "browser") statements.push(`import "${browserId}";`);
+            for (const [name, id] of exports) {
+              let binding = refs.get(id);
+              if (!binding) {
+                binding = `ref${refs.size}`;
+                refs.set(id, binding);
+                statements.push(
+                  `const ${binding} = createServerReference("forge:file", ${literal(id)});`,
+                );
+              }
+              statements.push(`export { ${binding} as ${name} };`);
+            }
+            return { contents: statements.join("\n"), loader: "js", resolveDir: root };
+          });
+        }
+        if (graph === "rsc")
+          builder.onResolve({ filter: /^forge-start:flight-functions$/ }, ({ path }) => ({
+            path,
+            namespace,
+          }));
+        if (tanstackRscDir && (graph === "rsc" || publicComposite)) {
+          builder.onResolve({ filter: /^@tanstack\/react-start\/rsc$/ }, ({ path }) => ({
+            path,
+            namespace,
+          }));
+        }
+        builder.onResolve(
+          {
+            filter:
+              /^(?:virtual:tanstack-(?:rsc-|start-plugin-adapters\/)|#tanstack-start-plugin-adapters$)/,
+          },
+          ({ path }) => {
+            if (virtualIds.has(path)) return { path, namespace };
+          },
+        );
+        if (graph === "rsc") {
+          builder.onResolve(
+            { filter: /.*/, namespace: "file" },
+            ({ path, importer, resolveDir }) => {
+              if (!importer) return;
+              let resolved: string;
+              try {
+                resolved = Bun.resolveSync(path, resolveDir || root);
+              } catch {
+                return;
+              }
+              if (references.has(resolved)) return { path: resolved, namespace };
+            },
+          );
+        }
+        builder.onLoad({ filter: /.*/, namespace }, ({ path }) => ({
+          contents: referenceSource(path) ?? source(graph, path),
+          resolveDir: root,
+          loader: "js",
+        }));
+      },
+    };
+  }
+
+  return { source, referenceSource, plugin };
+}

@@ -1,11 +1,18 @@
 const abi = "FORGE_START_COMPILER 1";
 
-export async function lowerRustStartFunctions(executable: string, file: string, source: string) {
+export type StartFramework = "react" | "vue" | "solid";
+
+export async function lowerRustStartFunctions(
+  executable: string,
+  file: string,
+  source: string,
+  framework: StartFramework = "react",
+) {
   if (Buffer.byteLength(source) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["lower-many-v1", file.endsWith(".tsx") ? "tsx" : "ts", file],
+    ["lower-many-v1", file.endsWith(".tsx") ? "tsx" : "ts", file, "--framework", framework],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code !== 0) throw new Error(`Forge Rust compiler could not lower ${file} (exit ${code})`);
@@ -69,12 +76,13 @@ export async function lowerRustStartFunction(
   file: string,
   id: string,
   source: string,
+  framework: StartFramework = "react",
 ) {
   if (Buffer.byteLength(source) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["lower-v1", file.endsWith(".tsx") ? "tsx" : "ts", id, file],
+    ["lower-v1", file.endsWith(".tsx") ? "tsx" : "ts", id, file, "--framework", framework],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code !== 0)
@@ -181,7 +189,7 @@ export async function invokeRustStartCompiler(
   }
 }
 
-export async function createRustStartAnalyzer(executable: string) {
+export async function createRustStartAnalyzer(executable: string, framework?: StartFramework) {
   const probe = await invokeRustStartCompiler(executable, ["--abi"], { maxStdoutBytes: 4096 });
   if (probe.code !== 0 || probe.output !== `${abi}\n`) {
     throw new Error(`Incompatible Forge Rust compiler ABI: ${executable}`);
@@ -192,7 +200,7 @@ export async function createRustStartAnalyzer(executable: string) {
     if (bytes > 4_194_304) throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
     const { output, code } = await invokeRustStartCompiler(
       executable,
-      [/\.[jt]sx$/.test(file) ? "tsx" : "ts"],
+      [/\.[jt]sx$/.test(file) ? "tsx" : "ts", ...(framework ? ["--framework", framework] : [])],
       {
         input: source,
         maxStdoutBytes: 96 * 1024 * 1024,

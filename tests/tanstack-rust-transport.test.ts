@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import {
   createRustStartAnalyzer,
   invokeRustStartCompiler,
+  lowerRustStartFunction,
   lowerRustStartFunctions,
 } from "../src/plugins/tanstack-start-rust.ts";
 
@@ -15,39 +16,51 @@ function expectTerminated(child: unknown) {
   ).toBe(true);
 }
 
-test("reads byte-framed multiple providers and invokes the lower-many command", async () => {
-  const file = "src/actions/café.functions.tsx";
-  const entries = ["first", "second"].map((binding) => ({
-    binding,
-    id: Buffer.from(`${file}\0${binding}`).toString("base64url"),
-    exportName: binding,
-    code: `export const ${binding} = "café";`,
-  }));
-  const browser = "browser café";
-  const ssr = "ssr café";
-  const frame = `FORGE_START_LOWER_MANY 1\n${Buffer.byteLength(browser)} ${Buffer.byteLength(ssr)} ${entries.length}\n${browser}${ssr}${entries
-    .map((entry) => {
-      const fields = [entry.binding, entry.id, entry.exportName, entry.code];
-      return `${fields.map((field) => Buffer.byteLength(field)).join(" ")}\n${fields.join("")}`;
-    })
-    .join("")}`;
-  const realSpawn = Bun.spawn;
-  const spawn = spyOn(Bun, "spawn").mockImplementation(() =>
-    realSpawn([process.execPath, "-e", `process.stdout.write(${JSON.stringify(frame)})`], {
-      stdout: "pipe",
-    }),
-  );
-  try {
-    expect(await lowerRustStartFunctions("fixture-compiler", file, "source café")).toEqual({
-      browser,
-      ssr,
-      providers: entries,
-    });
-    expect(spawn.mock.calls[0]?.[0]).toEqual(["fixture-compiler", "lower-many-v1", "tsx", file]);
-  } finally {
-    spawn.mockRestore();
-  }
-});
+test.each(["react", "vue", "solid"] as const)(
+  "reads the unchanged lower-many frame for %s",
+  async (framework) => {
+    const file = "src/actions/café.functions.tsx";
+    const entries = ["first", "second"].map((binding) => ({
+      binding,
+      id: Buffer.from(`${file}\0${binding}`).toString("base64url"),
+      exportName: binding,
+      code: `export const ${binding} = "café";`,
+    }));
+    const browser = "browser café";
+    const ssr = "ssr café";
+    const frame = `FORGE_START_LOWER_MANY 1\n${Buffer.byteLength(browser)} ${Buffer.byteLength(ssr)} ${entries.length}\n${browser}${ssr}${entries
+      .map((entry) => {
+        const fields = [entry.binding, entry.id, entry.exportName, entry.code];
+        return `${fields.map((field) => Buffer.byteLength(field)).join(" ")}\n${fields.join("")}`;
+      })
+      .join("")}`;
+    const realSpawn = Bun.spawn;
+    const spawn = spyOn(Bun, "spawn").mockImplementation(() =>
+      realSpawn([process.execPath, "-e", `process.stdout.write(${JSON.stringify(frame)})`], {
+        stdout: "pipe",
+      }),
+    );
+    try {
+      expect(
+        await lowerRustStartFunctions("fixture-compiler", file, "source café", framework),
+      ).toEqual({
+        browser,
+        ssr,
+        providers: entries,
+      });
+      expect(spawn.mock.calls[0]?.[0]).toEqual([
+        "fixture-compiler",
+        "lower-many-v1",
+        "tsx",
+        file,
+        "--framework",
+        framework,
+      ]);
+    } finally {
+      spawn.mockRestore();
+    }
+  },
+);
 
 test("rejects malformed, duplicate, and incorrectly identified provider frames", async () => {
   const file = "src/actions/example.functions.ts";
@@ -198,6 +211,38 @@ test("keeps the existing ABI probe and analyzer command and output format", asyn
       ["fixture-compiler", "tsx"],
       ["fixture-compiler", "ts"],
       ["fixture-compiler", "--abi"],
+    ]);
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
+test("passes the framework to analysis and legacy lowering without changing their frames", async () => {
+  const file = "src/action.tsx";
+  const realSpawn = Bun.spawn;
+  const response = (frame: string) =>
+    realSpawn([process.execPath, "-e", `process.stdout.write(${JSON.stringify(frame)})`], {
+      stdout: "pipe",
+    });
+  const spawn = spyOn(Bun, "spawn")
+    .mockImplementationOnce(() => response("FORGE_START_COMPILER 1\n"))
+    .mockImplementationOnce(() => response("FORGE_START_COMPILER 1\nOK 0\n"))
+    .mockImplementationOnce(() => response("FORGE_START_LOWER 1\n1 1 1 1\nbsep"));
+  try {
+    const analyze = await createRustStartAnalyzer("fixture-compiler", "vue");
+    expect(await analyze(file, "source")).toEqual([]);
+    expect(await lowerRustStartFunction("fixture-compiler", file, "id", "source", "solid")).toEqual(
+      {
+        browser: "b",
+        ssr: "s",
+        exportName: "e",
+        provider: "p",
+      },
+    );
+    expect(spawn.mock.calls.map(([args]) => args)).toEqual([
+      ["fixture-compiler", "--abi"],
+      ["fixture-compiler", "tsx", "--framework", "vue"],
+      ["fixture-compiler", "lower-v1", "tsx", "id", file, "--framework", "solid"],
     ]);
   } finally {
     spawn.mockRestore();

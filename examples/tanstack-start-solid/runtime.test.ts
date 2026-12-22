@@ -8,7 +8,9 @@ import { detectFrameworks } from "../../src/frameworks/detection.ts";
 
 const babelCoreModule: string = "@babel/core";
 const solidPresetModule: string = "babel-preset-solid";
-const { transformSync }: { transformSync: (source: string, options: object) => { code?: string | null } | null } =
+const {
+  transformSync,
+}: { transformSync: (source: string, options: object) => { code?: string | null } | null } =
   await import(babelCoreModule);
 const { default: solid }: { default: unknown } = await import(solidPresetModule);
 
@@ -17,7 +19,10 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
   try {
     expect(await tanstackStartPlugin.detect?.({ root: import.meta.dir })).toBe(true);
     expect(await detectFrameworks(import.meta.dir)).toContain("tanstack-start");
-    const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({ root: import.meta.dir, outdir });
+    const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({
+      root: import.meta.dir,
+      outdir,
+    });
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
@@ -53,7 +58,7 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
 }, 10_000);
 
 test("compiles Solid JSX separately for server and browser", () => {
-  const source = 'export const App = () => <h1>Solid Start production SSR</h1>;';
+  const source = "export const App = () => <h1>Solid Start production SSR</h1>;";
   const compile = (generate: "ssr" | "dom") =>
     transformSync(source, {
       filename: "app.jsx",
@@ -100,39 +105,47 @@ test("builds and renders with the official Solid Start production server", async
         target: browser ? "browser" : "bun",
         conditions: ["solid", browser ? "browser" : "node"],
         define,
-        plugins: [{
-          name: "solid-start-fixture",
-          setup(builder) {
-            builder.onResolve({ filter: /^#tanstack-router-entry$/ }, () => ({
-              path: join(import.meta.dir, "src/router.jsx"),
-            }));
-            builder.onResolve({ filter: /^(#tanstack-start-|tanstack-start-manifest:)/ }, ({ path }) => {
-              if (!(path in modules)) throw new Error(`Unexpected virtual module: ${path}`);
-              return { path, namespace: "fixture" };
-            });
-            builder.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
-              contents: modules[path]!,
-              loader: "js",
-            }));
-            builder.onLoad({ filter: /[/\\]solid-js[/\\](?:web[/\\])?dist[/\\](?:server|solid|web)\.js$/ }, ({ path }) => {
-              resolved.push(path.replaceAll("\\", "/"));
-              return undefined;
-            });
-            builder.onLoad({ filter: /\.jsx$/ }, async ({ path }) => {
-              compiled.push(path.replaceAll("\\", "/"));
-              return {
-                contents: transformSync(await Bun.file(path).text(), {
-                  filename: path,
-                  configFile: false,
-                  babelrc: false,
-                  presets: [[solid, { generate: browser ? "dom" : "ssr", hydratable: true }]],
-                })!.code!,
+        plugins: [
+          {
+            name: "solid-start-fixture",
+            setup(builder) {
+              builder.onResolve({ filter: /^#tanstack-router-entry$/ }, () => ({
+                path: join(import.meta.dir, "src/router.jsx"),
+              }));
+              builder.onResolve(
+                { filter: /^(#tanstack-start-|tanstack-start-manifest:)/ },
+                ({ path }) => {
+                  if (!(path in modules)) throw new Error(`Unexpected virtual module: ${path}`);
+                  return { path, namespace: "fixture" };
+                },
+              );
+              builder.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
+                contents: modules[path]!,
                 loader: "js",
-                resolveDir: dirname(path),
-              };
-            });
+              }));
+              builder.onLoad(
+                { filter: /[/\\]solid-js[/\\](?:web[/\\])?dist[/\\](?:server|solid|web)\.js$/ },
+                ({ path }) => {
+                  resolved.push(path.replaceAll("\\", "/"));
+                  return undefined;
+                },
+              );
+              builder.onLoad({ filter: /\.jsx$/ }, async ({ path }) => {
+                compiled.push(path.replaceAll("\\", "/"));
+                return {
+                  contents: transformSync(await Bun.file(path).text(), {
+                    filename: path,
+                    configFile: false,
+                    babelrc: false,
+                    presets: [[solid, { generate: browser ? "dom" : "ssr", hydratable: true }]],
+                  })!.code!,
+                  loader: "js",
+                  resolveDir: dirname(path),
+                };
+              });
+            },
           },
-        }],
+        ],
       });
       expect(result.logs).toEqual([]);
       expect(result.success).toBe(true);
@@ -140,16 +153,26 @@ test("builds and renders with the official Solid Start production server", async
     };
 
     const client = await build(true);
-    expect(client.result.outputs.map((output) => output.path.split(/[\\/]/).at(-1))).toEqual(["client.js"]);
+    expect(client.result.outputs.map((output) => output.path.split(/[\\/]/).at(-1))).toEqual([
+      "client.js",
+    ]);
     expect(client.resolved.some((path) => path.endsWith("/solid-js/dist/solid.js"))).toBe(true);
     expect(client.resolved.some((path) => path.endsWith("/solid-js/dist/server.js"))).toBe(false);
     expect(client.resolved.some((path) => path.endsWith("/solid-js/web/dist/web.js"))).toBe(true);
-    expect(client.resolved.some((path) => path.endsWith("/solid-js/web/dist/server.js"))).toBe(false);
+    expect(client.resolved.some((path) => path.endsWith("/solid-js/web/dist/server.js"))).toBe(
+      false,
+    );
     const server = await build(false);
-    expect(server.compiled.some((path) => path.includes("/solid-router/dist/source/") && path.endsWith(".jsx"))).toBe(true);
+    expect(
+      server.compiled.some(
+        (path) => path.includes("/solid-router/dist/source/") && path.endsWith(".jsx"),
+      ),
+    ).toBe(true);
     expect(server.resolved.some((path) => path.endsWith("/solid-js/dist/server.js"))).toBe(true);
     expect(server.resolved.some((path) => path.endsWith("/solid-js/dist/solid.js"))).toBe(false);
-    expect(server.resolved.some((path) => path.endsWith("/solid-js/web/dist/server.js"))).toBe(true);
+    expect(server.resolved.some((path) => path.endsWith("/solid-js/web/dist/server.js"))).toBe(
+      true,
+    );
     expect(server.resolved.some((path) => path.endsWith("/solid-js/web/dist/web.js"))).toBe(false);
     const { default: handler } = await import(pathToFileURL(server.result.outputs[0]!.path).href);
     const response = await handler.fetch(new Request("http://localhost/"));
@@ -166,9 +189,15 @@ test("builds and renders with the official Solid Start production server", async
 test("Forge supplies Solid defaults and compiles TSX", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-defaults-"));
   try {
-    await Bun.write(join(root, "package.json"), '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}');
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}',
+    );
     const router = await Bun.file(join(import.meta.dir, "src/router.jsx")).text();
-    await Bun.write(join(root, "src/router.tsx"), router.replace("function Home()", "function Home(): JSX.Element"));
+    await Bun.write(
+      join(root, "src/router.tsx"),
+      router.replace("function Home()", "function Home(): JSX.Element"),
+    );
     const { serverEntry, clientUrl } = await buildTanStackStart({ root, outdir: "dist" });
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
@@ -189,7 +218,9 @@ test("Forge supplies Solid defaults and compiles TSX", async () => {
     } finally {
       await listening.stop(true);
     }
-    await expect(buildTanStackStart({ root, outdir: "dist", reactCompiler: true })).rejects.toThrow(/Solid.*React/);
+    await expect(buildTanStackStart({ root, outdir: "dist", reactCompiler: true })).rejects.toThrow(
+      /Solid.*React/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -198,25 +229,39 @@ test("Forge supplies Solid defaults and compiles TSX", async () => {
 test("Forge links Solid file routes and checks the configured router target", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-routes-"));
   try {
-    await Bun.write(join(root, "package.json"), '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}');
-    await Bun.write(join(root, "src/router.ts"), `
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `
       import { createRouter } from "@tanstack/solid-router";
       import { routeTree } from "virtual:tanstack-route-tree";
       export function getRouter() { return createRouter({ routeTree }); }
-    `);
-    await Bun.write(join(root, "src/routes/__root.tsx"), `
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      `
       import { createRootRoute, Outlet, Scripts } from "@tanstack/solid-router";
       import { HydrationScript } from "solid-js/web";
       export const Route = createRootRoute({ component: () => <html><head><HydrationScript /></head><body><Outlet /><Scripts /></body></html> });
-    `);
-    await Bun.write(join(root, "src/routes/index.tsx"), `
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      `
       import { createFileRoute } from "@tanstack/solid-router";
       export const Route = createFileRoute("/")({ component: () => <h1>Solid file route</h1> });
-    `);
+    `,
+    );
     const options = { root, outdir: "dist" };
     const { serverEntry } = await buildTanStackStart(options);
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
-    expect(await (await handler.fetch(new Request("http://localhost/"))).text()).toContain("Solid file route");
+    expect(await (await handler.fetch(new Request("http://localhost/"))).text()).toContain(
+      "Solid file route",
+    );
     await Bun.write(join(root, "tsr.config.json"), '{"target":"react"}');
     await expect(buildTanStackStart(options)).rejects.toThrow(/target.*react.*solid/i);
   } finally {
@@ -224,20 +269,158 @@ test("Forge links Solid file routes and checks the configured router target", as
   }
 }, 10_000);
 
+test.each(["explicit", "automatic"] as const)(
+  "dispatches %s Solid actions and file handlers without shipping private code",
+  async (mode) => {
+    const root = await mkdtemp(join(import.meta.dir, ".forge-rpc-"));
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    try {
+      await Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}',
+      );
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `
+      import { createRouter } from "@tanstack/solid-router";
+      import { routeTree } from "virtual:tanstack-route-tree";
+      export const getRouter = () => createRouter({ routeTree });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        `
+      import { createRootRoute, Outlet, Scripts } from "@tanstack/solid-router";
+      import { HydrationScript } from "solid-js/web";
+      export const Route = createRootRoute({ component: () => <html><head><HydrationScript /></head><body><Outlet /><Scripts /></body></html> });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/private.server.ts"),
+        `
+      export { renderToString } from "solid-js/web";
+      export const marker = "solid-handler-private:";
+    `,
+      );
+      await Bun.write(
+        join(root, "src/actions.tsx"),
+        `
+      import { createMiddleware, createServerFn } from "@tanstack/solid-start";
+      import { renderToString } from "./private.server";
+      const client = createMiddleware({ type: "function" }).client(({ next }) =>
+        next({ sendContext: { label: typeof window === "undefined" ? "ssr" : "chrome" } }));
+      export const action = createServerFn({ method: "POST" }).middleware([client]).handler(({ context }) =>
+        context.label + (renderToString(() => <i>solid-provider-private</i>).includes("<i") ? ":server" : ":wrong"));
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `
+      import { createFileRoute } from "@tanstack/solid-router";
+      import { createSignal, onMount } from "solid-js";
+      import { action } from "../actions";
+      import { marker } from "../private.server";
+      export const Route = createFileRoute("/")({
+        loader: () => action(),
+        server: { handlers: { POST: async ({ request }) => new Response(marker + await request.text(), { status: 201 }) } },
+        component: Page,
+      });
+      function Page() {
+        const data = Route.useLoaderData();
+        const [ready, setReady] = createSignal(false);
+        const [value, setValue] = createSignal(data());
+        onMount(() => setReady(true));
+        return <><strong>Solid label</strong><button id="rpc" data-ready={ready()} onClick={async () => setValue(await action())}>Call</button><output>{value()}</output></>;
+      }
+    `,
+      );
+      const result = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        ...(mode === "explicit" && { serverFunctionModules: ["src/actions.tsx"] }),
+      });
+      const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+      const calls: string[] = [];
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname.startsWith("/_serverFn/")) calls.push(request.method);
+          return handler.fetch(request);
+        },
+      });
+      const page = await fetch(server.url);
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      expect(html).toContain("ssr:server");
+      expect(html).toMatch(/<strong\b[^>]*>Solid label<\/strong>/);
+      expect(calls).toEqual([]);
+      const api = await fetch(server.url, { method: "POST", body: "body" });
+      expect(api.status).toBe(201);
+      expect(await api.text()).toBe("solid-handler-private:body");
+      await using browser = new Bun.WebView({ backend: "chrome" });
+      await browser.navigate(server.url.href);
+      const waitFor = async (expression: string, expected: string) => {
+        const deadline = AbortSignal.timeout(5_000);
+        let actual: unknown;
+        do {
+          actual = await browser.evaluate(expression);
+          if (actual === expected) break;
+          await Bun.sleep(25);
+        } while (!deadline.aborted);
+        expect(actual).toBe(expected);
+      };
+      await waitFor('document.querySelector("#rpc")?.dataset.ready', "true");
+      await browser.click("#rpc");
+      await waitFor('document.querySelector("output")?.textContent', "chrome:server");
+      expect(calls).toEqual(["POST"]);
+      expect(await Bun.file(result.serverEntry).text()).toContain("solid-provider-private");
+      for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public"))) {
+        const source = await Bun.file(join(root, "dist/public", asset)).text();
+        expect(source).not.toContain("solid-provider-private");
+        expect(source).not.toContain("solid-handler-private");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);
+
 test("Forge CLI builds and starts Solid Start", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-cli-"));
   try {
-    await Bun.write(join(root, "package.json"), '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}');
-    await Bun.write(join(root, "src/router.jsx"), await Bun.file(join(import.meta.dir, "src/router.jsx")).text());
-    await Bun.write(join(root, "forge.config.ts"), `
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","dependencies":{"@tanstack/solid-start":"1.170.1"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.jsx"),
+      await Bun.file(join(import.meta.dir, "src/router.jsx")).text(),
+    );
+    await Bun.write(
+      join(root, "forge.config.ts"),
+      `
       import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../../src/plugins/tanstack-start.ts"))};
       export default { plugins: [tanstackStartPlugin], server: { port: 0 } };
-    `);
+    `,
+    );
     const cli = join(import.meta.dir, "../../bin/forge.ts");
-    const build = Bun.spawn([process.execPath, "--no-install", "--no-env-file", cli, "build"], { cwd: root, stderr: "pipe" });
+    const build = Bun.spawn([process.execPath, "--no-install", "--no-env-file", cli, "build"], {
+      cwd: root,
+      stderr: "pipe",
+    });
     const errors = await new Response(build.stderr).text();
     expect({ exit: await build.exited, errors }).toEqual({ exit: 0, errors: "" });
-    const start = Bun.spawn([process.execPath, "--no-install", "--no-env-file", cli, "start"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const start = Bun.spawn([process.execPath, "--no-install", "--no-env-file", cli, "start"], {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const reader = start.stdout.getReader();
     try {
       const { value } = await reader.read();

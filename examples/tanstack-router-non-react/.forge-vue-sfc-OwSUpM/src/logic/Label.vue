@@ -1,0 +1,1 @@
+<template>SFC count:</template>

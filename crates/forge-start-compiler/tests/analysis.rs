@@ -1,12 +1,87 @@
 use forge_start_compiler::{
-    BrowserCallerError, ServerFunctionCall, ServerFunctionLoweringError, ServerFunctionMethod,
-    SourceSpan, Syntax, UnsupportedServerFunction, analyze_server_functions, lower_browser_caller,
-    lower_many_server_functions, lower_many_server_functions_for_file, lower_server_provider,
-    lower_ssr_caller,
+    BrowserCallerError, Framework, ServerFunctionCall, ServerFunctionLoweringError,
+    ServerFunctionMethod, SourceSpan, Syntax, UnsupportedServerFunction, analyze_server_functions,
+    analyze_server_functions_for_framework, lower_browser_caller, lower_many_server_functions,
+    lower_many_server_functions_for_file, lower_many_server_functions_for_file_for_framework,
+    lower_many_server_functions_for_framework, lower_server_provider, lower_ssr_caller,
 };
 
 fn slice(source: &str, span: SourceSpan) -> &str {
     &source[span.start as usize..span.end as usize]
+}
+
+#[test]
+fn framework_selection_matches_resolved_import_origins() {
+    let source = r"
+        import { createServerFn as react } from '@tanstack/react-start';
+        import { createServerFn as vue } from '@tanstack/vue-start';
+        import * as solid from '@tanstack/solid-start';
+        import { type createServerFn as typeOnly } from '@tanstack/vue-start';
+        import { createServerFn as other } from 'local';
+        react(); vue(); solid['createServerFn'](); typeOnly(); other();
+        function shadow(vue: () => void, solid: any) { vue(); solid.createServerFn(); }
+    ";
+    for (framework, binding) in [
+        (Framework::React, "react"),
+        (Framework::Vue, "vue"),
+        (Framework::Solid, "solid"),
+    ] {
+        let analysis =
+            analyze_server_functions_for_framework(source, Syntax::Ts, framework).unwrap();
+        assert_eq!(analysis.calls.len(), 1);
+        assert_eq!(analysis.calls[0].local_name, binding);
+    }
+}
+
+#[test]
+fn multi_action_lowering_uses_only_the_selected_package() {
+    let filename = "src/actions.ts";
+    let ids = [("first", "path_first"), ("second", "path_second")];
+    for (framework, name) in [(Framework::Vue, "vue"), (Framework::Solid, "solid")] {
+        let start = format!("@tanstack/{name}-start");
+        let source = format!(
+            "import {{ createServerFn as make }} from '{start}';
+             export const first = make().handler(() => 'private');
+             export const second = make().handler(() => 2);"
+        );
+        let lowered = lower_many_server_functions_for_framework(
+            &source,
+            Syntax::Ts,
+            &ids,
+            filename,
+            framework,
+        )
+        .unwrap();
+        assert!(lowered.browser.contains(&format!("{start}/client-rpc")));
+        assert!(lowered.ssr.contains(&format!("{start}/ssr-rpc")));
+        assert!(!lowered.browser.contains("private"));
+        assert!(!lowered.ssr.contains("private"));
+        assert_eq!(lowered.providers.len(), 2);
+        for (entry, (binding, id)) in lowered.providers.iter().zip(ids) {
+            assert_eq!(entry.binding, binding);
+            assert_eq!(entry.id, id);
+            assert!(entry.provider.code.contains(&format!("{start}/server-rpc")));
+        }
+        let derived = lower_many_server_functions_for_file_for_framework(
+            &source,
+            Syntax::Ts,
+            filename,
+            framework,
+        )
+        .unwrap();
+        assert_ne!(derived.providers[0].id, derived.providers[1].id);
+        let mixed = source.replace("export const second = make()", "import { createServerFn as wrong } from '@tanstack/react-start'; export const second = wrong()");
+        assert_eq!(
+            lower_many_server_functions_for_framework(
+                &mixed,
+                Syntax::Ts,
+                &ids,
+                filename,
+                framework
+            ),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+    }
 }
 
 #[test]
@@ -213,7 +288,7 @@ fn server_targets_compose_server_middleware_with_validators() {
             ".validator(normalize)",
             ".validator(normalize).validator(normalize)",
         ),
-        source.replace("}).server", "}).client(() => {}).server"),
+        source.replace("}).server", "}).client(normalize).server"),
         source.replace(".middleware([guard])", ".middleware([other])"),
     ] {
         assert_eq!(
@@ -267,11 +342,11 @@ fn server_targets_compose_ordered_server_only_middleware() {
         ),
         source.replace(
             "}).server(async ({ context, next })",
-            "}).middleware([first]).server(async ({ context, next })",
+            "}).middleware([second]).server(async ({ context, next })",
         ),
         source.replace(
             "}).server(async ({ context, next })",
-            "}).client(() => {}).server(async ({ context, next })",
+            "}).client(() => {}).client(() => {}).server(async ({ context, next })",
         ),
     ] {
         assert_eq!(
@@ -293,7 +368,7 @@ fn server_targets_compose_ordered_server_only_middleware() {
 }
 
 #[test]
-fn server_targets_accept_only_binding_checked_server_only_middleware() {
+fn server_targets_accept_only_binding_checked_function_middleware() {
     let import = "import { createServerFn as make, createMiddleware as middleware } from '@tanstack/react-start';";
     let declaration = "const guard = middleware({ type: 'function' }).server(async ({ next }) => next({ context: { marker: 'private-middleware' } }));";
     let action = "export const lookup = make().middleware([guard]).handler(({ context }) => context.marker);";
@@ -312,7 +387,6 @@ fn server_targets_accept_only_binding_checked_server_only_middleware() {
     analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
 
     for rejected in [
-        source.replace("}).server", "}).client(() => {}).server"),
         source.replace("}).server", "}).middleware([]).server"),
         source.replace(".middleware([guard])", ".middleware([other])"),
         source.replace(".middleware([guard])", ".middleware([...guard])"),
@@ -326,6 +400,406 @@ fn server_targets_accept_only_binding_checked_server_only_middleware() {
         ),
         source.replace("const guard =", "let guard ="),
         source.replace("const guard =", "export const guard ="),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "lookup".into()),
+            Err(BrowserCallerError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_ssr_caller(&rejected, Syntax::Ts, "lookup"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+        assert_eq!(
+            lower_server_provider(&rejected, Syntax::Ts, "lookup", "src/lookup.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn multi_action_projects_shared_static_middleware() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const leaf = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-marker' } }));
+        const branch = middleware({ type: 'function' }).middleware([leaf]).server(({ next }) => next({ context: { secret: 'private-branch' } }));
+        const serverOnly = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-only' } }));
+        export const first = make().middleware([branch, leaf]).handler(() => 'private-first');
+        export const plain = make({ method: 'POST' }).handler(() => 'private-plain');
+        export const second = make().middleware([leaf, branch]).handler(() => 'private-second');
+        export const last = make().middleware([serverOnly]).handler(() => 'private-last');
+    ";
+    let ids = [
+        ("last", "id_last"),
+        ("second", "id_second"),
+        ("plain", "id_plain"),
+        ("first", "id_first"),
+    ];
+    let lowered = lower_many_server_functions(source, Syntax::Ts, &ids, "src/actions.ts").unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert_eq!(caller.matches("const leaf =").count(), 1);
+        assert_eq!(caller.matches("const branch =").count(), 1);
+        assert!(caller.contains(".middleware([branch, leaf]).handler("));
+        assert!(caller.contains(".middleware([leaf, branch]).handler("));
+        assert!(!caller.contains("private-"));
+        assert!(!caller.contains("serverOnly"));
+        let offsets =
+            ["id_first", "id_plain", "id_second", "id_last"].map(|id| caller.find(id).unwrap());
+        assert!(offsets.is_sorted());
+        analyze_server_functions(caller, Syntax::Ts).unwrap();
+    }
+    assert_eq!(
+        lowered
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        ["id_first", "id_plain", "id_second", "id_last"]
+    );
+    for (provider, binding) in lowered
+        .providers
+        .iter()
+        .zip(["first", "plain", "second", "last"])
+    {
+        let code = &provider.provider.code;
+        assert!(code.contains(&format!("private-{binding}")));
+        assert_eq!(
+            code.contains("private-branch"),
+            matches!(binding, "first" | "second")
+        );
+        assert_eq!(code.contains("private-only"), binding == "last");
+        for sibling in ["first", "plain", "second", "last"]
+            .into_iter()
+            .filter(|name| *name != binding)
+        {
+            assert!(!code.contains(&format!("private-{sibling}")));
+        }
+    }
+
+    let file = "src/actions.ts";
+    let plain = r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        export const first = make().handler(() => 1);
+        export const plain = make({ method: 'POST' }).handler(() => 2);
+        export const second = make().handler(() => 3);
+        export const last = make().handler(() => 4);
+    ";
+    let baseline = lower_many_server_functions_for_file(plain, Syntax::Ts, file).unwrap();
+    for (framework, name) in [
+        (Framework::React, "react"),
+        (Framework::Vue, "vue"),
+        (Framework::Solid, "solid"),
+    ] {
+        let package = format!("@tanstack/{name}-start");
+        let targeted = source.replace("@tanstack/react-start", &package);
+        let lowered = lower_many_server_functions_for_file_for_framework(
+            &targeted,
+            Syntax::Ts,
+            file,
+            framework,
+        )
+        .unwrap();
+        assert!(lowered.browser.contains(&format!("{package}/client-rpc")));
+        assert!(lowered.ssr.contains(&format!("{package}/ssr-rpc")));
+        for (provider, baseline) in lowered.providers.iter().zip(&baseline.providers) {
+            assert_eq!(provider.id, baseline.id);
+            assert!(
+                provider
+                    .provider
+                    .code
+                    .contains(&format!("{package}/server-rpc"))
+            );
+        }
+        if framework != Framework::React {
+            assert_eq!(
+                lower_many_server_functions_for_file(&targeted, Syntax::Ts, file),
+                Err(ServerFunctionLoweringError::UnsupportedModule)
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_action_rejects_opaque_middleware_graphs() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        import { privateValue } from './value.server';
+        const leaf = middleware({ type: 'function' }).client(({ next }) => next());
+        const branch = middleware({ type: 'function' }).middleware([leaf]);
+        export const first = make().middleware([branch]).handler(() => privateValue());
+        export const second = make().middleware([leaf]).handler(() => 2);
+        export const plain = make().handler(() => 3);
+    ";
+    assert!(lower_many_server_functions_for_file(source, Syntax::Ts, "src/actions.ts").is_ok());
+    for rejected in [
+        source.replace("[branch]", "[...branch]"),
+        source.replace("[branch]", "[branch, branch]"),
+        source.replace("[branch]", "[leaf]"),
+        source.replace("[branch]", "[opaque()]"),
+        source.replace("middleware([leaf]);", "middleware([branch]);"),
+        source.replace("next()", "next({ sendContext: { privateValue } })"),
+        source.replace("next()", "next({ sendContext: { first } })"),
+        source.replace("next()", "next({ sendContext: { leaf } })"),
+        source.replace("next()", "eval('leaf')"),
+        source.replace("() => 2", "() => leaf"),
+        source.replace("() => 3", "() => middleware"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&rejected, Syntax::Ts, "src/actions.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn server_targets_project_proven_runtime_middleware_choices() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const before = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { before: true } }));
+        const left = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { left: true } }));
+        const right = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-right' } }));
+        const group = middleware({ type: 'function' }).middleware([before, globalThis.pickLeft ? left : right]);
+        export const lookup = make().middleware([globalThis.pickGroup ? group : left]).handler(() => 'private-handler');
+    ";
+    let browser = lower_browser_caller(source, Syntax::Ts, "lookup-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "lookup-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "lookup-id", "action.ts").unwrap();
+    for code in [&browser, &ssr, &provider.code] {
+        assert!(code.contains(".middleware([before, globalThis.pickLeft ? left : right])"));
+        assert!(code.contains(".middleware([globalThis.pickGroup ? group : left]).handler("));
+    }
+    for caller in [&browser, &ssr] {
+        assert!(caller.contains("left: true"));
+        assert!(!caller.contains("private-"));
+    }
+    assert!(provider.code.contains("private-right"));
+
+    for unsupported in [
+        source.replace("left : right", "left : unknown()"),
+        source.replace("globalThis.pickLeft", "choose(left)"),
+        source.replace("globalThis.pickLeft", "choose()"),
+        source.replace(
+            "before, globalThis.pickLeft ? left : right",
+            "left, globalThis.pickLeft ? left : right",
+        ),
+    ] {
+        assert!(lower_browser_caller(&unsupported, Syntax::Ts, "lookup-id".into()).is_err());
+    }
+}
+
+#[test]
+fn multi_action_projects_proven_runtime_middleware_choices() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const before = middleware({ type: 'function' }).client(({ next }) => next());
+        const left = middleware({ type: 'function' }).client(({ next }) => next());
+        const right = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-right' } }));
+        const group = middleware({ type: 'function' }).middleware([before, globalThis.pickLeft ? left : right]);
+        export const first = make().middleware([globalThis.pickGroup ? group : left, right]).handler(() => 'private-first');
+        export const second = make().middleware([right, group]).handler(() => 'private-second');
+    ";
+    let file = "action.ts";
+    let baseline = lower_many_server_functions_for_file(
+        &source
+            .replace("globalThis.pickLeft ? left : right", "left")
+            .replace("globalThis.pickGroup ? group : left", "group"),
+        Syntax::Ts,
+        file,
+    )
+    .unwrap();
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, file).unwrap();
+    assert_eq!(lowered.providers.len(), baseline.providers.len());
+    for (provider, baseline) in lowered.providers.iter().zip(&baseline.providers) {
+        assert_eq!(provider.binding, baseline.binding);
+        assert_eq!(provider.id, baseline.id);
+        assert!(provider.provider.code.contains("private-right"));
+        assert!(
+            provider
+                .provider
+                .code
+                .contains(&format!("private-{}", provider.binding))
+        );
+    }
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert_eq!(caller.matches("const group =").count(), 1);
+        assert!(caller.contains(".middleware([before, globalThis.pickLeft ? left : right])"));
+        for (binding, middleware, provider) in [
+            (
+                "first",
+                "globalThis.pickGroup ? group : left, right",
+                &lowered.providers[0],
+            ),
+            ("second", "right, group", &lowered.providers[1]),
+        ] {
+            assert!(caller.contains(&format!(
+                "export const {binding} = make().middleware([{middleware}]).handler(__forgeCallerRpc(\"{}\"));",
+                provider.id
+            )));
+        }
+        assert!(!caller.contains("private-"));
+    }
+    for unsupported in [
+        source.replace("left : right", "left : unknown()"),
+        source.replace("globalThis.pickLeft", "choose(left)"),
+        source.replace("[before, globalThis.pickLeft", "[left, globalThis.pickLeft"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&unsupported, Syntax::Ts, file),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
+fn multi_action_keeps_opaque_predicates_only_in_providers() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        import { choose } from './choice.server';
+        const left = middleware({ type: 'function' }).server(({ next }) => next());
+        const right = middleware({ type: 'function' }).server(({ next }) => next());
+        const client = middleware({ type: 'function' }).client(({ next }) => next());
+        const group = middleware({ type: 'function' }).middleware([choose() ? left : right]);
+        export const first = make().middleware([group]).handler(() => 1);
+        export const second = make().middleware([client]).handler(() => 2);
+    ";
+    let file = "action.ts";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, file).unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains(".middleware([client]).handler("));
+        assert!(!caller.contains("choose"));
+        assert!(!caller.contains("choice.server"));
+        assert!(!caller.contains("group"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("from './choice.server'")
+    );
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("[choose() ? left : right]")
+    );
+    assert!(!lowered.providers[1].provider.code.contains("choose"));
+    assert_eq!(
+        lower_many_server_functions_for_file(
+            &source.replace("middleware([client])", "middleware([client, group])"),
+            Syntax::Ts,
+            file,
+        ),
+        Err(ServerFunctionLoweringError::UnsupportedModule)
+    );
+}
+
+#[test]
+fn server_targets_keep_opaque_predicates_only_for_server_only_graphs() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        import { choose } from './choice.server';
+        const left = middleware({ type: 'function' }).server(({ next }) => next());
+        const right = middleware({ type: 'function' }).server(({ next }) => next());
+        export const lookup = make().middleware([choose() ? left : right]).handler(() => 1);
+    ";
+    let browser = lower_browser_caller(source, Syntax::Ts, "lookup-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "lookup-id").unwrap();
+    for caller in [&browser, &ssr] {
+        assert!(!caller.contains(".middleware("));
+        assert!(!caller.contains("choice.server"));
+    }
+    let provider = lower_server_provider(source, Syntax::Ts, "lookup-id", "action.ts").unwrap();
+    assert!(provider.code.contains("from './choice.server'"));
+    assert!(
+        provider
+            .code
+            .contains(".middleware([choose() ? left : right])")
+    );
+
+    for unsupported in [
+        source.replacen(".server(", ".client(", 1),
+        source.replace("choose()", "choose(left)"),
+        source.replace("left : right", "left : choose()"),
+    ] {
+        assert_eq!(
+            lower_server_provider(&unsupported, Syntax::Ts, "lookup-id", "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+    }
+}
+
+#[test]
+fn server_targets_project_nested_client_middleware_without_private_captures() {
+    let source = r"
+        import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
+        const leaf = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-marker' } }));
+        const branch = middleware({ type: 'function' }).middleware([leaf]).server(({ next }) => next({ context: { secret: 'private-marker' } }));
+        const group = middleware({ type: 'function' }).middleware([branch, leaf]);
+        function validate(data: unknown) { return data ?? 'private-validator'; }
+        export const lookup = make().validator(validate).middleware([group]).handler(({ data }) => data);
+    ";
+    let browser = lower_browser_caller(source, Syntax::Ts, "lookup".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "lookup").unwrap();
+    for (caller, rpc) in [(browser, "createClientRpc"), (ssr, "createSsrRpc")] {
+        assert!(caller.contains("client-marker"));
+        assert!(caller.contains(".middleware([leaf])"));
+        assert!(caller.contains(".middleware([branch, leaf])"));
+        assert!(caller.contains(&format!(".middleware([group]).handler({rpc}(")));
+        assert!(!caller.contains("private-marker"));
+        assert!(!caller.contains("private-validator"));
+        analyze_server_functions(&caller, Syntax::Ts).unwrap();
+    }
+    let provider = lower_server_provider(source, Syntax::Ts, "lookup", "src/lookup.ts").unwrap();
+    assert!(provider.code.contains("private-marker"));
+    assert!(
+        provider
+            .code
+            .contains(".validator(validate).middleware([group])")
+    );
+
+    for (framework, name) in [(Framework::Vue, "vue"), (Framework::Solid, "solid")] {
+        let start = format!("@tanstack/{name}-start");
+        let targeted = source.replace("@tanstack/react-start", &start);
+        let lowered = lower_many_server_functions_for_file_for_framework(
+            &targeted,
+            Syntax::Ts,
+            "src/lookup.ts",
+            framework,
+        )
+        .unwrap();
+        for (caller, rpc) in [(&lowered.browser, "client-rpc"), (&lowered.ssr, "ssr-rpc")] {
+            assert!(caller.contains(&format!("{start}/{rpc}")));
+            assert!(caller.contains("client-marker"));
+            assert!(caller.contains(".middleware([branch, leaf])"));
+            assert!(!caller.contains("private-marker"));
+            assert!(!caller.contains("private-validator"));
+        }
+        assert!(
+            lowered.providers[0]
+                .provider
+                .code
+                .contains(&format!("{start}/server-rpc"))
+        );
+        assert!(
+            lowered.providers[0]
+                .provider
+                .code
+                .contains("private-marker")
+        );
+    }
+
+    for rejected in [
+        source.replace("[leaf]", "[group]"),
+        source.replace("[branch, leaf]", "[unknown]"),
+        source.replace("[branch, leaf]", "[branch, branch]"),
+        source.replace("[branch, leaf]", "[...branch]"),
+        source.replace("[group]", "[branch]"),
+        source.replace("'client-marker'", "validate('client-marker')"),
+        source.replace("'client-marker'", "eval('validate')"),
+        source.replace(".client(({ next })", ".client(({ next }: any)"),
     ] {
         assert_eq!(
             lower_browser_caller(&rejected, Syntax::Ts, "lookup".into()),

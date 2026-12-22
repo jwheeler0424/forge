@@ -7,6 +7,7 @@ import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 
 test("dispatches file route handlers without publishing private imports", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-handlers-"));
+  const runtimeMethod = Symbol.for("forge-runtime-private-handler-method");
   try {
     await Bun.write(join(root, "package.json"), '{"type":"module"}');
     await Bun.write(
@@ -19,7 +20,13 @@ test("dispatches file route handlers without publishing private imports", async 
     );
     await Bun.write(
       join(root, "src/private.server.ts"),
-      'export const secret = "forge-handler-private-marker";',
+      `import { createMiddleware } from "@tanstack/react-start";
+       export const secret = "forge-handler-private-marker";
+        export const staticItem = "forge-computed-private-marker";
+       export const routeLayer = createMiddleware().server(({ next }) =>
+         next({ context: { routeLayer: "forge-private-route-middleware" } }));
+       export const methodLayer = createMiddleware().server(({ next }) =>
+         next({ context: { methodLayer: "forge-private-method-middleware" } }));`,
     );
     await Bun.write(
       join(root, "src/api-private.ts"),
@@ -46,21 +53,46 @@ test("dispatches file route handlers without publishing private imports", async 
     await Bun.write(
       join(root, "src/routes/items.$itemId.tsx"),
       `import { createFileRoute } from "@tanstack/react-router";
-       import { secret } from "../private.server";
-       export const Route = createFileRoute("/items/$itemId")({
-         server: { handlers: {
-           GET: ({ params }) => new Response(secret + ":" + params.itemId),
+       import { methodLayer, routeLayer, secret } from "../private.server";
+       function getRouteMiddleware() {
+         return [routeLayer];
+       }
+       const middleware = getRouteMiddleware();
+       function readMethod() {
+         const method = Reflect.get(globalThis, Symbol.for("forge-runtime-private-handler-method"));
+         if (method !== "GET") throw new Error("Runtime method has not been supplied");
+         return method;
+       }
+       const handlers = ({ createHandlers: build }) => {
+         const method = readMethod();
+         return build({
+           [method]: {
+             middleware: [methodLayer],
+             handler: ({ context, params }) => new Response(
+               secret + ":" + params.itemId + ":" + context.routeLayer + ":" + context.methodLayer,
+             ),
+           },
            HEAD: ({ params }) => new Response(null, { headers: { "x-item-id": params.itemId } }),
            POST: async ({ request }) => new Response(await request.text(), { status: 201 }),
-         } },
+         });
+       };
+       const server = { middleware, handlers };
+       const options = {
+         server,
          component: () => <p>Item page</p>,
-       });`,
+       };
+       export const Route = createFileRoute("/items/$itemId")(options);`,
     );
     await Bun.write(
       join(root, "src/routes/items.special.ts"),
-      `import { createFileRoute } from "@tanstack/react-router";
-       export const Route = createFileRoute("/items/special")({
-         server: { handlers: { GET: () => new Response("static item", { headers: { "x-route": "static" } }) } },
+      `import { createFileRoute as fileRoute } from "@tanstack/react-router";
+        import { staticItem } from "../private.server";
+       const key = "server";
+       const optionKey = key;
+       const method = "GET";
+        const handlers = { [method]: () => new Response(staticItem, { headers: { "x-route": "static" } }) };
+       export const Route = fileRoute("/items/special")({
+         [optionKey]: { ["handlers"]: handlers },
        });`,
     );
     await Bun.write(
@@ -77,10 +109,14 @@ test("dispatches file route handlers without publishing private imports", async 
       `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     const result = await buildTanStackStart({ root, outdir: "dist", rustCompiler });
+    expect(Reflect.has(globalThis, runtimeMethod)).toBe(false);
+    Reflect.set(globalThis, runtimeMethod, "GET");
     const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
     const get = await handler.fetch(new Request("http://localhost/items/example"));
     expect(get.status).toBe(200);
-    expect(await get.text()).toBe("forge-handler-private-marker:example");
+    expect(await get.text()).toBe(
+      "forge-handler-private-marker:example:forge-private-route-middleware:forge-private-method-middleware",
+    );
     const head = await handler.fetch(
       new Request("http://localhost/items/example", { method: "HEAD" }),
     );
@@ -89,7 +125,7 @@ test("dispatches file route handlers without publishing private imports", async 
     expect(await head.text()).toBe("");
     const staticItem = await handler.fetch(new Request("http://localhost/items/special"));
     expect(staticItem.status).toBe(200);
-    expect(await staticItem.text()).toBe("static item");
+    expect(await staticItem.text()).toBe("forge-computed-private-marker");
     const fallbackHead = await handler.fetch(
       new Request("http://localhost/items/special", { method: "HEAD" }),
     );
@@ -114,22 +150,37 @@ test("dispatches file route handlers without publishing private imports", async 
       onlyFiles: true,
     })) {
       publicAssets++;
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
+      const contents = await Bun.file(join(root, "dist/public", asset)).text();
+      for (const marker of [
         "forge-handler-private-marker",
-      );
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
+        "forge-runtime-private-handler-method",
+        "forge-computed-private-marker",
+        "forge-private-route-middleware",
+        "forge-private-method-middleware",
         "forge-api-private-side-effect",
-      );
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
         "forge-api-empty-side-effect",
-      );
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
         "forge-api-unused-side-effect",
-      );
+      ]) {
+        expect(contents).not.toContain(marker);
+      }
     }
     expect(publicAssets).toBeGreaterThan(0);
     const route = join(root, "src/routes/items.$itemId.tsx");
-    await Bun.write(route, `${await Bun.file(route).text()}\nconst unrelated = { server: true };`);
+    const source = await Bun.file(route).text();
+    await Bun.write(
+      route,
+      source.replace(
+        "component: () => <p>Item page</p>,",
+        "component: () => <p>{middleware.length}</p>,",
+      ),
+    );
+    await expect(
+      buildTanStackStart({ root, outdir: "escaped-middleware-rejected", rustCompiler }),
+    ).rejects.toThrow("unsupported file route handler");
+    expect(await Bun.file(join(root, "escaped-middleware-rejected/server.mjs")).exists()).toBe(
+      false,
+    );
+    await Bun.write(route, `${source}\nconst unrelated = { server: true };`);
     await expect(buildTanStackStart({ root, outdir: "rejected", rustCompiler })).rejects.toThrow(
       "unsupported server or environment transform",
     );
@@ -148,6 +199,7 @@ test("dispatches file route handlers without publishing private imports", async 
     ).rejects.toThrow("server-only file in the browser graph");
     expect(await Bun.file(join(root, "browser-rejected/server.mjs")).exists()).toBe(false);
   } finally {
+    Reflect.deleteProperty(globalThis, runtimeMethod);
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);

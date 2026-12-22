@@ -1,0 +1,18 @@
+/* examples/tanstack-start/.native-route-preloads-test-YKRXxP/src/global.css */
+.forge-global {
+  color: green;
+}
+
+/* examples/tanstack-start/.native-route-preloads-test-YKRXxP/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-route-preloads-test-YKRXxP/src/routes/reports.css */
+.forge-reports {
+  color: red;
+}

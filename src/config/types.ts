@@ -32,6 +32,15 @@ export interface TopologyConfig {
   deployAdapters?: ("docker" | "standalone")[];
 }
 
+export interface TanStackStartFlightConfig {
+  /** App-relative module exporting a public, prop-free default server component or named renderFlight function. */
+  entry: string;
+  /** Optional assertion that an app-relative use client module is reachable from entry. */
+  clientBoundary?: string;
+  /** Exact document paths mapped to app-relative `use server` module#export targets. */
+  nativeForms?: Readonly<Record<string, string>>;
+}
+
 export interface ForgeConfig {
   [key: string]: unknown;
   root?: string;
@@ -47,6 +56,12 @@ export interface ForgeConfig {
     serverFunctionModules?: readonly string[];
     /** Opt in direct *.functions.ts and *.functions.tsx children of a dedicated src subdirectory. */
     serverFunctionDirectory?: string;
+    /** Opt in one public React Flight renderable in production builds. */
+    flight?: TanStackStartFlightConfig;
+    /** Map generated lazy route IDs to standalone app-relative CSS files under src. */
+    routeStylesheets?: Readonly<Record<string, string>>;
+    /** Opt in matched-route delivery of verified direct CSS imports in production React Start builds. */
+    lazyRouteCss?: boolean;
   };
   tasks?: Record<string, WorkspaceTaskConfig>;
   server?: {

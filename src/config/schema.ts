@@ -79,7 +79,73 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     if (!isRecord(input.tanstackStart)) {
       fail(file, "tanstackStart", "expected an object");
     }
-    const { rustCompiler, serverFunctionDirectory, serverFunctionModules } = input.tanstackStart;
+    const {
+      flight,
+      lazyRouteCss,
+      routeStylesheets,
+      rustCompiler,
+      serverFunctionDirectory,
+      serverFunctionModules,
+    } = input.tanstackStart;
+    if (lazyRouteCss !== undefined && typeof lazyRouteCss !== "boolean") {
+      fail(file, "tanstackStart.lazyRouteCss", "expected a boolean");
+    }
+    if (flight !== undefined) {
+      if (!isRecord(flight)) fail(file, "tanstackStart.flight", "expected an object");
+      for (const key of ["entry", "clientBoundary"] as const) {
+        const path = flight[key];
+        if (key === "clientBoundary" && path === undefined) continue;
+        if (typeof path !== "string" || !path.trim()) {
+          fail(file, `tanstackStart.flight.${key}`, "expected a non-empty app-relative path");
+        }
+      }
+      if (flight.nativeForms !== undefined) {
+        if (!isRecord(flight.nativeForms)) {
+          fail(
+            file,
+            "tanstackStart.flight.nativeForms",
+            "expected a map of exact paths to module#export targets",
+          );
+        }
+        for (const [path, target] of Object.entries(flight.nativeForms)) {
+          if (
+            !/^\/(?:[\w-]+(?:\/[\w-]+)*)?$/.test(path) ||
+            path.startsWith("/_") ||
+            typeof target !== "string" ||
+            !/^(?:[\w-]+\/)*[\w-]+\.tsx?#[A-Za-z_$][\w$]*$/.test(target)
+          ) {
+            fail(
+              file,
+              "tanstackStart.flight.nativeForms",
+              "expected exact document paths and app-relative module#export targets",
+            );
+          }
+        }
+      }
+      for (const key of Object.keys(flight)) {
+        if (key !== "entry" && key !== "clientBoundary" && key !== "nativeForms") {
+          fail(file, `tanstackStart.flight.${key}`, "unsupported Flight option");
+        }
+      }
+    }
+    if (routeStylesheets !== undefined) {
+      if (!isRecord(routeStylesheets)) {
+        fail(
+          file,
+          "tanstackStart.routeStylesheets",
+          "expected an object mapping lazy route IDs to CSS paths",
+        );
+      }
+      for (const [id, path] of Object.entries(routeStylesheets)) {
+        if (!id.startsWith("/") || typeof path !== "string" || !path.trim()) {
+          fail(
+            file,
+            "tanstackStart.routeStylesheets",
+            "expected lazy route IDs and non-empty app-relative CSS paths",
+          );
+        }
+      }
+    }
     if (rustCompiler !== undefined && (typeof rustCompiler !== "string" || !rustCompiler.trim())) {
       fail(file, "tanstackStart.rustCompiler", "expected a non-empty path");
     }

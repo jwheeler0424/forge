@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { join, relative } from "node:path";
 
 import { buildProject } from "../../src/build/bundler.ts";
 import { ForgePluginHost } from "../../src/core/plugin-host.ts";
+import { ForgeDevServer } from "../../src/dev/server.ts";
 import { tanstackRouterPlugin } from "../../src/plugins/tanstack-router.ts";
+import { compileVueSfc } from "../../src/plugins/tanstack-router-vue.ts";
 
 test.each(["solid", "vue"] as const)(
   "runs and typechecks %s companion-only routes with real router exports",
@@ -128,6 +130,300 @@ test.each(["solid", "vue"] as const)(
   },
   30_000,
 );
+
+test.each(["inline", "external JS", "external TS", "CSS modules"] as const)(
+  "renders and typechecks a Vue SFC companion with %s blocks without a route wrapper",
+  async (blocks) => {
+    const root = await mkdtemp(join(import.meta.dir, ".forge-vue-sfc-"));
+    const host = new ForgePluginHost();
+    host.register(tanstackRouterPlugin);
+    try {
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      await Bun.write(join(root, "tsr.config.json"), '{"target":"vue","forgeRouteTypes":true}');
+      await Bun.write(
+        join(root, "src/routes/__root.ts"),
+        'import { createRootRoute } from "@tanstack/vue-router"; export const Route = createRootRoute();',
+      );
+      const component = join(root, "src/routes/index.component.vue");
+      const modules = blocks === "CSS modules";
+      const external = blocks === "external JS" || blocks === "external TS";
+      const template = `<button${modules ? ' :class="[$style.action, named.action]" :data-module="moduleClass"' : ""} @click="count++"><Label /> {{ count }}</button>`;
+      const css = "button { color: rgb(12, 34, 56); }";
+      if (external) {
+        const ts = blocks === "external TS";
+        const extension = ts ? "ts" : "js";
+        await Bun.write(
+          component,
+          `<script ${ts ? 'lang="ts" ' : ""}src="../logic/counter.${extension}"></script>\n` +
+            '<template src="../markup/counter.html"></template>\n' +
+            '<style src="../styles/plain.css"></style>\n' +
+            '<style scoped src="../styles/counter.css"></style>',
+        );
+        await Bun.write(
+          join(root, `src/logic/counter.${extension}`),
+          'import { defineComponent, ref } from "vue";\n' +
+            'import Label from "./Label.vue";\nimport { initial } from "./initial";\n' +
+            `export default defineComponent({ components: { Label }, setup: () => ({ count: ref${ts ? "<number>" : ""}(initial) }) });`,
+        );
+        await Bun.write(join(root, "src/logic/Label.vue"), "<template>SFC count:</template>");
+        await Bun.write(join(root, "src/logic/initial.ts"), "export const initial = 2;");
+        await Bun.write(
+          join(root, "src/markup/counter.html"),
+          `${template}<img src="./marker.svg" alt="">`,
+        );
+        await Bun.write(
+          join(root, "src/markup/marker.svg"),
+          '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><path d="M0 0h2v2H0z"/></svg>',
+        );
+        await Bun.write(join(root, "src/styles/plain.css"), "#app button { min-width: 123px; }");
+        await Bun.write(join(root, "src/styles/counter.css"), css);
+      } else {
+        await Bun.write(
+          component,
+          `<script setup lang="ts">\nimport { ref${modules ? ", useCssModule" : ""} } from "vue";\n` +
+            'import Label from "./Label.vue";\nimport { initial } from "../initial";\n' +
+            (modules ? 'const moduleClass = useCssModule("named").action;\n' : "") +
+            `const count = ref<number>(initial);\n</script>\n<template>${template}</template>\n` +
+            (modules
+              ? "<style scoped module>.action { color: rgb(12, 34, 56); }</style>\n" +
+                '<style module="named" src="../styles/named.css"></style>'
+              : `<style scoped>${css}</style>`),
+        );
+        await Bun.write(join(root, "src/routes/Label.vue"), "<template>SFC count:</template>");
+        await Bun.write(join(root, "src/initial.ts"), "export const initial = 2;");
+        if (modules)
+          await Bun.write(join(root, "src/styles/named.css"), ".action { min-width: 123px; }");
+      }
+      await Bun.write(
+        join(root, "src/vue.d.ts"),
+        'declare module "*.vue" { const component: import("vue").DefineComponent; export default component; }',
+      );
+      const makeApp = `
+      import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/vue-router";
+      import { routeTree } from "./routeTree.gen";
+      const router = createRouter({ routeTree, history: createMemoryHistory({ initialEntries: ["/"] }) });
+      type RouteIds = keyof typeof router.routesById;
+      const routeId: Extract<RouteIds, "/"> = "/";
+      await router.load();
+      if (router.state.matches.at(-1)?.routeId !== routeId) throw new Error("Missing index route");
+    `;
+      const entry = join(root, "src/client.ts");
+      await Bun.write(
+        entry,
+        `import { createApp } from "vue";\n${makeApp}\ncreateApp(RouterProvider, { router }).mount("#app");`,
+      );
+      const resolved = await host.runResolve({
+        id: "virtual:tanstack-route-tree",
+        importer: entry,
+      });
+      const source = await host.runLoad(resolved!.id);
+      expect(source).toContain('index.component.vue"), "default"');
+      expect(source).toContain('export const forgeRoutes = ["/"]');
+      const check = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "--no-env-file",
+          "check",
+          "--no-script",
+          "--noEmit",
+          "--strict",
+          "--skipLibCheck",
+          "--target",
+          "esnext",
+          "--module",
+          "esnext",
+          "--moduleResolution",
+          "bundler",
+          entry,
+          join(root, "src/vue.d.ts"),
+        ],
+        cwd: root,
+      });
+      expect(check.exitCode, check.stdout.toString() + check.stderr.toString()).toBe(0);
+      const outdir = join(root, "dist");
+      const build = await buildProject({
+        entrypoints: [entry],
+        outdir,
+        root,
+        target: "browser",
+        pluginHost: host,
+        splitting: true,
+      });
+      expect(build.success, build.logs.map(String).join("\n")).toBe(true);
+      const outputUrl = (path: string) => `/${relative(outdir, path).replaceAll("\\", "/")}`;
+      const client = build.outputs.find((output) => output.kind === "entry-point")!;
+      const assets = new Map(build.outputs.map((output) => [outputUrl(output.path), output]));
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const path = new URL(request.url).pathname;
+          const asset = assets.get(path);
+          if (asset) return new Response(asset);
+          if (path === "/") {
+            return new Response(
+              `<div id="app"></div><script type="module" src="${outputUrl(client.path)}"></script>`,
+              {
+                headers: { "content-type": "text/html" },
+              },
+            );
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+      await using browser = new Bun.WebView({ backend: "chrome" });
+      await browser.navigate(server.url.href);
+      const button = "#app button";
+      await browser.click(button);
+      expect(
+        await browser.evaluate(`document.querySelector(${JSON.stringify(button)}).textContent`),
+      ).toBe("SFC count: 3");
+      expect(
+        await browser.evaluate(
+          `getComputedStyle(document.querySelector(${JSON.stringify(button)})).color`,
+        ),
+      ).toBe("rgb(12, 34, 56)");
+      if (external) {
+        expect(
+          await browser.evaluate(
+            'document.querySelector("#app img").decode().then(() => document.querySelector("#app img").naturalWidth)',
+          ),
+        ).toBe(2);
+      }
+      if (external || modules) {
+        expect(
+          await browser.evaluate(
+            `getComputedStyle(document.querySelector(${JSON.stringify(button)})).minWidth`,
+          ),
+        ).toBe("123px");
+      }
+
+      const ssrEntry = join(root, "src/ssr.ts");
+      await Bun.write(
+        ssrEntry,
+        `
+      import { createSSRApp } from "vue";
+      import { renderToString } from "vue/server-renderer";
+      ${makeApp}
+      console.log(await renderToString(createSSRApp(RouterProvider, { router })));
+    `,
+      );
+      const ssrBuild = await buildProject({
+        entrypoints: [ssrEntry],
+        outdir: join(root, "ssr"),
+        root,
+        target: "bun",
+        pluginHost: host,
+      });
+      expect(ssrBuild.success, ssrBuild.logs.map(String).join("\n")).toBe(true);
+      const ssr = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "--no-env-file",
+          ssrBuild.outputs.find((output) => output.kind === "entry-point")!.path,
+        ],
+        cwd: root,
+      });
+      expect(ssr.exitCode, ssr.stderr.toString()).toBe(0);
+      const markup = ssr.stdout.toString().match(/<button ([^>]+)>SFC count: 2<\/button>/)?.[1];
+      const scope = markup?.match(/\b(data-v-[\da-f]+)\b/)?.[1];
+      expect(scope).toBeDefined();
+      if (external) expect(ssr.stdout.toString()).toContain("<img ");
+      if (modules) {
+        const classes = markup?.match(/\bclass="([^"]+)"/)?.[1];
+        const classNames = classes?.split(" ") ?? [];
+        expect(new Set(classNames).size).toBe(2);
+        expect(classNames).not.toContain("action");
+        expect(markup).toContain(`data-module="${classNames[1]}"`);
+        expect(
+          await browser.evaluate(`document.querySelector(${JSON.stringify(button)}).className`),
+        ).toBe(classes);
+        expect(
+          await browser.evaluate(
+            `document.querySelector(${JSON.stringify(button)}).dataset.module`,
+          ),
+        ).toBe(classNames[1]);
+      }
+      expect(
+        await browser.evaluate(
+          `document.querySelector(${JSON.stringify(button)}).hasAttribute(${JSON.stringify(scope)})`,
+        ),
+      ).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test("admits only canonical app-local Vue src files and preserves the Start guard", async () => {
+  const fixture = await mkdtemp(join(import.meta.dir, ".forge-vue-src-"));
+  const root = join(fixture, "app");
+  const component = join(root, "src/Page.vue");
+  try {
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(join(root, "blocks/view.html"), "<p>First</p>");
+    await Bun.write(join(fixture, "outside/view.html"), "<p>Outside fixture marker</p>");
+    await symlink(join(fixture, "outside"), join(root, "linked"), "junction");
+    await symlink(join(root, "blocks"), join(root, "local"), "junction");
+    await Bun.write(component, '<template src="../local/view.html"></template>');
+    expect(await compileVueSfc(root, component)).toContain("First");
+    const changed = Promise.withResolvers<string>();
+    const watcher = new ForgeDevServer({
+      config: { server: { port: 0 } },
+      root,
+      async onChange(paths) {
+        if (paths.includes("blocks/view.html")) {
+          await compileVueSfc(root, component).then(changed.resolve, changed.reject);
+        }
+        return { type: "update", paths };
+      },
+    });
+    await watcher.start();
+    const timeout = setTimeout(
+      () => changed.reject(new Error("External Vue template change was not observed")),
+      3_000,
+    );
+    try {
+      await Bun.write(join(root, "blocks/view.html"), "<p>Second</p>");
+      const rebuilt = await changed.promise;
+      expect(rebuilt).toContain("Second");
+      expect(rebuilt).not.toContain("First");
+    } finally {
+      clearTimeout(timeout);
+      await watcher.stop(true);
+    }
+    await expect(compileVueSfc(root, component, () => {})).rejects.toThrow(
+      "not supported in TanStack Start",
+    );
+
+    for (const [source, message] of [
+      ['<template src="../../outside/view.html"></template>', "outside app source"],
+      ['<template src="../linked/view.html"></template>', "resolved outside app source"],
+      [
+        '<template src="https://example.invalid/view.html"></template>',
+        "relative app-local SFC src",
+      ],
+      ['<template src="/view.html"></template>', "relative app-local SFC src"],
+      ["<script src></script>", "relative app-local SFC src"],
+      [
+        '<template src="../blocks/missing.html"></template>',
+        'could not load SFC src "../blocks/missing.html"',
+      ],
+      ['<script src="../blocks/view.html"></script>', "expected a .js or .ts file"],
+      ['<script setup src="../blocks/setup.js"></script>', 'cannot use the "src" attribute'],
+      [
+        '<template><p /></template><style module src="../blocks/style.css"></style>',
+        'could not load SFC src "../blocks/style.css"',
+      ],
+    ] as const) {
+      await Bun.write(component, source);
+      await expect(compileVueSfc(root, component)).rejects.toThrow(message);
+    }
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
 
 test("defaults to React and rejects unknown generator targets", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-target-"));

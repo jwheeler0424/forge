@@ -5,6 +5,266 @@ import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart, tanstackStartPlugin } from "../../src/plugins/tanstack-start.ts";
 
+test("Forge renders and hydrates a native Vue Start SFC companion with scoped CSS", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
+  try {
+    await Bun.write(
+      join(root, "package.json"),
+      '{"dependencies":{"@tanstack/vue-start":"1.170.1"}}',
+    );
+    await Bun.write(join(root, "tsr.config.json"), '{"target":"vue"}');
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `
+      import { createRouter } from "@tanstack/vue-router";
+      import { routeTree } from "virtual:tanstack-route-tree";
+      export function getRouter() { return createRouter({ routeTree }); }
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.ts"),
+      `
+      import { Body, createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/vue-router";
+      import { h } from "vue";
+      export const Route = createRootRoute({ component: () => h("html", [
+        h("head", [h(HeadContent)]), h(Body, null, { default: () => [h(Outlet), h(Scripts)] })
+      ]) });
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.ts"),
+      `
+      import { createFileRoute } from "@tanstack/vue-router";
+      export const Route = createFileRoute("/")({});
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.component.vue"),
+      `
+      <script setup lang="ts">
+      import { onMounted, ref } from "vue";
+      import CounterLabel from "../CounterLabel.vue";
+      const count = ref<number>(2);
+      const hydrated = ref(false);
+      onMounted(() => { hydrated.value = true; });
+      </script>
+      <template>
+        <button id="sfc-counter" :data-hydrated="hydrated" @click="count++">
+          <CounterLabel :count="count" />
+        </button>
+      </template>
+      <style scoped>
+      button { color: rgb(12, 34, 56); }
+      </style>
+    `,
+    );
+    await Bun.write(
+      join(root, "src/CounterLabel.vue"),
+      `
+      <script setup lang="ts">defineProps<{ count: number }>();</script>
+      <template><span>SFC count: {{ count }}</span></template>
+    `,
+    );
+
+    const result = await buildTanStackStart({ root, outdir: join(root, "dist") });
+    const { default: server } = await import(pathToFileURL(result.serverEntry).href);
+    const response = await server.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    const scope = html.match(/<button[^>]+\b(data-v-[\da-f]+)\b/)?.[1];
+    expect(scope).toBeDefined();
+    expect(html).toContain("SFC count: 2");
+
+    using listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
+    await using browser = new Bun.WebView({ backend: "chrome" });
+    await browser.navigate(listening.url.href);
+    const counter = 'document.querySelector("#sfc-counter")';
+    const deadline = AbortSignal.timeout(5_000);
+    let hydrated: unknown;
+    do {
+      hydrated = await browser.evaluate(`${counter}?.dataset.hydrated`);
+      if (hydrated === "true") break;
+      await Bun.sleep(25);
+    } while (!deadline.aborted);
+    expect(hydrated).toBe("true");
+    expect(await browser.evaluate(`${counter}.hasAttribute(${JSON.stringify(scope)})`)).toBe(true);
+    expect(await browser.evaluate(`getComputedStyle(${counter}).color`)).toBe("rgb(12, 34, 56)");
+    await browser.click("#sfc-counter");
+    expect(await browser.evaluate(`${counter}.textContent.trim()`)).toBe("SFC count: 3");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("Forge rejects unsupported Start transforms inside Vue SFC scripts", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
+  try {
+    await Bun.write(
+      join(root, "package.json"),
+      '{"dependencies":{"@tanstack/vue-start":"1.170.1"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `
+      import { createRootRoute, createRouter } from "@tanstack/vue-router";
+      import Page from "./Page.vue";
+      export function getRouter() { return createRouter({ routeTree: createRootRoute({ component: Page }) }); }
+    `,
+    );
+    await Bun.write(
+      join(root, "src/Page.vue"),
+      `
+      <script setup>
+      import { createClientOnlyFn } from "@tanstack/vue-start";
+      const greeting = createClientOnlyFn(() => "client only");
+      </script>
+      <template><div>{{ greeting() }}</div></template>
+    `,
+    );
+    await expect(buildTanStackStart({ root, outdir: join(root, "dist") })).rejects.toThrow(
+      "unsupported server or environment transform in src/Page.vue",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["explicit", "automatic"] as const)(
+  "dispatches %s Vue actions and file handlers without shipping private code",
+  async (mode) => {
+    const root = await mkdtemp(join(import.meta.dir, ".forge-rpc-"));
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    try {
+      await Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","dependencies":{"@tanstack/vue-start":"1.170.1"}}',
+      );
+      await Bun.write(join(root, "tsr.config.json"), '{"target":"vue"}');
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `
+      import { createRouter } from "@tanstack/vue-router";
+      import { routeTree } from "virtual:tanstack-route-tree";
+      export const getRouter = () => createRouter({ routeTree });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.ts"),
+        `
+      import { Body, createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/vue-router";
+      import { h } from "vue";
+      export const Route = createRootRoute({ component: () => h("html", [
+        h("head", [h(HeadContent)]), h(Body, null, { default: () => [h(Outlet), h(Scripts)] })
+      ]) });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/private.server.ts"),
+        `
+      export const marker = "vue-handler-private:";
+      export const format = (data: string) => {
+        if (!data) throw new Error("vue-provider-private");
+        return data + ":server";
+      };
+    `,
+      );
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `
+      import { createServerFn } from "@tanstack/vue-start";
+      import { format } from "./private.server";
+      export const action = createServerFn({ method: "POST" }).validator((data: string) => data.trim()).handler(({ data }) => format(data));
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.ts"),
+        `
+      import { createFileRoute } from "@tanstack/vue-router";
+      import { action } from "../actions";
+      export const Route = createFileRoute("/")({ loader: () => action({ data: " ssr " }) });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.component.vue"),
+        `
+      <script setup lang="ts">
+      import { onMounted, ref } from "vue";
+      import { action } from "../actions";
+      import { Route } from "./index";
+      const data = Route.useLoaderData();
+      const value = ref(data.value);
+      const ready = ref(false);
+      onMounted(() => { ready.value = true; });
+      async function call() { value.value = await action({ data: " chrome " }); }
+      </script>
+      <template><button id="rpc" :data-ready="ready" @click="call">Call</button><output>{{ value }}</output></template>
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/api.$id.ts"),
+        `
+      import { createFileRoute } from "@tanstack/vue-router";
+      import { marker } from "../private.server";
+      export const Route = createFileRoute("/api/$id")({
+        server: { handlers: { GET: ({ params }) => new Response(marker + params.id) } },
+      });
+    `,
+      );
+      const result = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        ...(mode === "explicit" && { serverFunctionModules: ["src/actions.ts"] }),
+      });
+      const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+      const calls: string[] = [];
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname.startsWith("/_serverFn/")) calls.push(request.method);
+          return handler.fetch(request);
+        },
+      });
+      const page = await fetch(server.url);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("<output>ssr:server</output>");
+      expect(calls).toEqual([]);
+      const api = await fetch(new URL("/api/item", server.url));
+      expect(api.status).toBe(200);
+      expect(await api.text()).toBe("vue-handler-private:item");
+      await using browser = new Bun.WebView({ backend: "chrome" });
+      await browser.navigate(server.url.href);
+      const waitFor = async (expression: string, expected: string) => {
+        const deadline = AbortSignal.timeout(5_000);
+        let actual: unknown;
+        do {
+          actual = await browser.evaluate(expression);
+          if (actual === expected) break;
+          await Bun.sleep(25);
+        } while (!deadline.aborted);
+        expect(actual).toBe(expected);
+      };
+      await waitFor('document.querySelector("#rpc")?.dataset.ready', "true");
+      await browser.click("#rpc");
+      await waitFor('document.querySelector("output")?.textContent', "chrome:server");
+      expect(calls).toEqual(["POST"]);
+      expect(await Bun.file(result.serverEntry).text()).toContain("vue-provider-private");
+      for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public"))) {
+        const source = await Bun.file(join(root, "dist/public", asset)).text();
+        expect(source).not.toContain("vue-provider-private");
+        expect(source).not.toContain("vue-handler-private");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);
+
 test("Forge detects, builds and renders the Vue Start fixture", async () => {
   const outdir = await mkdtemp(join(import.meta.dir, ".forge-test-"));
   try {
@@ -62,11 +322,12 @@ test("Forge supplies the Vue Start default entries and rejects unsupported optio
       }),
     );
     const options = { root, outdir: join(root, "dist") };
-    for (const unsupported of [{ reactCompiler: true }, { rustCompiler: "missing" }]) {
-      await expect(buildTanStackStart({ ...options, ...unsupported })).rejects.toThrow(
-        /Vue.*(?:Rust|React)/i,
-      );
-    }
+    await expect(buildTanStackStart({ ...options, reactCompiler: true })).rejects.toThrow(
+      /Vue.*React/i,
+    );
+    await expect(buildTanStackStart({ ...options, rustCompiler: "missing" })).rejects.toThrow(
+      "Could not start the Forge Rust compiler",
+    );
     const result = await buildTanStackStart(options);
     const { default: server } = await import(pathToFileURL(result.serverEntry).href);
     expect(await (await server.fetch(new Request("http://localhost/"))).text()).toContain(

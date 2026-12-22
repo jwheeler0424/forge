@@ -58,12 +58,18 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
       join(root, "src/guarded.ts"),
       `
       import { createMiddleware as middleware, createServerFn } from "@tanstack/react-start";
+      const browserContext = middleware({ type: "function" }).client(async ({ data, next }) => {
+        if (data === "client-blocked") throw new Error("forge-browser-middleware-denial");
+        return next({ sendContext: { browserPrefix: typeof window === "undefined" ? "ssr:" : "chrome:" } });
+      }).server(async ({ context, next }) => {
+        return next({ context: { prefix: (context.browserPrefix ?? "") + "first:" }, privateValue: "forge-private-nested-middleware" });
+      });
       const enrich = middleware({ type: "function" }).server(async ({ context, next }) => {
         return next({ context: { prefix: context.prefix + "second:" }, privateValue: "forge-private-second-middleware" });
       });
-      const guard = middleware({ type: "function" }).server(async ({ data, next }) => {
+      const guard = middleware({ type: "function" }).middleware([browserContext]).server(async ({ data, context, next }) => {
         if (data === "blocked") throw new Error("forge-private-middleware-denial");
-        return next({ context: { prefix: "first:" } });
+        return next({ context: { prefix: context.prefix + "guard:" } });
       });
       function normalize(input: unknown) {
         if (typeof input !== "string" || !input.trim()) throw new Error("forge-private-guard-validator");
@@ -92,9 +98,9 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
         };
         const callGuarded = async (data: string) => {
           try { setResult(await guarded({ data })); }
-          catch { setResult("guard rejected"); }
+          catch { setResult("guard rejected: " + data); }
         };
-        return <><h1>{Route.useLoaderData().greeting}</h1><p>{Route.useLoaderData().guarded}</p><button id="invalid" onClick={() => call(" ")}>Invalid greeting</button><button id="valid" onClick={() => call(" BONJOUR ")}>Call action</button><button id="blocked" onClick={() => callGuarded("blocked")}>Blocked</button><button id="guard-invalid" onClick={() => callGuarded(" ")}>Invalid guarded action</button><button id="allowed" onClick={() => callGuarded(" ALLOWED ")}>Allowed</button><output>{result}</output></>;
+        return <><h1>{Route.useLoaderData().greeting}</h1><p>{Route.useLoaderData().guarded}</p><button id="invalid" onClick={() => call(" ")}>Invalid greeting</button><button id="valid" onClick={() => call(" BONJOUR ")}>Call action</button><button id="client-blocked" onClick={() => callGuarded("client-blocked")}>Blocked in Chrome</button><button id="blocked" onClick={() => callGuarded("blocked")}>Blocked</button><button id="guard-invalid" onClick={() => callGuarded(" ")}>Invalid guarded action</button><button id="allowed" onClick={() => callGuarded(" ALLOWED ")}>Allowed</button><output>{result}</output></>;
       }
     `,
     );
@@ -117,11 +123,14 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
       expect(source).not.toContain("forgeStartFixtureGreeting");
       expect(source).not.toContain("forge-private-validator");
       expect(source).not.toContain("forge-private-middleware-denial");
+      expect(source).not.toContain("forge-private-nested-middleware");
       expect(source).not.toContain("forge-private-second-middleware");
       expect(source).not.toContain("forge-private-guard-validator");
       expect(source).not.toContain("forgeStartGuardedResult");
     }
     const serverSource = await Bun.file(result.serverEntry).text();
+    expect(serverSource).toContain("forge-private-nested-middleware");
+    expect(serverSource).toContain("forge-browser-middleware-denial");
     expect(serverSource).toContain("forge-private-second-middleware");
     expect(serverSource).toContain("forge-private-guard-validator");
     const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
@@ -137,7 +146,7 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
     try {
       const initialHtml = await (await fetch(server.url)).text();
       expect(initialHtml).toContain("<h1>hello</h1>");
-      expect(initialHtml).toContain("first:second:ssr");
+      expect(initialHtml).toContain("<p>ssr:first:guard:second:ssr</p>");
       expect(methods).toEqual([]);
       await using browser = new Bun.WebView({ backend: "chrome" });
       await browser.navigate(server.url.href);
@@ -156,12 +165,24 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
       await expectAction("#valid", "bonjour");
       expect(methods).toContain("POST");
       expect(await (await fetch(server.url)).text()).toContain("<h1>bonjour</h1>");
-      await expectAction("#blocked", "guard rejected");
-      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe("first:second:ssr");
-      await expectAction("#allowed", "first:second:allowed");
-      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe("first:second:allowed");
-      await expectAction("#guard-invalid", "guard rejected");
-      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe("first:second:allowed");
+      const beforeClientDenial = methods.length;
+      await expectAction("#client-blocked", "guard rejected: client-blocked");
+      expect(methods).toHaveLength(beforeClientDenial);
+      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe("ssr:first:guard:second:ssr");
+      await expectAction("#allowed", "chrome:first:guard:second:allowed");
+      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe(
+        "chrome:first:guard:second:allowed",
+      );
+      const beforeServerDenial = methods.length;
+      await expectAction("#blocked", "guard rejected: blocked");
+      expect(methods.length).toBeGreaterThan(beforeServerDenial);
+      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe(
+        "chrome:first:guard:second:allowed",
+      );
+      await expectAction("#guard-invalid", "guard rejected:  ");
+      expect(Reflect.get(globalThis, "forgeStartGuardedResult")).toBe(
+        "chrome:first:guard:second:allowed",
+      );
     } finally {
       await server.stop(true);
     }
