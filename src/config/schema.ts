@@ -84,6 +84,9 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
       lazyRouteCss,
       autoSplitRouteComponents,
       prerenderPaths,
+      prerenderCrawlLinks,
+      prerenderMaxPages,
+      prerenderMaxRedirects,
       routeStylesheets,
       rustCompiler,
       serverFunctionDirectory,
@@ -94,6 +97,25 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     }
     if (autoSplitRouteComponents !== undefined && typeof autoSplitRouteComponents !== "boolean") {
       fail(file, "tanstackStart.autoSplitRouteComponents", "expected a boolean");
+    }
+    if (prerenderCrawlLinks !== undefined && typeof prerenderCrawlLinks !== "boolean") {
+      fail(file, "tanstackStart.prerenderCrawlLinks", "expected a boolean");
+    }
+    if (
+      prerenderMaxPages !== undefined &&
+      (typeof prerenderMaxPages !== "number" ||
+        !Number.isSafeInteger(prerenderMaxPages) ||
+        prerenderMaxPages < 1)
+    ) {
+      fail(file, "tanstackStart.prerenderMaxPages", "expected a positive safe integer");
+    }
+    if (
+      prerenderMaxRedirects !== undefined &&
+      (typeof prerenderMaxRedirects !== "number" ||
+        !Number.isSafeInteger(prerenderMaxRedirects) ||
+        prerenderMaxRedirects < 0)
+    ) {
+      fail(file, "tanstackStart.prerenderMaxRedirects", "expected a non-negative safe integer");
     }
     if (prerenderPaths !== undefined) {
       if (!Array.isArray(prerenderPaths)) {

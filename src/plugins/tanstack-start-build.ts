@@ -331,6 +331,7 @@ function nativePlugin(
   host.register(tanstackRouterPlugin);
   let ordinaryRoutes: ReadonlyMap<string, string> | undefined;
   const vueStyles = new Map<string, { contents: string; resolveDir: string }>();
+  const autoRouteModules = new Map<string, string>();
   const mayProjectEnvironment = (file: string, source: string) =>
     !!rustCompiler &&
     (environmentFactories.test(source) ||
@@ -373,6 +374,14 @@ function nativePlugin(
   return {
     name: "forge-native-tanstack-start",
     setup(builder) {
+      builder.onResolve({ filter: /\.forge-auto-route\.[jt]sx?$/ }, ({ path, resolveDir }) => {
+        const target = resolve(resolveDir, path);
+        if (autoRouteModules.has(target)) return { path: target };
+      });
+      builder.onLoad({ filter: /\.forge-auto-route\.[jt]sx?$/ }, ({ path }) => {
+        const contents = autoRouteModules.get(path);
+        if (contents !== undefined) return loadLowered(path, contents);
+      });
       if (runtime === "vue" && browser) {
         builder.onResolve({ filter: /^forge-start:vue-style:/ }, ({ path }) => {
           if (vueStyles.has(path)) return { path, namespace: "forge-start-vue-style" };
@@ -597,6 +606,8 @@ function nativePlugin(
               autoComponents.verified?.get(routeId),
             );
             if (split) {
+              if (split.virtualContents !== undefined)
+                autoRouteModules.set(resolve(split.target), split.virtualContents);
               autoComponents.targets.set(routeId, split.target);
               return loadLowered(path, split.contents);
             }
@@ -2190,7 +2201,7 @@ export async function buildTanStackStart({
     !reactCompiler &&
     !lazyRouteCss
   ) {
-    const transform = importedRouteComponent(root);
+    const transform = importedRouteComponent(root, { local: true });
     const targets = new Map<string, string>();
     const candidate = await buildClient(undefined, undefined, false, undefined, {
       transform,

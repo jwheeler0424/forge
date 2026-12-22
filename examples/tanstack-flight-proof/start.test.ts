@@ -11,9 +11,10 @@ import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
 
-test.each([false, true])(
+test.each([false, true, "structured"] as const)(
   "Flight SSR hydrates and calls an inline action in Chrome (captures: %s)",
   async (captured) => {
+    const structured = captured === "structured";
     const root = await mkdtemp(join(tmpdir(), "forge-flight-inline-action-"));
     try {
       await Promise.all([
@@ -27,20 +28,22 @@ test.each([false, true])(
       import { renderServerComponent } from "@tanstack/react-start/rsc";
       import { Counter } from "../counter";
       import { offset } from "./inline-state.server";
-      function FlightPage(${captured ? "{ initial, bonus }: { initial: number; bonus: number }" : ""}) {
+      function FlightPage(${structured ? "{ initial, config, increments }: { initial: number; config: { bonus: number; label: string }; increments: number[] }" : captured ? "{ initial, bonus }: { initial: number; bonus: number }" : ""}) {
         ${captured ? "const local = initial * 2;" : ""}
         async function add(value: number) {
           "use server";
           if (typeof value !== "number") throw new Error("inline action requires a number");
-          ${captured ? 'if (typeof bonus !== "number" || typeof local !== "number") throw new Error("inline captures require numbers");' : ""}
-          return value + offset${captured ? " + bonus + local" : ""};
+          ${structured ? 'if (typeof config.bonus !== "number" || typeof config.label !== "string" || !Array.isArray(increments) || typeof increments[0] !== "number" || typeof local !== "number") throw new Error("inline captures require structured data");' : captured ? 'if (typeof bonus !== "number" || typeof local !== "number") throw new Error("inline captures require numbers");' : ""}
+          return value + offset${structured ? " + config.bonus + increments[0] + local" : captured ? " + bonus + local" : ""};
         }
         return <Counter initial={${captured ? "initial" : "7"}} add={add} />;
       }
       export const renderFlight = () => renderServerComponent(${
-        captured
-          ? "<><FlightPage initial={7} bonus={2} /><FlightPage initial={11} bonus={5} /></>"
-          : "<FlightPage />"
+        structured
+          ? '<><FlightPage initial={7} config={{ bonus: 2, label: "visible-capture" }} increments={[3, 9]} /><FlightPage initial={11} config={{ bonus: 5, label: "second-capture" }} increments={[4, 8]} /></>'
+          : captured
+            ? "<><FlightPage initial={7} bonus={2} /><FlightPage initial={11} bonus={5} /></>"
+            : "<FlightPage />"
       });
     `;
       await Promise.all([
@@ -74,6 +77,9 @@ test.each([false, true])(
         expect(html).toContain('id="inline-action-7">Inline: <!-- -->7');
         if (captured) expect(html).toContain('id="inline-action-11">Inline: <!-- -->11');
         expect(html).toContain(`forge:file#${id}`);
+        if (structured) expect(html).toContain("visible-capture");
+        expect(html).not.toContain("inline action requires a number");
+        expect(html).not.toContain("0000082");
         const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
         try {
           const page = await browser.newPage();
@@ -81,12 +87,25 @@ test.each([false, true])(
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(error.message));
           await page.goto(server.url.href);
-          const cases = captured
+          const cases = structured
             ? [
-                { initial: 7, result: 105, args: [2, 14, 7] },
-                { initial: 11, result: 120, args: [5, 22, 11] },
+                {
+                  initial: 7,
+                  result: 108,
+                  args: [{ bonus: 2, label: "visible-capture" }, [3, 9], 14, 7],
+                },
+                {
+                  initial: 11,
+                  result: 124,
+                  args: [{ bonus: 5, label: "second-capture" }, [4, 8], 22, 11],
+                },
               ]
-            : [{ initial: 7, result: 89, args: [7] }];
+            : captured
+              ? [
+                  { initial: 7, result: 105, args: [2, 14, 7] },
+                  { initial: 11, result: 120, args: [5, 22, 11] },
+                ]
+              : [{ initial: 7, result: 89, args: [7] }];
           for (const { initial, result, args } of cases) {
             const posted = page.waitForResponse(
               (response) => response.request().method() === "POST",
@@ -97,6 +116,23 @@ test.each([false, true])(
             expect(response.request().headers()["x-forge-flight-action"]).toBe(`forge:file#${id}`);
             expect(response.request().postDataJSON()).toEqual(args);
             await page.getByRole("button", { name: `Inline: ${result}`, exact: true }).waitFor();
+          }
+          if (structured) {
+            await page.route(
+              "**/_forge/start-flight-action",
+              async (route) => {
+                const args = route.request().postDataJSON();
+                args[0].bonus = 100;
+                await route.continue({ postData: JSON.stringify(args) });
+              },
+              { times: 1 },
+            );
+            const posted = page.waitForResponse(
+              (response) => response.request().method() === "POST",
+            );
+            await page.getByRole("button", { name: "Inline: 108", exact: true }).click();
+            expect((await posted).status()).toBe(200);
+            await page.getByRole("button", { name: "Inline: 307", exact: true }).waitFor();
           }
           expect(errors).toEqual([]);
         } finally {
@@ -111,13 +147,15 @@ test.each([false, true])(
       const provider = await Bun.file(join(outdir, "flight-provider.mjs")).text();
       expect(provider).toContain(marker);
       expect(provider).toContain(dependency);
-      if (captured) expect(provider).toContain("inline captures require numbers");
+      if (structured) expect(provider).toContain("inline captures require structured data");
+      else if (captured) expect(provider).toContain("inline captures require numbers");
       for await (const file of new Bun.Glob("**/*.{js,mjs}").scan(outdir)) {
         if (file === "flight-provider.mjs") continue;
         const source = await Bun.file(join(outdir, file)).text();
         expect(source).not.toContain(marker);
         expect(source).not.toContain(dependency);
         expect(source).not.toContain("inline captures require numbers");
+        expect(source).not.toContain("inline captures require structured data");
       }
 
       const counter = join(root, "counter.tsx");
@@ -557,7 +595,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(documents).toBe(1);
           expect(await runAction(43)).toEqual(pinnedAction);
           const exact = new URL(providerEdit.flightRevision, url);
-          expect(firstWire.url()).toBe(exact.href.split("?")[0]);
+          expect(firstWire.url()).toBe(`${exact.origin}${exact.pathname}`);
           const [baseline, revision, html] = await Promise.all([
             fetch(firstWire.url()),
             fetch(exact),

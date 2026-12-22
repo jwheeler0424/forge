@@ -4,6 +4,140 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start.ts";
+import { validateForgeConfig } from "../../src/config/schema.ts";
+
+test("validates Start prerender crawler options", () => {
+  expect(
+    validateForgeConfig({
+      tanstackStart: { prerenderCrawlLinks: false, prerenderMaxPages: 1, prerenderMaxRedirects: 0 },
+    }),
+  ).toBeDefined();
+  for (const [key, value] of [
+    ["prerenderCrawlLinks", "true"],
+    ["prerenderMaxPages", 0],
+    ["prerenderMaxPages", 1.5],
+    ["prerenderMaxRedirects", -1],
+    ["prerenderMaxRedirects", Number.MAX_SAFE_INTEGER + 1],
+  ] as const) {
+    expect(() => validateForgeConfig({ tanstackStart: { [key]: value } })).toThrow(
+      `tanstackStart.${key}`,
+    );
+  }
+});
+
+test("Forge CLI crawls configured Start paths with bounded redirects and an opt-out", async () => {
+  const example = import.meta.dir;
+  const root = await mkdtemp(join(example, ".native-test-"));
+  try {
+    await cp(join(example, "src"), join(root, "src"), { recursive: true });
+    await cp(join(example, "package.json"), join(root, "package.json"));
+    const homeRoute = join(root, "src/routes/index.tsx");
+    const homeSource = await Bun.file(homeRoute).text();
+    await Bun.write(
+      homeRoute,
+      homeSource.replace(
+        "return <h1 data-hydrated={hydrated}>TanStack Start + Forge</h1>;",
+        'return <><h1 data-hydrated={hydrated}>TanStack Start + Forge</h1><a href="/posts/first">First</a><a href="/posts/redirect">Redirect</a><a href="/missing.css">Stylesheet</a></>;',
+      ),
+    );
+    const postRoute = join(root, "src/routes/posts.$postId.tsx");
+    const postSource = await Bun.file(postRoute).text();
+    await Bun.write(
+      postRoute,
+      postSource.replace(
+        "return <h1>{title}</h1>;",
+        'return <><h1>{title}</h1><a href="second">Second</a></>;',
+      ),
+    );
+    const serverEntry = join(root, "src/server.ts");
+    const serverSource = await Bun.file(serverEntry).text();
+    await Bun.write(
+      serverEntry,
+      serverSource.replace(
+        '    if (new URL(request.url).pathname === "/api/runtime") {',
+        '    if (new URL(request.url).pathname === "/posts/redirect") return new Response(null, { status: 302, headers: { location: "/posts/third" } });\n    if (new URL(request.url).pathname === "/api/runtime") {',
+      ),
+    );
+    const config = join(root, "forge.config.ts");
+    const configure = (options: string) =>
+      Bun.write(
+        config,
+        `
+      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      export default { plugins: [tanstackStartPlugin], tanstackStart: { prerenderPaths: ["/"], ${options} } };
+    `,
+      );
+    const build = async () => {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-env-file",
+          "--no-install",
+          join(example, "../../bin/forge.ts"),
+          "build",
+          "--config",
+          config,
+        ],
+        {
+          cwd: example,
+          stdout: "ignore",
+          stderr: "pipe",
+          signal: AbortSignal.timeout(10000),
+          killSignal: "SIGKILL",
+        },
+      );
+      const [exitCode, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+      return { exitCode, stderr };
+    };
+    const publicDir = join(root, "dist/public");
+    await configure("prerenderCrawlLinks: true, prerenderMaxPages: 10, prerenderMaxRedirects: 2");
+    const crawled = await build();
+    expect(crawled.exitCode, crawled.stderr).toBe(0);
+    for (const [path, title] of [
+      ["posts/first", "first"],
+      ["posts/second", "second"],
+      ["posts/redirect", "third"],
+    ]) {
+      expect(await Bun.file(join(publicDir, path!, "index.html")).text()).toContain(
+        `<h1>Post: ${title}</h1>`,
+      );
+    }
+    expect(await Bun.file(join(publicDir, "missing.css/index.html")).exists()).toBe(false);
+    const home = await Bun.file(join(publicDir, "index.html")).text();
+    expect(home).toContain('data-hydrated="false"');
+    const stylesheet = home.match(/href="\/(_forge\/start\/[^"/]+\.css)"/)?.[1];
+    expect(stylesheet).toBeDefined();
+    expect(await Bun.file(join(publicDir, stylesheet!)).exists()).toBe(true);
+
+    await rm(join(root, "dist"), { recursive: true, force: true });
+    await configure("prerenderCrawlLinks: true, prerenderMaxPages: 1");
+    const pageLimit = await build();
+    expect(pageLimit.exitCode).toBe(1);
+    expect(pageLimit.stderr).toContain("Start prerender maxPages exceeded: 1");
+
+    await rm(join(root, "dist"), { recursive: true, force: true });
+    await configure("prerenderCrawlLinks: true, prerenderMaxRedirects: 0");
+    const redirectLimit = await build();
+    expect(redirectLimit.exitCode).toBe(1);
+    expect(redirectLimit.stderr).toContain("invalid or excessive redirect");
+
+    await rm(join(root, "dist"), { recursive: true, force: true });
+    await configure("prerenderCrawlLinks: false");
+    const disabled = await build();
+    expect(disabled.exitCode, disabled.stderr).toBe(0);
+    expect(await Bun.file(join(publicDir, "index.html")).exists()).toBe(true);
+    expect(await Bun.file(join(publicDir, "posts/first/index.html")).exists()).toBe(false);
+
+    await rm(join(root, "dist"), { recursive: true, force: true });
+    await configure("");
+    const defaultBuild = await build();
+    expect(defaultBuild.exitCode, defaultBuild.stderr).toBe(0);
+    expect(await Bun.file(join(publicDir, "index.html")).exists()).toBe(true);
+    expect(await Bun.file(join(publicDir, "posts/first/index.html")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+}, 50000);
 
 test("Forge CLI prerenders configured Start documents into static HTML", async () => {
   const example = import.meta.dir;

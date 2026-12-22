@@ -60,6 +60,12 @@ export interface ForgeConfig {
     flight?: TanStackStartFlightConfig;
     /** Exact document paths to prerender after a Forge-managed Start production build. */
     prerenderPaths?: readonly string[];
+    /** Discover same-origin links and follow redirects from prerendered pages. Defaults to false. */
+    prerenderCrawlLinks?: boolean;
+    /** Maximum number of prerendered pages, including seeds. Defaults to 1000. */
+    prerenderMaxPages?: number;
+    /** Maximum redirects per prerendered page. Defaults to 5. */
+    prerenderMaxRedirects?: number;
     /** Map generated lazy route IDs to standalone app-relative CSS files under src. */
     routeStylesheets?: Readonly<Record<string, string>>;
     /** Opt in matched-route delivery of verified direct CSS imports in production React Start builds. */

@@ -485,7 +485,14 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           const { serverEntry } = await buildStart(outdir);
           if (prerenderPaths?.length) {
             const { default: handler } = await import(pathToFileURL(serverEntry).href);
-            await prerenderStartPaths({ outdir, handler, paths: prerenderPaths });
+            await prerenderStartPaths({
+              outdir,
+              handler,
+              paths: prerenderPaths,
+              crawlLinks: config.tanstackStart?.prerenderCrawlLinks,
+              maxPages: config.tanstackStart?.prerenderMaxPages,
+              maxRedirects: config.tanstackStart?.prerenderMaxRedirects,
+            });
           }
           return 0;
         }

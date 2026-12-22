@@ -705,6 +705,127 @@ fn projects_statically_proven_conditional_middleware_arrays() {
 }
 
 #[test]
+fn projects_environment_helpers_inside_server_function_handlers() {
+    let source = r"
+        import { createServerFn, createIsomorphicFn } from '@tanstack/react-start';
+        export const first = createServerFn().handler(() => createIsomorphicFn().client(() => 'client-branch').server(() => 'server-branch')());
+    ";
+    let lowered =
+        lower_many_server_functions_for_file(source, Syntax::Ts, "src/action.ts").unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(!caller.contains("client-branch"));
+        assert!(!caller.contains("server-branch"));
+    }
+    let provider = &lowered.providers[0].provider.code;
+    assert!(provider.contains("server-branch"));
+    assert!(!provider.contains("client-branch"));
+    assert!(!provider.contains("createIsomorphicFn"));
+}
+
+#[test]
+fn handler_environment_projection_preserves_mixed_graphs_and_rejects_opaque_uses() {
+    let source = r"
+        import { createMiddleware, createServerFn, createIsomorphicFn as iso } from '@tanstack/vue-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
+        export const first = createServerFn().middleware([client, server]).handler(() => iso().client(() => 'client-branch').server(() => 'server-branch')());
+    ";
+    let lower = |text| {
+        lower_many_server_functions_for_file_for_framework(
+            text,
+            Syntax::Ts,
+            "src/action.ts",
+            Framework::Vue,
+        )
+    };
+    let lowered = lower(source).unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("client-effect"));
+        assert!(!caller.contains("private-effect"));
+        assert!(!caller.contains("server-branch"));
+    }
+    assert!(lowered.providers[0].provider.code.contains("server-branch"));
+    assert!(!lowered.providers[0].provider.code.contains("client-branch"));
+    let multi = format!(
+        "{source}\nexport const second = createServerFn().middleware([client]).handler(() => iso().client(() => 'second-client').server(() => 'second-server')());"
+    );
+    let lowered = lower(&multi).unwrap();
+    assert_eq!(lowered.providers.len(), 2);
+    assert!(lowered.providers[0].provider.code.contains("server-branch"));
+    assert!(!lowered.providers[0].provider.code.contains("second-server"));
+    assert!(lowered.providers[1].provider.code.contains("second-server"));
+    assert!(!lowered.providers[1].provider.code.contains("server-branch"));
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("client-effect"));
+        assert!(!caller.contains("client-branch"));
+        assert!(!caller.contains("server-branch"));
+        assert!(!caller.contains("second-client"));
+        assert!(!caller.contains("second-server"));
+    }
+    let opaque = source.replace(
+        "next({ sendContext: { marker: 'client-effect' } })",
+        "iso().client(() => next()).server(() => next())()",
+    );
+    assert_eq!(
+        lower(&opaque),
+        Err(ServerFunctionLoweringError::UnsupportedModule)
+    );
+
+    let namespace = source
+        .replace(
+            "import { createMiddleware, createServerFn, createIsomorphicFn as iso }",
+            "import * as start from '@tanstack/vue-start';\n        import { createMiddleware, createServerFn, createIsomorphicFn as iso }",
+        )
+        .replace(
+            "next({ sendContext: { marker: 'client-effect' } })",
+            "start.createIsomorphicFn().client(() => next()).server(() => next({ context: { secret: 'namespace-private' } }))()",
+        );
+    assert!(
+        forge_start_compiler::transform_environment_functions(
+            &namespace,
+            Syntax::Ts,
+            Framework::Vue,
+            forge_start_compiler::EnvironmentTarget::Server,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        lower(&namespace),
+        Err(ServerFunctionLoweringError::UnsupportedModule)
+    );
+}
+
+#[test]
+fn projects_negated_alias_in_mixed_middleware_graph() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
+        const flag = globalThis.pick;
+        export const first = createServerFn().middleware(!flag ? [client] : [server]).handler(() => 'private-handler');
+    ";
+    let lowered =
+        lower_many_server_functions_for_file(source, Syntax::Ts, "src/action.ts").unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("!flag ? [client] : [server]"));
+        assert!(caller.contains("client-effect"));
+        assert!(!caller.contains("private-"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-effect")
+    );
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-handler")
+    );
+}
+
+#[test]
 fn projects_runtime_whole_array_middleware_choices() {
     let source = r"
         import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';

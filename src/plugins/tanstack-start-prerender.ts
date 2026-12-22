@@ -12,6 +12,8 @@ function pathSegments(path: string) {
     segments.some(
       (segment) =>
         !segment ||
+        segment === "." ||
+        segment === ".." ||
         /[^A-Za-z0-9._-]/.test(segment) ||
         segment.endsWith(".") ||
         windowsDeviceName.test(segment),
@@ -33,50 +35,146 @@ async function outputStat(path: string) {
   }
 }
 
-async function checkOutput(
-  outdir: string,
-  segments: string[],
-  createDirectories: boolean,
-) {
+async function checkOutput(outdir: string, segments: string[], createDirectories: boolean) {
   if (!(await outputStat(outdir))?.isDirectory()) {
-    throw new Error(
-      `Start prerender output root must be an existing directory: ${outdir}`,
-    );
+    throw new Error(`Start prerender output root must be an existing directory: ${outdir}`);
   }
   let directory = outdir;
   for (const segment of ["public", ...segments]) {
     directory = join(directory, segment);
     const stat = await outputStat(directory);
     if (stat && !stat.isDirectory()) {
-      throw new Error(
-        `Start prerender output directory is blocked: ${directory}`,
-      );
+      throw new Error(`Start prerender output directory is blocked: ${directory}`);
     }
     if (!stat && createDirectories) await mkdir(directory);
   }
   const file = join(directory, "index.html");
-  if (await outputStat(file))
-    throw new Error(`Start prerender output already exists: ${file}`);
+  if (await outputStat(file)) throw new Error(`Start prerender output already exists: ${file}`);
   return file;
+}
+
+function safeHref(href: string): boolean {
+  const rawPath = href.split(/[?#]/, 1)[0] ?? "";
+  return !!href && !/\\|%(?:2e|2f|5c)|\/\.{1,2}(?:\/|$)/i.test(rawPath);
+}
+
+function internalPath(href: string, base: URL): string | undefined {
+  if (!safeHref(href)) return undefined;
+  try {
+    const url = new URL(href, base);
+    if (url.origin !== "http://localhost" || url.username || url.password) return undefined;
+    pathSegments(url.pathname);
+    return url.pathname;
+  } catch {
+    return undefined;
+  }
+}
+
+function decodeHref(value: string): string | undefined {
+  let unknown = false;
+  const named: Record<string, string> = {
+    amp: "&",
+    apos: "'",
+    colon: ":",
+    gt: ">",
+    hyphen: "-",
+    lowbar: "_",
+    lt: "<",
+    num: "#",
+    period: ".",
+    quest: "?",
+    quot: '"',
+    sol: "/",
+  };
+  const decoded = value.replace(
+    /&(#(?:x[0-9a-f]+|[0-9]+);?|[a-z][a-z0-9]*;)/gi,
+    (match, entity: string) => {
+      if (entity.startsWith("#")) {
+        const number = entity.slice(1).replace(/;$/, "");
+        const codepoint =
+          number[0]?.toLowerCase() === "x"
+            ? Number.parseInt(number.slice(1), 16)
+            : Number.parseInt(number, 10);
+        if (codepoint > 0 && codepoint <= 0x10ffff && !(codepoint >= 0xd800 && codepoint <= 0xdfff))
+          return String.fromCodePoint(codepoint);
+      } else {
+        const name = entity.slice(0, -1);
+        if (Object.hasOwn(named, name)) return named[name]!;
+      }
+      unknown = true;
+      return match;
+    },
+  );
+  return unknown ? undefined : decoded;
+}
+
+async function crawlPaths(body: ArrayBuffer, path: string): Promise<string[]> {
+  const paths = new Set<string>();
+  const documentUrl = new URL(path, "http://localhost");
+  const hrefs: string[] = [];
+  let baseHref: string | undefined;
+  const response = new HTMLRewriter()
+    .on("base[href]", {
+      element(element) {
+        if (baseHref === undefined) baseHref = element.getAttribute("href") ?? "";
+      },
+    })
+    .on("a[href]", {
+      element(element) {
+        const attribute = element.getAttribute("href");
+        const href = attribute && decodeHref(attribute)?.trim();
+        if (href) hrefs.push(href);
+      },
+    })
+    .transform(new Response(body));
+  await response.arrayBuffer();
+  let base = documentUrl;
+  if (baseHref !== undefined) {
+    const href = decodeHref(baseHref)?.trim();
+    if (href === undefined) {
+      base = new URL("http://invalid.invalid");
+    } else if (href) {
+      try {
+        base = safeHref(href) ? new URL(href, documentUrl) : new URL("http://invalid.invalid");
+      } catch {
+        base = new URL("http://invalid.invalid");
+      }
+    }
+  }
+  for (const href of hrefs) {
+    const discovered = internalPath(href, base);
+    if (discovered && !/\.css$/i.test(discovered)) paths.add(discovered);
+  }
+  return [...paths].sort();
 }
 
 export async function prerenderStartPaths({
   outdir,
   handler,
   paths,
+  crawlLinks = false,
+  maxPages = 1000,
+  maxRedirects = 5,
 }: {
   outdir: string;
   handler: { fetch(request: Request): Response | Promise<Response> };
   paths: readonly string[];
+  crawlLinks?: boolean;
+  maxPages?: number;
+  maxRedirects?: number;
 }): Promise<void> {
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1)
+    throw new Error("Start prerender maxPages must be a positive safe integer");
+  if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0)
+    throw new Error("Start prerender maxRedirects must be a non-negative safe integer");
+  if (paths.length > maxPages) throw new Error(`Start prerender maxPages exceeded: ${maxPages}`);
   const root = resolve(outdir);
-  const outputFiles = new Set<string>();
+  const outputFiles = new Map<string, string>();
   const pages = paths.map((path) => {
     const segments = pathSegments(path);
     const file = [...segments, "index.html"].join("/").toLowerCase();
-    if (outputFiles.has(file))
-      throw new Error(`Start prerender output collision for ${path}`);
-    outputFiles.add(file);
+    if (outputFiles.has(file)) throw new Error(`Start prerender output collision for ${path}`);
+    outputFiles.set(file, path.replace(/\/$/, "") || "/");
     return { path, segments };
   });
 
@@ -84,24 +182,34 @@ export async function prerenderStartPaths({
     let parent = "";
     for (const segment of segments) {
       parent += segment.toLowerCase();
-      if (outputFiles.has(parent))
-        throw new Error(`Start prerender output collision for ${path}`);
+      if (outputFiles.has(parent)) throw new Error(`Start prerender output collision for ${path}`);
       parent += "/";
     }
     await checkOutput(root, segments, false);
   }
 
-  for (const { path, segments } of pages) {
-    const request = new Request(new URL(path, "http://localhost"), {
-      headers: { accept: "text/html" },
-      redirect: "manual",
-    });
-    const response = await handler.fetch(request);
-    const mime = response.headers
-      .get("content-type")
-      ?.split(";", 1)[0]
-      ?.trim()
-      .toLowerCase();
+  for (let index = 0; index < pages.length; index++) {
+    const { path, segments } = pages[index]!;
+    let requestPath = path;
+    const redirects = new Set([path.replace(/\/$/, "") || "/"]);
+    let response: Response;
+    for (let count = 0; ; count++) {
+      const request = new Request(new URL(requestPath, "http://localhost"), {
+        headers: { accept: "text/html" },
+        redirect: "manual",
+      });
+      response = await handler.fetch(request);
+      if (!crawlLinks || !redirectStatuses.has(response.status)) break;
+      const location = response.headers.get("location")?.trim();
+      const target = location && internalPath(location, new URL(request.url));
+      const canonical = target?.replace(/\/$/, "") || "/";
+      void response.body?.cancel().catch(() => {});
+      if (!target || /\.css$/i.test(target) || count >= maxRedirects || redirects.has(canonical))
+        throw new Error(`Cannot prerender Start path ${path}: invalid or excessive redirect`);
+      redirects.add(canonical);
+      requestPath = target;
+    }
+    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     const refusal =
       redirectStatuses.has(response.status) || response.redirected
         ? `redirect (${response.status})`
@@ -116,6 +224,27 @@ export async function prerenderStartPaths({
     }
 
     const body = await response.arrayBuffer();
+    if (crawlLinks) {
+      for (const discovered of await crawlPaths(body, requestPath)) {
+        const discoveredSegments = pathSegments(discovered);
+        const output = [...discoveredSegments, "index.html"].join("/").toLowerCase();
+        const canonical = discovered.replace(/\/$/, "") || "/";
+        const existing = outputFiles.get(output);
+        if (existing === canonical) continue;
+        if (
+          existing ||
+          [...outputFiles.keys()].some(
+            (file) => file.startsWith(`${output}/`) || output.startsWith(`${file}/`),
+          )
+        )
+          throw new Error(`Start prerender output collision for ${discovered}`);
+        if (pages.length >= maxPages)
+          throw new Error(`Start prerender maxPages exceeded: ${maxPages}`);
+        await checkOutput(root, discoveredSegments, false);
+        outputFiles.set(output, canonical);
+        pages.push({ path: discovered, segments: discoveredSegments });
+      }
+    }
     const file = await checkOutput(root, segments, true);
     try {
       await writeFile(file, new Uint8Array(body), { flag: "wx" });

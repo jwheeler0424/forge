@@ -90,9 +90,22 @@ tanstackStart: {
 },
 ```
 
-After a Forge-managed `forge build`, Forge sends an anonymous `GET` with `Accept: text/html` through the built Start handler for each path. The example writes `dist/public/index.html` and `dist/public/posts/first/index.html`, alongside the browser assets. Dynamic routes need concrete URLs; Forge does not discover routes or expand patterns. Only list public pages whose loader output is safe to publish.
+After a Forge-managed `forge build`, Forge sends an anonymous `GET` with `Accept: text/html` through the built Start handler for each path. The example writes `dist/public/index.html` and `dist/public/posts/first/index.html`, alongside the browser assets. Dynamic routes need concrete URLs; Forge does not enumerate routes or expand patterns. Only list public pages whose loader output is safe to publish.
 
-Use root-relative paths without query strings, fragments, encoded segments, or traversal. Redirects, non-200 responses, non-HTML responses, output collisions, and pre-existing destination files fail the build. Use a clean output directory for repeat builds. Prerendering does not remove prior output or roll back pages already written if a later request fails.
+To discover linked documents, opt in to crawling from those paths:
+
+```ts
+tanstackStart: {
+  prerenderPaths: ["/"],
+  prerenderCrawlLinks: true,
+  prerenderMaxPages: 1000,
+  prerenderMaxRedirects: 5,
+},
+```
+
+`prerenderCrawlLinks` defaults to `false` to preserve exact-path behavior; set it to `false` explicitly to disable discovery. When enabled, Forge follows same-origin HTML anchor links and same-origin redirects, resolving relative links against the final URL. Stylesheet links are not crawled. Query strings and fragments are discarded from discovered links. Crawling can publish every reachable public page, so review links and loader data before enabling it. `prerenderMaxPages` is a positive safe integer counting seeds and discovered pages (default 1000); `prerenderMaxRedirects` is a non-negative safe integer per page (default 5). Exceeding either limit fails the build.
+
+Use root-relative seed paths without query strings, fragments, encoded segments, or traversal. With crawling disabled redirects fail; with it enabled unsafe, cyclic, or excessive redirects fail. Non-200 responses, non-HTML responses, output collisions, and pre-existing destination files also fail the build. Use a clean output directory for repeat builds. Prerendering does not remove prior output or roll back pages already written if a later request fails.
 
 An omitted or empty list does nothing. `forge dev` and `forge start` do not prerender; `forge start` still serves the built request handler. To serve the static files directly, deploy `dist/public` to a host that resolves directory URLs to `index.html`. If you delegate to a framework build script, use that framework's prerender configuration instead.
 

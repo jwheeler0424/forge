@@ -1,0 +1,1 @@
+import "./report-view.css"; export const label = "local-closure-proof";

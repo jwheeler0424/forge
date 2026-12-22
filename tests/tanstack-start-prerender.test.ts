@@ -1,13 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,6 +20,203 @@ function html(body: string) {
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 }
+
+test("crawls same-origin HTML anchors in deterministic order", async () => {
+  await withOutput(async (outdir) => {
+    const visited: string[] = [];
+    const handler = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        visited.push(path);
+        return html(
+          path === "/"
+            ? `<link rel="stylesheet" href="/styles.css"><a href="/z#part">Z</a><a href='/a?x=1&amp;y=2'>A</a><a href="https://other.test/no">offsite</a><script>"<a href='/fake'>"</script>`
+            : "<p>page</p>",
+        );
+      },
+    };
+
+    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+
+    expect(visited).toEqual(["/", "/a", "/z"]);
+    expect(await readFile(join(outdir, "public", "a", "index.html"), "utf8")).toBe("<p>page</p>");
+  });
+});
+
+test("follows bounded same-origin redirects and resolves links from the final URL", async () => {
+  await withOutput(async (outdir) => {
+    const visited: string[] = [];
+    const handler = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        visited.push(path);
+        if (path === "/start")
+          return new Response(null, { status: 302, headers: { location: "/dir/page" } });
+        return html(path === "/dir/page" ? '<a href="child">child</a>' : path);
+      },
+    };
+    await prerenderStartPaths({ outdir, handler, paths: ["/start"], crawlLinks: true });
+    expect(visited).toEqual(["/start", "/dir/page", "/dir/child"]);
+    expect(await readFile(join(outdir, "public", "start", "index.html"), "utf8")).toBe(
+      '<a href="child">child</a>',
+    );
+  });
+});
+
+test("rejects unsafe, cyclic, and excessive redirects without leaving the origin", async () => {
+  for (const [location, reason] of [
+    ["https://outside.test/escape", "redirect"],
+    ["/%2e%2e/escape", "redirect"],
+    ["/start", "redirect"],
+  ] as const) {
+    await withOutput(async (outdir) => {
+      let calls = 0;
+      const handler = {
+        fetch() {
+          calls++;
+          return new Response(null, { status: 302, headers: { location } });
+        },
+      };
+      await expect(
+        prerenderStartPaths({ outdir, handler, paths: ["/start"], crawlLinks: true }),
+      ).rejects.toThrow(reason);
+      expect(calls).toBe(1);
+    });
+  }
+  await withOutput(async (outdir) => {
+    let calls = 0;
+    const handler = {
+      fetch() {
+        return new Response(null, { status: 302, headers: { location: `/next${++calls}` } });
+      },
+    };
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true, maxRedirects: 2 }),
+    ).rejects.toThrow("redirect");
+    expect(calls).toBe(3);
+  });
+});
+
+test("bounds seeds and discovered pages and reports output collisions", async () => {
+  await withOutput(async (outdir) => {
+    const handler = { fetch: () => html('<a href="/one">one</a><a href="/two">two</a>') };
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/a", "/b"], maxPages: 1 }),
+    ).rejects.toThrow("maxPages");
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true, maxPages: 2 }),
+    ).rejects.toThrow("maxPages");
+  });
+  await withOutput(async (outdir) => {
+    const handler = { fetch: () => html('<a href="/One">one</a><a href="/one">other</a>') };
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true }),
+    ).rejects.toThrow("collision");
+  });
+});
+
+test("ignores unsafe links and deduplicates canonical trailing-slash aliases", async () => {
+  await withOutput(async (outdir) => {
+    const visited: string[] = [];
+    const handler = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        visited.push(path);
+        return html(
+          path === "/"
+            ? `<a href="/ok">ok</a><a href="/ok/">again</a>
+          <a href="/%2e%2e/escape">escape</a><a href="/a%2fb">slash</a>
+          <a href="//outside.test/no">offsite</a><a href="/CON">device</a>
+          <a href="/screen.css">stylesheet</a><a href="mailto:test@example.test">mail</a>`
+            : "ok",
+        );
+      },
+    };
+    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+    expect(visited).toEqual(["/", "/ok"]);
+  });
+});
+
+test("decodes HTML character references and rejects noncanonical absolute paths", async () => {
+  await withOutput(async (outdir) => {
+    const visited: string[] = [];
+    const handler = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        visited.push(path);
+        return html(
+          path === "/"
+            ? `<a href="/caf&#101;">entity</a>
+          <a href="/nested/../escape">noncanonical</a>`
+            : "ok",
+        );
+      },
+    };
+    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+    expect(visited).toEqual(["/", "/cafe"]);
+  });
+});
+
+test("resolves links against the first HTML base without leaving the origin", async () => {
+  for (const [base, expected] of [
+    ["/docs/", ["/", "/docs/child", "/local"]],
+    ["https://outside.test/docs/", ["/", "/local"]],
+  ] as const) {
+    await withOutput(async (outdir) => {
+      const visited: string[] = [];
+      const handler = {
+        fetch(request: Request) {
+          const path = new URL(request.url).pathname;
+          visited.push(path);
+          return html(
+            path === "/"
+              ? `<base href="${base}"><base href="/ignored/">
+            <a href="child">child</a><a href="http://localhost/local">local</a>`
+              : "ok",
+          );
+        },
+      };
+      await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+      expect(visited).toEqual([...expected]);
+    });
+  }
+});
+
+test("validates limits before fetching and refuses discovered output conflicts", async () => {
+  await withOutput(async (outdir) => {
+    let calls = 0;
+    const handler = {
+      fetch() {
+        calls++;
+        return html('<a href="/index.html/child">collision</a>');
+      },
+    };
+    for (const options of [
+      { maxPages: 0 },
+      { maxPages: Infinity },
+      { maxRedirects: -1 },
+      { maxRedirects: 0.5 },
+    ]) {
+      await expect(
+        prerenderStartPaths({ outdir, handler, paths: ["/"], ...options }),
+      ).rejects.toThrow("Start prerender max");
+    }
+    expect(calls).toBe(0);
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true }),
+    ).rejects.toThrow("collision");
+    await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+  });
+  await withOutput(async (outdir) => {
+    await mkdir(join(outdir, "public", "taken"), { recursive: true });
+    await writeFile(join(outdir, "public", "taken", "index.html"), "existing");
+    const handler = { fetch: () => html('<a href="/taken">taken</a>') };
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true }),
+    ).rejects.toThrow("already exists");
+    expect(await readFile(join(outdir, "public", "taken", "index.html"), "utf8")).toBe("existing");
+  });
+});
 
 test("prerenders only explicit paths through a built default fetch handler", async () => {
   await withOutput(async (outdir) => {
@@ -51,21 +240,12 @@ test("prerenders only explicit paths through a built default fetch handler", asy
 
     await prerenderStartPaths({ outdir, handler, paths: ["/", "/posts/42/"] });
 
-    expect(await readFile(join(outdir, "public", "index.html"), "utf8")).toBe(
-      "<!doctype html>/",
+    expect(await readFile(join(outdir, "public", "index.html"), "utf8")).toBe("<!doctype html>/");
+    expect(await readFile(join(outdir, "public", "posts", "42", "index.html"), "utf8")).toBe(
+      "<!doctype html>/posts/42/",
     );
-    expect(
-      await readFile(
-        join(outdir, "public", "posts", "42", "index.html"),
-        "utf8",
-      ),
-    ).toBe("<!doctype html>/posts/42/");
-    expect(await readFile(join(outdir, "public", "client.js"), "utf8")).toBe(
-      "client asset",
-    );
-    await expect(
-      access(join(outdir, "public", "posts", "index.html")),
-    ).rejects.toThrow();
+    expect(await readFile(join(outdir, "public", "client.js"), "utf8")).toBe("client asset");
+    await expect(access(join(outdir, "public", "posts", "index.html"))).rejects.toThrow();
   });
 });
 
@@ -104,9 +284,7 @@ test("rejects unsafe and colliding paths before calling the handler", async () =
       ["/Posts", "/posts"],
       ["/", "/index.html/nested"],
     ]) {
-      await expect(
-        prerenderStartPaths({ outdir, handler, paths }),
-      ).rejects.toThrow("collision");
+      await expect(prerenderStartPaths({ outdir, handler, paths })).rejects.toThrow("collision");
     }
     await expect(access(join(outdir, "public"))).rejects.toThrow();
   });
@@ -135,16 +313,12 @@ test("does not write redirects, non-200 responses, or non-HTML bodies", async ()
       ],
     ] as const) {
       const handler = { fetch: () => response };
-      await expect(
-        prerenderStartPaths({ outdir, handler, paths: ["/requested"] }),
-      ).rejects.toThrow(reason);
+      await expect(prerenderStartPaths({ outdir, handler, paths: ["/requested"] })).rejects.toThrow(
+        reason,
+      );
     }
-    await expect(
-      access(join(outdir, "public", "requested", "index.html")),
-    ).rejects.toThrow();
-    await expect(
-      access(join(outdir, "public", "elsewhere", "index.html")),
-    ).rejects.toThrow();
+    await expect(access(join(outdir, "public", "requested", "index.html"))).rejects.toThrow();
+    await expect(access(join(outdir, "public", "elsewhere", "index.html"))).rejects.toThrow();
   });
 });
 
@@ -168,12 +342,8 @@ test("protects existing files and refuses symlinked output directories", async (
         prerenderStartPaths({ outdir, handler, paths: ["/valid", path] }),
       ).rejects.toThrow("Start prerender output");
     }
-    expect(await readFile(join(publicDir, "index.html"), "utf8")).toBe(
-      "existing page",
-    );
-    expect(await readFile(join(publicDir, "asset"), "utf8")).toBe(
-      "existing asset",
-    );
+    expect(await readFile(join(publicDir, "index.html"), "utf8")).toBe("existing page");
+    expect(await readFile(join(publicDir, "asset"), "utf8")).toBe("existing asset");
     await expect(access(join(outsidePublic, "page"))).rejects.toThrow();
   });
 });
@@ -190,9 +360,9 @@ test("does not overwrite a file created after output preflight", async () => {
       },
     };
 
-    await expect(
-      prerenderStartPaths({ outdir, handler, paths: ["/"] }),
-    ).rejects.toThrow("Start prerender output");
+    await expect(prerenderStartPaths({ outdir, handler, paths: ["/"] })).rejects.toThrow(
+      "Start prerender output",
+    );
     expect(await readFile(dest, "utf8")).toBe("late asset");
   });
 });

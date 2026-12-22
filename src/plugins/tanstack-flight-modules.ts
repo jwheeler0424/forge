@@ -667,7 +667,7 @@ codec.setServerCallback(async (id, args) => {
       : ""
   }
   const body = await codec.encodeReply(args);
-  if (typeof body !== "string") throw new Error("Forge Flight only supports scalar Server Function arguments");
+  if (typeof body !== "string") throw new Error("Forge Flight only supports text-encoded Server Function arguments");
   const response = await fetch(${literal(actionEndpoint)}, {
     method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
     headers: { "content-type": "text/plain", "x-forge-flight-action": id }, body,
@@ -695,10 +695,58 @@ ${isSsr ? "" : "export function createFromFetch(response) { return codec.createF
     if (graph === "rsc" && id === functionsId) {
       return `import { ${nativeForms?.size ? "decodeFormState, " : ""}decodeReply, registerServerReference, renderToReadableStream } from "${parcel}/server.node";
 const actions = new Map();
-const registered = new WeakSet();
+const registered = new WeakMap();
 const asyncPrototype = Object.getPrototypeOf(async function () {});
 const scalar = (value) => value === null || typeof value === "boolean" ||
   typeof value === "string" || Number.isFinite(value);
+function compatibleCaptures(values) {
+  const active = new WeakSet();
+  const complete = new WeakSet();
+  function visit(value, depth) {
+    if (typeof value === "number") return true;
+    if (typeof value === "bigint") return String(value).length <= 300;
+    if (scalar(value)) return true;
+    if (!value || typeof value !== "object" || depth > 64 || active.has(value)) return false;
+    if (complete.has(value)) return true;
+    const array = Array.isArray(value);
+    if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) return false;
+    active.add(value);
+    const keys = Reflect.ownKeys(value);
+    if (array && (keys.length !== value.length + 1 || keys[keys.length - 1] !== "length")) return false;
+    for (const key of keys) {
+      if (array && key === "length") continue;
+      if (typeof key !== "string" || key.includes(":") || key === "__proto__" || key === "constructor" || key === "prototype") return false;
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (!property || !property.enumerable || !("value" in property) || !visit(property.value, depth + 1)) return false;
+    }
+    active.delete(value);
+    complete.add(value);
+    return true;
+  }
+  return values.every(value => visit(value, 0));
+}
+function compatibleModel(model, captures) {
+  if (!Array.isArray(model) || model.length < captures || model.length > 32) return false;
+  const completed = new Set();
+  function visit(value, path, depth) {
+    if (typeof value === "string") {
+      return !value.startsWith("$") || value.startsWith("$$") || completed.has(value) ||
+        ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) ||
+        (value.startsWith("$n") && value.length <= 302 && /^-?(?:0|[1-9][0-9]*)$/.test(value.slice(2)));
+    }
+    if (scalar(value)) return true;
+    if (!value || typeof value !== "object" || depth > 64) return false;
+    for (const [key, child] of Object.entries(value)) {
+      if (key.includes(":") || key === "__proto__" || key === "constructor" || key === "prototype" ||
+          !visit(child, path + ":" + key, depth + 1)) return false;
+    }
+    completed.add(path);
+    return true;
+  }
+  return model.every((value, index) => index < captures
+    ? visit(value, "$0:" + index, 0)
+    : scalar(value) && (typeof value !== "string" || !value.startsWith("$") || value.startsWith("$$")));
+}
 let sealed = false;
 function register(moduleId, name, fn, captures = 0) {
   const id = moduleId + "#" + name;
@@ -707,7 +755,7 @@ function register(moduleId, name, fn, captures = 0) {
     throw new Error("Forge Flight requires a unique top-level async Server Function registration");
   }
   actions.set(id, { action: registerServerReference(fn, moduleId, name), captures });
-  registered.add(fn);
+  registered.set(fn, captures);
   return fn;
 }
 export function registerFlightServerFunction(name, fn) {
@@ -723,8 +771,8 @@ export function registerFlightFileFunction(name, fn, captures = 0) {
   return register("forge:file", name, fn, captures);
 }
 export function bindFlightFileFunction(fn, ...captures) {
-  if (!registered.has(fn) || !captures.every(scalar)) {
-    throw new Error("Forge Flight only supports scalar inline action captures");
+  if (!registered.has(fn) || registered.get(fn) !== captures.length || !compatibleCaptures(captures)) {
+    throw new Error("Forge Flight only supports compatible plain-data inline action captures");
   }
   return fn.bind(null, ...captures);
 }
@@ -845,9 +893,7 @@ export async function dispatchFlightServerFunction(request) {
       body += decoder.decode();
     } finally { reader.releaseLock(); }
     const model = JSON.parse(body);
-    if (!Array.isArray(model) || model.length < captures || model.length > 32 || !model.every(value => value === null ||
-      typeof value === "boolean" || Number.isFinite(value) ||
-      (typeof value === "string" && (!value.startsWith("$") || value.startsWith("$$"))))) {
+    if (!compatibleModel(model, captures)) {
       return new Response(null, { status: 400 });
     }
     args = await decodeReply(body);

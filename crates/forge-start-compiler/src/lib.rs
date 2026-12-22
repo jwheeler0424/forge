@@ -368,6 +368,11 @@ pub fn lower_many_server_functions_for_file_for_framework(
     if filename.contains('\0') {
         return Err(UnsupportedModule);
     }
+    if let Some(projected) = project_handler_environment(source, syntax, framework)? {
+        return lower_many_server_functions_for_file_for_framework(
+            &projected, syntax, filename, framework,
+        );
+    }
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -463,6 +468,11 @@ pub fn lower_many_server_functions_for_framework(
     use ServerFunctionLoweringError::UnsupportedModule;
 
     validate_many_ids(ids)?;
+    if let Some(projected) = project_handler_environment(source, syntax, framework)? {
+        return lower_many_server_functions_for_framework(
+            &projected, syntax, ids, filename, framework,
+        );
+    }
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -1040,6 +1050,20 @@ fn lower_server_provider_ordered(
     use ServerFunctionLoweringError::UnsupportedModule;
 
     validate_function_id(function_id)?;
+    let framework = [Framework::React, Framework::Vue, Framework::Solid]
+        .into_iter()
+        .find(|framework| framework.start_module() == start_module)
+        .ok_or(UnsupportedModule)?;
+    if let Some(projected) = project_handler_environment(source, syntax, framework)? {
+        return lower_server_provider_ordered(
+            &projected,
+            syntax,
+            function_id,
+            filename,
+            source_order,
+            start_module,
+        );
+    }
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -1123,6 +1147,16 @@ fn lower_caller(
 
     let function_id = function_id.as_ref();
     validate_function_id(function_id)?;
+    if let Some(projected) = project_handler_environment(source, syntax, framework)? {
+        return lower_caller(
+            &projected,
+            syntax,
+            function_id,
+            rpc_path,
+            rpc_factory,
+            framework,
+        );
+    }
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -1163,6 +1197,72 @@ fn lower_caller(
          const caller = createServerFn({{ method: \"{method}\" }}).handler({rpc_factory}(\"{function_id}\"));\n\
          export {{ caller as {export_name} }};\n"
     ))
+}
+
+fn project_handler_environment(
+    source: &str,
+    syntax: Syntax,
+    framework: Framework,
+) -> Result<Option<String>, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let mut helpers = Vec::new();
+    for statement in &program.body {
+        let Statement::ImportDeclaration(import) = statement else {
+            continue;
+        };
+        if import.source.value != framework.start_module() || import.import_kind.is_type() {
+            continue;
+        }
+        for specifier in import.specifiers.iter().flatten() {
+            if let ImportDeclarationSpecifier::ImportSpecifier(named) = specifier
+                && !named.import_kind.is_type()
+                && matches!(
+                    named.imported.name().as_str(),
+                    "createClientOnlyFn" | "createServerOnlyFn" | "createIsomorphicFn"
+                )
+            {
+                helpers.push(named.local.symbol_id.get().ok_or(UnsupportedModule)?);
+            }
+        }
+    }
+    if helpers.is_empty() {
+        return Ok(None);
+    }
+    let analysis = analyze_module(&semantic, framework.start_module());
+    let handlers: Vec<_> = analysis.inspections.iter().filter_map(|inspection| {
+        let node = semantic.nodes().iter().find(|node| matches!(node.kind(), AstKind::CallExpression(call) if SourceSpan::from_oxc(call.span) == inspection.factory_span))?;
+        let AstKind::CallExpression(call) = node.kind() else { return None; };
+        inspect_factory(call, semantic.nodes().ancestor_kinds(node.id()), true).ok().map(|plan| plan.handler_span)
+    }).collect();
+    if helpers.into_iter().any(|symbol| {
+        let references: Vec<_> = semantic.scoping().get_resolved_references(symbol).collect();
+        references.is_empty()
+            || references.into_iter().any(|reference| {
+                let span = semantic.nodes().get_node(reference.node_id()).span();
+                !handlers
+                    .iter()
+                    .any(|handler| handler.start <= span.start && span.end <= handler.end)
+            })
+    }) {
+        return Err(UnsupportedModule);
+    }
+    let projected =
+        transform_environment_functions(source, syntax, framework, EnvironmentTarget::Server)
+            .map_err(|error| match error {
+                EnvironmentTransformError::Syntax(error) => {
+                    ServerFunctionLoweringError::Syntax(error)
+                }
+                _ => UnsupportedModule,
+            })?;
+    if projected == source {
+        return Err(UnsupportedModule);
+    }
+    Ok(Some(projected))
 }
 
 fn emit_client_declarations<'binding>(
@@ -1412,6 +1512,9 @@ impl PredicateScope<'_> {
             Expression::BooleanLiteral(_) => true,
             Expression::Identifier(reference) => resolved_symbol(self.scoping, reference)
                 .is_some_and(|symbol| self.aliases.iter().any(|alias| alias.symbol == symbol)),
+            Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
+                self.projectable(&unary.argument)
+            }
             Expression::StaticMemberExpression(member) if !member.optional => {
                 matches!(&member.object, Expression::Identifier(reference)
                     if reference.name == "globalThis" && resolved_symbol(self.scoping, reference).is_none())
