@@ -723,10 +723,29 @@ function compatibleCaptures(values) {
     complete.add(value);
     return true;
   }
-  return values.every(value => visit(value, 0));
+  if (!values.every(value => visit(value, 0))) return false;
+  const paths = new WeakMap([[values, "$0"]]);
+  let root = true;
+  const encoded = JSON.stringify(values, function (key, value) {
+    if (value && typeof value === "object") {
+      if (root) { root = false; return value; }
+      const path = paths.get(value);
+      if (path !== undefined) return path;
+      paths.set(value, paths.get(this) + ":" + key);
+      return value;
+    }
+    if (typeof value === "string") return value.startsWith("$") ? "$" + value : value;
+    if (typeof value === "bigint") return "$n" + value;
+    if (typeof value === "number") {
+      if (Object.is(value, -0)) return "$-0";
+      if (!Number.isFinite(value)) return "$" + value;
+    }
+    return value;
+  });
+  return new TextEncoder().encode(encoded).byteLength <= 16_384;
 }
 function compatibleModel(model, captures) {
-  if (!Array.isArray(model) || model.length < captures || model.length > 32) return false;
+  if (!Array.isArray(model) || model.length < captures || model.length > captures + 32) return false;
   const completed = new Set();
   function visit(value, path, depth) {
     if (typeof value === "string") {
@@ -777,6 +796,41 @@ export function bindFlightFileFunction(fn, ...captures) {
   return fn.bind(null, ...captures);
 }
 export function sealFlightServerFunctions() { sealed = true; }
+async function readFlightBody(request, limit) {
+  const reader = request.body.getReader();
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), 10_000);
+  const abort = AbortSignal.any([request.signal, timeout.signal]);
+  let rejectRead;
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+    rejectRead?.(abort.reason);
+  };
+  abort.addEventListener("abort", cancel, { once: true });
+  try {
+    if (abort.aborted) { cancel(); return { status: 408 }; }
+    const bytes = new Uint8Array(limit);
+    let size = 0;
+    for (;;) {
+      const { done, value } = await new Promise((resolve, reject) => {
+        rejectRead = reject;
+        reader.read().then(resolve, reject);
+      });
+      rejectRead = undefined;
+      abort.throwIfAborted();
+      if (done) return { bytes: bytes.subarray(0, size) };
+      if (size + value.byteLength > limit) { cancel(); return { status: 413 }; }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+  } catch { return { status: abort.aborted ? 408 : 400 }; }
+  finally {
+    rejectRead = undefined;
+    clearTimeout(timer);
+    abort.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
 ${
   nativeForms?.size
     ? `
@@ -796,30 +850,13 @@ export async function dispatchNativeForm(request) {
   const length = request.headers.get("content-length");
   if (length !== null && !/^\\d+$/.test(length)) return formError(400);
   if (length !== null && Number(length) > formLimit) return formError(413);
-  const reader = request.body.getReader();
-  const abort = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]);
-  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const body = await readFlightBody(request, formLimit);
+  if (body.status) return formError(body.status);
   let submitted;
   try {
-    abort.throwIfAborted();
-    abort.addEventListener("abort", cancel, { once: true });
-    const bytes = new Uint8Array(formLimit);
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      abort.throwIfAborted();
-      if (done) break;
-      if (size + value.byteLength > formLimit) { cancel(); return formError(413); }
-      bytes.set(value, size);
-      size += value.byteLength;
-    }
-    if (length !== null && Number(length) !== size) return formError(400);
-    submitted = await new Response(bytes.subarray(0, size), { headers: { "content-type": type } }).formData();
-  } catch { return formError(abort.aborted ? 408 : 400); }
-  finally {
-    abort.removeEventListener("abort", cancel);
-    reader.releaseLock();
-  }
+    if (length !== null && Number(length) !== body.bytes.byteLength) return formError(400);
+    submitted = await new Response(body.bytes, { headers: { "content-type": type } }).formData();
+  } catch { return formError(400); }
   let reference;
   let count = 0;
   const metadata = new Map();
@@ -875,24 +912,17 @@ export async function dispatchFlightServerFunction(request) {
   if (request.headers.get("content-type") !== "text/plain" || !request.body) return new Response(null, { status: 415 });
   let args;
   try {
-    const reader = request.body.getReader();
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    let bytes = 0;
-    let body = "";
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > 16_384) {
-          void reader.cancel().catch(() => {});
-          return new Response(null, { status: 413 });
-        }
-        body += decoder.decode(value, { stream: true });
-      }
-      body += decoder.decode();
-    } finally { reader.releaseLock(); }
+    const read = await readFlightBody(request, captures ? 32_767 : 16_384);
+    if (read.status) return new Response(null, { status: read.status });
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(read.bytes);
     const model = JSON.parse(body);
+    if (captures && Array.isArray(model)) {
+      const encoder = new TextEncoder();
+      if (encoder.encode(JSON.stringify(model.slice(0, captures))).byteLength > 16_384 ||
+          encoder.encode(JSON.stringify(model.slice(captures))).byteLength > 16_384) {
+        return new Response(null, { status: 413 });
+      }
+    }
     if (!compatibleModel(model, captures)) {
       return new Response(null, { status: 400 });
     }

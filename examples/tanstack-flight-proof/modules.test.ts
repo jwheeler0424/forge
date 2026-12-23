@@ -119,6 +119,42 @@ test("dispatches shared object captures through the pinned Parcel decoder", asyn
   expect(result.body).toContain("identity preserved");
 });
 
+test("dispatches the maximum capture count alongside bounded ordinary arguments", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const script = `${generated}
+    async function action(...values) { return values.length; }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 32);
+    bindFlightFileFunction(action, ...Array(32).fill(1));
+    const results = [];
+    for (const count of [1, 32, 33]) {
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST",
+        headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" },
+        body: JSON.stringify([...Array(32).fill(1), ...Array(count).fill("argument")])
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify(results));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const results = JSON.parse(output) as { status: number; body: string }[];
+  expect(results.map((result) => result.status)).toEqual([200, 200, 400]);
+  expect(results[0]!.body).toContain("33");
+  expect(results[1]!.body).toContain("64");
+});
+
 test("round-trips Parcel numeric capture markers without losing values", async () => {
   const require = createRequire(join(root, "package.json"));
   const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
@@ -159,6 +195,146 @@ test("round-trips Parcel numeric capture markers without losing values", async (
   const result = JSON.parse(output) as { status: number; body: string };
   expect(result.status).toBe(200);
   expect(result.body).toContain("exact");
+});
+
+test("real Flight runtime rejects cyclic captures and oversized encoded arguments", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const atLimit = await encodeReply(["x".repeat(16_380)]);
+  const overLimit = await encodeReply(["x".repeat(16_381)]);
+  expect(typeof atLimit).toBe("string");
+  expect(typeof overLimit).toBe("string");
+  expect(new TextEncoder().encode(atLimit as string).length).toBe(16_384);
+  expect(new TextEncoder().encode(overLimit as string).length).toBe(16_385);
+  expect(atLimit).toBe(JSON.stringify(["x".repeat(16_380)]));
+  expect(overLimit).toBe(JSON.stringify(["x".repeat(16_381)]));
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const script = `${generated}
+    let calls = 0;
+    async function action(value) { calls++; return value.length; }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 1);
+    const cycle = {}; cycle.self = cycle;
+    let cyclicRejected = false;
+    try { bindFlightFileFunction(action, cycle); } catch { cyclicRejected = true; }
+    const statuses = [];
+    for (const length of [16_380, 16_381]) {
+      const body = JSON.stringify(["x".repeat(length)]);
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST",
+        headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" },
+        body
+      }));
+      statuses.push(response.status);
+      await response.body?.cancel();
+    }
+    console.log(JSON.stringify({ cyclicRejected, statuses, calls }));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ cyclicRejected: true, statuses: [200, 413], calls: 1 });
+});
+
+test("bounds encoded captures before binding and leaves room for call arguments", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const script = `${generated}
+    async function action(capture, argument) { return capture.length + argument.length; }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 1);
+    const accepted = "x".repeat(16_380);
+    const rejected = "x".repeat(16_381);
+    bindFlightFileFunction(action, accepted);
+    let oversizedRejected = false;
+    try { bindFlightFileFunction(action, rejected); } catch { oversizedRejected = true; }
+    const results = [];
+    for (const length of [16_380, 16_381]) {
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST",
+        headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" },
+        body: JSON.stringify([accepted, "y".repeat(length)])
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ oversizedRejected, results }));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    oversizedRejected: boolean;
+    results: { status: number; body: string }[];
+  };
+  expect(result.oversizedRejected).toBe(true);
+  expect(result.results.map((entry) => entry.status)).toEqual([200, 413]);
+  expect(result.results[0]!.body).toContain("32760");
+});
+
+test("matches Parcel byte boundaries for escaped, multibyte, and shared captures", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const runtime = new Function(
+    "registerServerReference",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { registerFlightFileFunction, bindFlightFileFunction };",
+  )((fn: unknown) => fn) as {
+    registerFlightFileFunction(
+      name: string,
+      fn: () => Promise<void>,
+      captures: number,
+    ): () => Promise<void>;
+    bindFlightFileFunction(fn: () => Promise<void>, ...captures: unknown[]): unknown;
+  };
+  const action = runtime.registerFlightFileFunction("0123456789abcdef01234567", async () => {}, 1);
+  const size = async (value: unknown) => {
+    const encoded = await encodeReply([value]);
+    if (typeof encoded !== "string") throw new Error("Expected Parcel text encoding");
+    return new TextEncoder().encode(encoded).byteLength;
+  };
+  const shared = { value: "" };
+  for (const value of [
+    "é".repeat(8190),
+    '"'.repeat(8190),
+    "$" + "x".repeat(16_378),
+    [shared, shared],
+  ]) {
+    if (Array.isArray(value)) {
+      shared.value = "x".repeat(16_384 - (await size(value)));
+    }
+    expect(await size(value)).toBe(16_384);
+    expect(() => runtime.bindFlightFileFunction(action, value)).not.toThrow();
+    const oversized = Array.isArray(value) ? ((shared.value += "x"), value) : value + "x";
+    expect(await size(oversized)).toBeGreaterThan(16_384);
+    expect(() => runtime.bindFlightFileFunction(action, oversized)).toThrow(
+      "compatible plain-data",
+    );
+  }
 });
 
 test("renders and calls a captured reference through the pinned Parcel codecs", async () => {
@@ -292,6 +468,144 @@ test("captured references remain unavailable to native form dispatch", async () 
   ]);
   expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
   expect(output.trim()).toBe("404");
+});
+
+test("dispatches ordinary actions and native forms from the same registry", async () => {
+  const id = "forge:action#submit";
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const script = `${generated}
+    registerFlightServerFunction("plain", async (value) => "action:" + value);
+    registerFlightServerFunction("submit", async (previous, fields) => previous + Number(fields.get("amount")));
+    const action = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST",
+      headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:action#plain" },
+      body: JSON.stringify(["ok"])
+    }));
+    const fields = new FormData();
+    fields.set("amount", "3");
+    fields.set("$ACTION_REF_forge", "");
+    fields.set("$ACTION_forge:0", JSON.stringify({ id: ${JSON.stringify(id)}, bound: "$@1" }));
+    fields.set("$ACTION_forge:1", JSON.stringify([2]));
+    fields.set("$ACTION_KEY", "p/form");
+    const form = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: fields
+    }));
+    console.log(JSON.stringify({ status: action.status, body: await action.text(), form }));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as { status: number; body: string; form: unknown };
+  expect(result.status).toBe(200);
+  expect(result.body).toContain("action:ok");
+  expect(result.form).toEqual([5, "p/form", id, 0]);
+});
+
+test("aborts stalled action and form body reads even when cancellation stalls", async () => {
+  const id = "forge:action#submit";
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  let expire: (() => void) | undefined;
+  let timerCleared = false;
+  const runtime = new Function(
+    "registerServerReference",
+    "setTimeout",
+    "clearTimeout",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { registerFlightServerFunction, dispatchFlightServerFunction, dispatchNativeForm };",
+  )(
+    (fn: unknown) => fn,
+    (callback: () => void, delay: number) => {
+      expect(delay).toBe(10_000);
+      expire = callback;
+      return 42;
+    },
+    (timer: number) => {
+      expect(timer).toBe(42);
+      timerCleared = true;
+    },
+  ) as {
+    registerFlightServerFunction(name: string, fn: () => Promise<void>): void;
+    dispatchFlightServerFunction(request: Request): Promise<Response>;
+    dispatchNativeForm(request: Request): Promise<Response>;
+  };
+  let calls = 0;
+  runtime.registerFlightServerFunction("submit", async () => {
+    calls++;
+  });
+  for (const kind of ["action", "form"]) {
+    for (const reason of ["request", "timeout"]) {
+      timerCleared = false;
+      const controller = new AbortController();
+      let canceled = false;
+      let released = false;
+      let finishRead: ((result: ReadableStreamReadResult<Uint8Array>) => void) | undefined;
+      const request = {
+        method: "POST",
+        url: "https://example.test/form",
+        signal: controller.signal,
+        headers: new Headers({
+          origin: "https://example.test",
+          "content-type": kind === "form" ? "multipart/form-data; boundary=example" : "text/plain",
+          "x-forge-flight-action": id,
+        }),
+        body: {
+          getReader: () => ({
+            read: () =>
+              new Promise((resolve) => {
+                finishRead = resolve;
+              }),
+            cancel: () => {
+              canceled = true;
+              return new Promise(() => {});
+            },
+            releaseLock: () => {
+              released = true;
+            },
+          }),
+        },
+      } as unknown as Request;
+      const response =
+        kind === "form"
+          ? runtime.dispatchNativeForm(request)
+          : runtime.dispatchFlightServerFunction(request);
+      if (reason === "request") controller.abort();
+      else expire?.();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const status = await Promise.race([
+        response.then((value) => value.status),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve("stalled"), 100);
+        }),
+      ]);
+      clearTimeout(timer);
+      finishRead?.({ done: true, value: undefined });
+      await response;
+      expect({ kind, reason, status, canceled, released, timerCleared }).toEqual({
+        kind,
+        reason,
+        status: 408,
+        canceled: true,
+        released: true,
+        timerCleared: true,
+      });
+    }
+  }
+  expect(calls).toBe(0);
 });
 
 test("rejects captures that cannot round-trip as plain Parcel text data", () => {

@@ -3,6 +3,100 @@ import { join, resolve } from "node:path";
 
 const windowsDeviceName = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maxResponseBytes = 8 * 1024 * 1024;
+const maxResponseChunks = 16_384;
+const maxCollectedLinks = 10_000;
+const requestTimeoutMs = 30_000;
+
+async function readBody(
+  response: Response,
+  path: string,
+  signal: AbortSignal,
+): Promise<ArrayBuffer> {
+  if (!response.body) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  let body = new Uint8Array(0);
+  let size = 0;
+  let chunks = 0;
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw signal.reason;
+      if (done) break;
+      if (++chunks > maxResponseChunks)
+        throw new Error(
+          `Cannot prerender Start path ${path}: response chunks exceeds ${maxResponseChunks}`,
+        );
+      const nextSize = size + value.byteLength;
+      if (nextSize > maxResponseBytes)
+        throw new Error(
+          `Cannot prerender Start path ${path}: response body exceeds ${maxResponseBytes} bytes`,
+        );
+      if (nextSize > body.byteLength) {
+        const expanded = new Uint8Array(
+          Math.min(maxResponseBytes, Math.max(nextSize, body.byteLength * 2)),
+        );
+        expanded.set(body);
+        body = expanded;
+      }
+      body.set(value, size);
+      size = nextSize;
+    }
+    return body.slice(0, size).buffer;
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+async function requestPage(
+  handler: { fetch(request: Request): Response | Promise<Response> },
+  requestPath: string,
+  path: string,
+): Promise<{ response: Response; body: ArrayBuffer | undefined }> {
+  const controller = new AbortController();
+  const request = new Request(new URL(requestPath, "http://localhost"), {
+    headers: { accept: "text/html" },
+    redirect: "manual",
+    signal: controller.signal,
+  });
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`Cannot prerender Start path ${path}: request timed out`);
+      reject(error);
+      controller.abort(error);
+    }, requestTimeoutMs);
+  });
+  const operation = (async () => {
+    const response = await handler.fetch(request);
+    if (controller.signal.aborted) {
+      void response.body?.cancel().catch(() => {});
+      throw controller.signal.reason;
+    }
+    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    const body =
+      response.status === 200 && !response.redirected && mime === "text/html"
+        ? await readBody(response, path, controller.signal)
+        : undefined;
+    return { response, body };
+  })();
+  try {
+    return await Promise.race([operation, timeout]);
+  } catch (error) {
+    controller.abort(error);
+    throw error;
+  } finally {
+    clearTimeout(timer!);
+  }
+}
 
 function pathSegments(path: string) {
   if (path === "/") return [];
@@ -123,7 +217,11 @@ async function crawlPaths(body: ArrayBuffer, path: string): Promise<string[]> {
       element(element) {
         const attribute = element.getAttribute("href");
         const href = attribute && decodeHref(attribute)?.trim();
-        if (href) hrefs.push(href);
+        if (href) {
+          if (hrefs.length >= maxCollectedLinks)
+            throw new Error(`Start prerender collected links exceeds ${maxCollectedLinks}`);
+          hrefs.push(href);
+        }
       },
     })
     .transform(new Response(body));
@@ -193,15 +291,12 @@ export async function prerenderStartPaths({
     let requestPath = path;
     const redirects = new Set([path.replace(/\/$/, "") || "/"]);
     let response: Response;
+    let body: ArrayBuffer | undefined;
     for (let count = 0; ; count++) {
-      const request = new Request(new URL(requestPath, "http://localhost"), {
-        headers: { accept: "text/html" },
-        redirect: "manual",
-      });
-      response = await handler.fetch(request);
+      ({ response, body } = await requestPage(handler, requestPath, path));
       if (!crawlLinks || !redirectStatuses.has(response.status)) break;
       const location = response.headers.get("location")?.trim();
-      const target = location && internalPath(location, new URL(request.url));
+      const target = location && internalPath(location, new URL(requestPath, "http://localhost"));
       const canonical = target?.replace(/\/$/, "") || "/";
       void response.body?.cancel().catch(() => {});
       if (!target || /\.css$/i.test(target) || count >= maxRedirects || redirects.has(canonical))
@@ -223,9 +318,8 @@ export async function prerenderStartPaths({
       throw new Error(`Cannot prerender Start path ${path}: ${refusal}`);
     }
 
-    const body = await response.arrayBuffer();
     if (crawlLinks) {
-      for (const discovered of await crawlPaths(body, requestPath)) {
+      for (const discovered of await crawlPaths(body!, requestPath)) {
         const discoveredSegments = pathSegments(discovered);
         const output = [...discoveredSegments, "index.html"].join("/").toLowerCase();
         const canonical = discovered.replace(/\/$/, "") || "/";
@@ -247,7 +341,7 @@ export async function prerenderStartPaths({
     }
     const file = await checkOutput(root, segments, true);
     try {
-      await writeFile(file, new Uint8Array(body), { flag: "wx" });
+      await writeFile(file, new Uint8Array(body!), { flag: "wx" });
     } catch (error) {
       throw new Error(`Cannot write Start prerender output: ${file}`, {
         cause: error,

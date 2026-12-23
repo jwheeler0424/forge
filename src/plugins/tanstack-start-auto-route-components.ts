@@ -1,6 +1,6 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 
 const routerPackage = "@tanstack/react-router";
 export const autoRouteStylesId = "forge-start:auto-route-styles";
@@ -88,7 +88,6 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
   const { default: traverse } = dce("@babel/traverse") as {
     default(ast: unknown, visitors: Record<string, (path: Path) => void>): void;
   };
-  const canonicalRoot = realpathSync(root);
   return (file: string, id: string, source: string, css: readonly string[] = []) => {
     if (!/\.[jt]sx?$/.test(file) || !source.includes("createFileRoute") || /\beval\b/.test(source))
       return;
@@ -157,7 +156,6 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
             )
               return;
             const binding = scope.getBinding(view.name!);
-            const specifier = binding?.path.node;
             const declaration = binding?.path.parentPath?.node;
             if (binding && declaration?.type !== "ImportDeclaration") {
               if (!capabilities?.local) return;
@@ -267,12 +265,12 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               for (const [name, candidate] of bindings) {
                 if (
                   candidates.has(name) ||
-                  candidate.path.parentPath?.node.type === "ImportDeclaration" ||
                   !candidate.referencePaths.some((reference) =>
                     moved.some((container) => inside(reference.node, container)),
                   )
                 )
                   continue;
+                if (candidate.path.parentPath?.node.type === "ImportDeclaration") return;
                 if (candidate.constantViolations.length) return;
                 shared.push(name);
               }
@@ -328,68 +326,6 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               result = { contents, target, virtualContents };
               return;
             }
-            if (
-              !binding ||
-              binding.constantViolations.length ||
-              binding.referencePaths.length !== 1 ||
-              binding.referencePaths[0]?.node !== view ||
-              declaration?.type !== "ImportDeclaration" ||
-              declaration.specifiers?.length !== 1 ||
-              declaration.importKind === "type" ||
-              declaration.attributes?.length ||
-              specifier?.importKind === "type"
-            )
-              return;
-            const exported =
-              specifier?.type === "ImportDefaultSpecifier"
-                ? "default"
-                : specifier?.type === "ImportSpecifier"
-                  ? (specifier.imported?.name ?? specifier.imported?.value)
-                  : undefined;
-            const from = declaration.source?.value;
-            if (
-              typeof exported !== "string" ||
-              !exported ||
-              typeof from !== "string" ||
-              !/^\.\.?\//.test(from) ||
-              /[?#\\]/.test(from)
-            )
-              return;
-            const target = Bun.resolveSync(from, dirname(file));
-            const local = relative(canonicalRoot, realpathSync(target));
-            if (
-              !local ||
-              isAbsolute(local) ||
-              /^(?:\.\.(?:[/\\]|$))/.test(local) ||
-              /(?:^|[/\\])node_modules(?:[/\\]|$)/i.test(local) ||
-              !/\.[jt]sx?$/.test(target) ||
-              target === file
-            )
-              return;
-
-            const lazy = scope.generateUid("forgeLazyRouteComponent");
-            const loadCss = scope.generateUid("forgeLoadRouteStylesheet");
-            const loadView = `import(${JSON.stringify(from)})`;
-            const imports =
-              `import { lazyRouteComponent as ${lazy} } from "${routerPackage}";` +
-              (css.length
-                ? `\nimport { forgeLoadStylesheet as ${loadCss} } from "${autoRouteStylesId}";`
-                : "");
-            const load = css.length
-              ? `Promise.all([${loadView}, ${css.map((href) => `${loadCss}(${JSON.stringify(href)})`).join(", ")}]).then(([module]) => module)`
-              : loadView;
-            const edits = [
-              { ...declaration, text: imports },
-              {
-                ...view,
-                text: `${component.shorthand ? "component: " : ""}${lazy}(() => ${load}, ${JSON.stringify(exported)})`,
-              },
-            ].sort((left, right) => right.start - left.start);
-            const contents = edits.reduce(
-              (text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end),
-              source,
-            );
-            result = { contents, target };
           },
         },
       );

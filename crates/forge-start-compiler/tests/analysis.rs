@@ -723,6 +723,76 @@ fn projects_environment_helpers_inside_server_function_handlers() {
 }
 
 #[test]
+fn projects_same_module_environment_helper_captured_by_handler() {
+    let source = r"
+        import { createServerFn, createServerOnlyFn } from '@tanstack/react-start';
+        const value = createServerOnlyFn(() => 'private-environment-value');
+        export const action = createServerFn().handler(() => value());
+    ";
+    let lowered =
+        lower_many_server_functions_for_file(source, Syntax::Ts, "src/actions.ts").unwrap();
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(!caller.contains("private-environment-value"));
+        assert!(!caller.contains("const value"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-environment-value")
+    );
+    assert!(lowered.providers[0].provider.code.contains("const value"));
+
+    let isomorphic = source
+        .replace("createServerOnlyFn", "createIsomorphicFn")
+        .replace(
+            "createIsomorphicFn(() => 'private-environment-value')",
+            "createIsomorphicFn().client(() => 'client-private').server(() => 'private-environment-value')",
+        );
+    let lowered =
+        lower_many_server_functions_for_file(&isomorphic, Syntax::Ts, "src/actions.ts").unwrap();
+    for output in [
+        &lowered.browser,
+        &lowered.ssr,
+        &lowered.providers[0].provider.code,
+    ] {
+        assert!(!output.contains("client-private"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-environment-value")
+    );
+
+    for rejected in [
+        source.replace("const value =", "export const value ="),
+        source.replace("const value =", "let value ="),
+        source.replace(
+            "() => value()",
+            "() => { value = () => 'changed'; return value(); }",
+        ),
+        source.replace(
+            "export const action",
+            "const escaped = value;\n        export const action",
+        ),
+        source.replace(
+            ".handler(() => value())",
+            ".validator(value).handler(() => value())",
+        ),
+        source.replace(
+            "const value = createServerOnlyFn(() => 'private-environment-value');",
+            "const value = arbitrary('private-environment-value');",
+        ),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&rejected, Syntax::Ts, "src/actions.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
 fn handler_environment_projection_preserves_mixed_graphs_and_rejects_opaque_uses() {
     let source = r"
         import { createMiddleware, createServerFn, createIsomorphicFn as iso } from '@tanstack/vue-start';
@@ -1025,6 +1095,74 @@ fn server_targets_keep_opaque_predicates_only_for_server_only_graphs() {
     ] {
         assert_eq!(
             lower_server_provider(&unsupported, Syntax::Ts, "lookup-id", "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+    }
+}
+
+#[test]
+fn mixed_middleware_keeps_server_callback_imports_private_and_ordered() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { readSecret } from './secret.server';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: readSecret() } }));
+        const group = createMiddleware({ type: 'function' }).middleware([server, client]);
+        export const first = createServerFn().middleware([client, group]).handler(() => 'private-handler');
+    ";
+    let multi = format!(
+        "{source}\nexport const second = createServerFn().middleware([group, client]).handler(() => 2);"
+    );
+    let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(source, Syntax::Ts, "first-id", "action.ts").unwrap();
+    let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, "action.ts").unwrap();
+    for caller in [&browser, &ssr, &lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("client-effect"));
+        assert!(caller.contains(".middleware([server, client])"));
+        assert!(caller.contains(".middleware([client, group]).handler("));
+        assert!(!caller.contains("readSecret"));
+        assert!(!caller.contains("secret.server"));
+    }
+    assert!(
+        lowered
+            .browser
+            .contains(".middleware([group, client]).handler(")
+    );
+    for code in [
+        &provider.code,
+        &lowered.providers[0].provider.code,
+        &lowered.providers[1].provider.code,
+    ] {
+        assert!(code.contains("from './secret.server'"));
+        assert!(code.contains("secret: readSecret()"));
+        assert!(code.contains(".middleware([server, client])"));
+    }
+
+    for rejected in [
+        source.replace("marker: 'client-effect'", "marker: readSecret()"),
+        source.replace("[server, client]", "[readSecret() ? server : client]"),
+        source.replace("[client, group]", "[readSecret(), group]"),
+        source.replace("[client, group]", "[readSecret, group]"),
+        source.replace("'./secret.server'", "'./secret'"),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&rejected, Syntax::Ts, "first-id".into()),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+        assert_eq!(
+            lower_ssr_caller(&rejected, Syntax::Ts, "first-id"),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+        assert_eq!(
+            lower_server_provider(&rejected, Syntax::Ts, "first-id", "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule)
+        );
+        let rejected_multi = format!(
+            "{rejected}\nexport const second = createServerFn().middleware([group, client]).handler(() => 2);"
+        );
+        assert_eq!(
+            lower_many_server_functions_for_file(&rejected_multi, Syntax::Ts, "action.ts"),
             Err(ServerFunctionLoweringError::UnsupportedModule)
         );
     }

@@ -11,6 +11,137 @@ import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
 
+test("Flight native form fallback preserves handler next options", async () => {
+  const { wrapNativeFormHandler } = await import("../../src/plugins/tanstack-flight-native-next");
+  const state = [1, "p/native-form", "forge:file#action", 0] as const;
+  const form = new FormData();
+  form.set("field", "value");
+  const request = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  let received: unknown;
+  const wrapped = wrapNativeFormHandler(
+    "/native-form",
+    ({ next }) => next({ context: { existing: "kept" }, marker: "kept" }),
+    async (_request, next) => next({ context: { __forgeNativeFormState: state } }),
+  );
+  const result = await wrapped({
+    request,
+    context: { prior: "kept" },
+    next: async (options) => {
+      received = options;
+      return { response: new Response("rendered") };
+    },
+  });
+  if (result instanceof Response) throw new Error("Expected middleware result");
+  expect(received).toEqual({
+    context: { existing: "kept", __forgeNativeFormState: state },
+    marker: "kept",
+  });
+  expect(await result.response.text()).toBe("rendered");
+});
+
+test("Flight native form fallback forwards unrelated requests and never retries", async () => {
+  const { wrapNativeFormHandler } = await import("../../src/plugins/tanstack-flight-native-next");
+  let delegated = 0;
+  let forwarded = 0;
+  const downstream = async (options?: { context?: Record<string, unknown> }) => {
+    forwarded++;
+    return { response: new Response("downstream"), options };
+  };
+  const delegate = async () => {
+    delegated++;
+    return new Response("rejected", { status: 403 });
+  };
+  const options = { context: { supplied: "value" }, marker: "value" };
+  const wrapped = wrapNativeFormHandler("/native-form", ({ next }) => next(options), delegate);
+  const ordinary = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: "plain",
+  });
+  const ordinaryResult = await wrapped({
+    request: ordinary,
+    context: { prior: "value" },
+    next: downstream,
+  });
+  if (ordinaryResult instanceof Response) throw new Error("Expected middleware result");
+  expect(ordinaryResult.options).toBe(options);
+  expect(await ordinary.text()).toBe("plain");
+  expect({ delegated, forwarded }).toEqual({ delegated: 0, forwarded: 1 });
+
+  const form = new FormData();
+  form.set("field", "value");
+  const request = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  const rejected = await wrapped({
+    request,
+    context: JSON.parse(
+      '{"prior":"value","constructor":"blocked","__proto__":"blocked","prototype":"blocked"}',
+    ),
+    next: downstream,
+  });
+  if (rejected instanceof Response) throw new Error("Expected middleware result");
+  expect(rejected.response.status).toBe(403);
+  expect(rejected.context).toEqual({ prior: "value", supplied: "value" });
+  expect(Object.getPrototypeOf(rejected.context)).toBeNull();
+  expect(rejected.marker).toBe("value");
+  expect({ delegated, forwarded }).toEqual({ delegated: 1, forwarded: 1 });
+
+  const replacement = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  const original = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  const replaced = wrapNativeFormHandler(
+    "/native-form",
+    ({ next }) => next({ request: replacement }),
+    delegate,
+  );
+  const replacementResult = await replaced({
+    request: original,
+    next: downstream,
+  });
+  if (replacementResult instanceof Response) throw new Error("Expected middleware result");
+  expect(replacementResult.options).toEqual({ request: replacement });
+  expect(replacement.bodyUsed).toBe(false);
+  expect({ delegated, forwarded }).toEqual({ delegated: 1, forwarded: 2 });
+
+  const locked = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  const reader = locked.body!.getReader();
+  const lockedResult = await wrapped({ request: locked, next: downstream });
+  if (lockedResult instanceof Response) throw new Error("Expected middleware result");
+  expect(lockedResult.response.status).toBe(400);
+  reader.releaseLock();
+  expect({ delegated, forwarded }).toEqual({ delegated: 1, forwarded: 2 });
+
+  const twice = wrapNativeFormHandler(
+    "/native-form",
+    async ({ next }) => {
+      const first = await next();
+      await expect(next()).rejects.toThrow("next() called more than once");
+      return first;
+    },
+    delegate,
+  );
+  const repeated = new Request("https://example.test/native-form", {
+    method: "POST",
+    body: form,
+  });
+  const repeatedResult = await twice({ request: repeated, next: downstream });
+  if (repeatedResult instanceof Response) throw new Error("Expected middleware result");
+  expect(repeatedResult.response.status).toBe(403);
+  expect({ delegated, forwarded }).toEqual({ delegated: 2, forwarded: 2 });
+});
+
 test.each([false, true, "structured"] as const)(
   "Flight SSR hydrates and calls an inline action in Chrome (captures: %s)",
   async (captured) => {
@@ -19,7 +150,9 @@ test.each([false, true, "structured"] as const)(
     try {
       await Promise.all([
         ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
-          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+          cp(join(import.meta.dir, file), join(root, file), {
+            recursive: true,
+          }),
         ),
         symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
       ]);
@@ -64,7 +197,11 @@ test.each([false, true, "structured"] as const)(
       `,
         ),
       ]);
-      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight,
+      });
       const id = createHash("sha256")
         .update(JSON.stringify(["src/flight-provider.tsx", "inline:FlightPage:add"]))
         .digest("hex")
@@ -80,7 +217,10 @@ test.each([false, true, "structured"] as const)(
         if (structured) expect(html).toContain("visible-capture");
         expect(html).not.toContain("inline action requires a number");
         expect(html).not.toContain("0000082");
-        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        const browser = await chromium.launch({
+          channel: "chrome",
+          timeout: 10_000,
+        });
         try {
           const page = await browser.newPage();
           page.setDefaultTimeout(8_000);
@@ -249,7 +389,10 @@ test("Flight SSR hydrates a direct action import and dispatches its defining ID"
         .update(JSON.stringify(["src/direct-action.ts", "add"]))
         .digest("hex")
         .slice(0, 24);
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({
+        channel: "chrome",
+        timeout: 10_000,
+      });
       try {
         const page = await browser.newPage();
         page.setDefaultTimeout(8_000);
@@ -297,162 +440,310 @@ test("Flight SSR hydrates a direct action import and dispatches its defining ID"
   }
 }, 30_000);
 
-test("Flight native forms dispatch before the loader and render action state", async () => {
-  const root = await mkdtemp(join(tmpdir(), "forge-flight-native-forms-"));
-  try {
-    await Promise.all([
-      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
-        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
-      ),
-      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
-    ]);
-    const formConfig = {
-      ...flight,
-      nativeForms: { "/native-form": "src/native-form-forward.ts#submit" },
-    };
-    const forwarding = join(root, "src/native-form-forward.ts");
-    await Bun.write(
-      forwarding,
-      `"use server"; export { absent as submit } from "./native-form-action.ts";`,
-    );
-    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
-      "Flight forwarding target must be a use server action export",
-    );
-    await Bun.write(join(root, "src/not-an-action.ts"), `export async function increment() {}`);
-    await Bun.write(
-      forwarding,
-      `"use server"; export { increment as submit } from "./not-an-action.ts";`,
-    );
-    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
-      "Flight forwarding target must be a use server action export",
-    );
-    await Bun.write(forwarding, `"use server"; export { submit } from "./native-form-forward.ts";`);
-    await expect(buildTanStackStart({ root, outdir: "dist", flight: formConfig })).rejects.toThrow(
-      "cyclic Flight use server forwarding",
-    );
-    const definition = join(root, "src/native-form-action.ts");
-    await Bun.write(
-      definition,
-      `${await Bun.file(definition).text()}\nexport { increment as aliased };`,
-    );
-    await Bun.write(
-      forwarding,
-      `"use server"; export { aliased as submit } from "./native-form-action.ts";`,
-    );
-    const { serverEntry } = await buildTanStackStart({
-      root,
-      outdir: "dist",
-      flight: formConfig,
-    });
-    const server = await serveBuiltStart(serverEntry);
+test.each(["POST", "ANY"] as const)(
+  "Flight native forms dispatch before the loader and render action state (%s)",
+  async (method) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-native-forms-"));
     try {
-      const url = new URL("/native-form", server.url);
-      const response = await fetch(url);
-      expect(response.status).toBe(200);
-      const html = await response.text();
-      expect(html).toContain('id="native-form-state">0</output>');
-      expect(html).toContain("$ACTION_REF_");
-      const definingId = createHash("sha256")
-        .update(JSON.stringify(["src/native-form-action.ts", "increment"]))
-        .digest("hex")
-        .slice(0, 24);
-      expect(html).toContain(`forge:file#${definingId}`);
-      const multipart = new FormData();
-      multipart.set("intent", "increment");
-      const rejected = async (body: FormData, origin: string) =>
-        fetch(url, {
-          method: "POST",
-          body,
-          headers: { origin },
-        });
-      expect((await rejected(multipart, "https://example.invalid")).status).toBe(403);
-      expect((await rejected(multipart, url.origin)).status).toBe(400);
-      const oversized = new FormData();
-      oversized.set("intent", "x".repeat(65_536));
-      expect((await rejected(oversized, url.origin)).status).toBe(413);
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
-      try {
-        const page = await browser.newPage();
-        page.setDefaultTimeout(8_000);
-        const errors: string[] = [];
-        const posts: string[] = [];
-        page.on("request", (request) => {
-          if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
-        });
-        page.on("pageerror", (error) => errors.push(error.message));
-        page.on("console", (message) => {
-          if (message.type() === "error") errors.push(message.text());
-        });
-        const devtools = await page.context().newCDPSession(page);
-        await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
-        await page.goto(url.href);
-        const button = page.getByRole("button", { name: "Increment" });
-        const { root } = await devtools.send("DOM.getDocument");
-        const { nodeId } = await devtools.send("DOM.querySelector", {
-          nodeId: root.nodeId,
-          selector: "form button",
-        });
-        const { attributes } = await devtools.send("DOM.getAttributes", { nodeId });
-        expect(attributes).toEqual(["data-hydrated", "false"]);
-        const { model } = await devtools.send("DOM.getBoxModel", { nodeId });
-        const click = {
-          x: (model.content[0]! + model.content[4]!) / 2,
-          y: (model.content[1]! + model.content[5]!) / 2,
-          button: "left" as const,
-          clickCount: 1,
-        };
-        await page.route(url.href, async (route) => {
-          if (route.request().method() === "POST" && route.request().isNavigationRequest()) {
-            await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
-          }
-          await route.continue();
-        });
-        const posted = page.waitForResponse((response) => response.request().method() === "POST");
-        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
-        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
-        const document = await posted;
-        expect(document.request().isNavigationRequest()).toBe(true);
-        expect(document.status()).toBe(200);
-        expect(document.headers()["cache-control"]).toBe("no-store");
-        const postedHtml = await document.text();
-        expect(postedHtml).toContain('id="native-form-state">1</output>');
-        expect(postedHtml).toContain('id="native-form-loader">1</output>');
-        await page.locator('button[data-hydrated="true"]').waitFor();
-        expect(await page.locator("#native-form-state").textContent()).toBe("1");
-        expect(await page.locator("#native-form-loader").textContent()).toBe("1");
-        expect(posts).toEqual(["/native-form"]);
-        expect(errors).toEqual([]);
-        const enhanced = page.waitForResponse((response) => response.request().method() === "POST");
-        await button.click();
-        const action = await enhanced;
-        expect(action.request().isNavigationRequest()).toBe(false);
-        expect(action.status()).toBe(200);
-        expect(await action.json()).toBe(2);
-        await page.locator("#native-form-state").filter({ hasText: /^2$/ }).waitFor();
-        expect(posts).toEqual(["/native-form", "/native-form"]);
-        expect(errors).toEqual([]);
-      } finally {
-        await browser.close();
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), {
+            recursive: true,
+          }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const formConfig = {
+        ...flight,
+        nativeForms: { "/native-form": "src/native-form-forward.ts#submit" },
+      };
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      const packagePath = join(root, "package.json");
+      const packageJson = await Bun.file(packagePath).json();
+      await Promise.all([
+        cp(
+          join(import.meta.dir, "../../src/plugins/tanstack-flight-native-next.ts"),
+          join(root, "src/native-next.ts"),
+        ),
+        Bun.write(
+          packagePath,
+          JSON.stringify({
+            ...packageJson,
+            imports: {
+              "#native-form-handlers": {
+                browser: "./src/native-handler.browser.ts",
+                default: "./src/native-handler.server.ts",
+              },
+            },
+          }),
+        ),
+        Bun.write(join(root, "src/native-handler.browser.ts"), "export const handlers = {};"),
+        Bun.write(
+          join(root, "src/native-handler.server.ts"),
+          `import { delegateNativeForm } from "forge-start:native-forms";
+import { wrapNativeFormHandler } from "./native-next";
+export const handlers = {
+  ${method}: wrapNativeFormHandler("/native-form", async ({ request, next }) => {
+    if (request.headers.get("content-type")?.split(";", 1)[0] === "text/plain")
+      return new Response("ordinary POST");
+    if (request.headers.has("x-own")) return new Response("handler owns response", { status: 202 });
+    if (request.headers.has("x-consume")) await request.text();
+    const result = await next({ context: { marker: request.headers.get("x-marker") ?? "browser" } });
+    if (request.headers.has("x-replace")) return new Response("handler replaced response", { status: 203 });
+    result.response.headers.set("x-handler-after-next", "yes");
+    return result;
+  }, delegateNativeForm),
+  ${method === "POST" ? 'ANY: ({ request, next }) => request.method === "POST" ? new Response("wrong ANY handler", { status: 209 }) : next(),' : ""}
+};`,
+        ),
+        Bun.write(
+          routerPath,
+          `import { handlers as projectedHandlers } from "#native-form-handlers";\n${router}`
+            .replace(
+              `...nativeFormRouteOptions({
+    POST: ({ request, next }) => {
+      if (request.headers.get("content-type")?.split(";", 1)[0] === "text/plain")
+        return new Response("ordinary POST");
+      return delegateNativeForm(request, next);
+    },
+  }),`,
+              "...nativeFormRouteOptions(projectedHandlers),",
+            )
+            .replace(
+              "loader: ({ serverContext }) => serverContext?.__forgeNativeFormState?.[0] ?? 0,",
+              'loader: ({ serverContext }) => ({ state: serverContext?.__forgeNativeFormState?.[0] ?? 0, marker: serverContext?.marker ?? "absent" }),',
+            )
+            .replace(
+              "{nativeFormRoute.useLoaderData()}</output>",
+              '{nativeFormRoute.useLoaderData().state}</output><output id="native-form-marker">{nativeFormRoute.useLoaderData().marker}</output>',
+            ),
+        ),
+      ]);
+      const forwarding = join(root, "src/native-form-forward.ts");
+      await Bun.write(
+        forwarding,
+        `"use server"; export { absent as submit } from "./native-form-action.ts";`,
+      );
+      await expect(
+        buildTanStackStart({ root, outdir: "dist", flight: formConfig }),
+      ).rejects.toThrow("Flight forwarding target must be a use server action export");
+      await Bun.write(join(root, "src/not-an-action.ts"), `export async function increment() {}`);
+      await Bun.write(
+        forwarding,
+        `"use server"; export { increment as submit } from "./not-an-action.ts";`,
+      );
+      await expect(
+        buildTanStackStart({ root, outdir: "dist", flight: formConfig }),
+      ).rejects.toThrow("Flight forwarding target must be a use server action export");
+      await Bun.write(
+        forwarding,
+        `"use server"; export { submit } from "./native-form-forward.ts";`,
+      );
+      await expect(
+        buildTanStackStart({ root, outdir: "dist", flight: formConfig }),
+      ).rejects.toThrow("cyclic Flight use server forwarding");
+      const definition = join(root, "src/native-form-action.ts");
+      await Bun.write(
+        definition,
+        `${await Bun.file(definition).text()}\nexport { increment as aliased };`,
+      );
+      await Bun.write(
+        forwarding,
+        `"use server"; export { aliased as submit } from "./native-form-action.ts";`,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: formConfig,
+      });
+      for await (const file of new Bun.Glob("**/*.{js,mjs}").scan(join(root, "dist/public"))) {
+        const source = await Bun.file(join(root, "dist/public", file)).text();
+        expect(source.includes("handler owns response")).toBe(false);
+        expect(source.includes("route handler next() called more than once")).toBe(false);
       }
-      const ordinary = await fetch(url, {
-        method: "POST",
-        body: "ordinary",
-        headers: { "content-type": "text/plain; charset=UTF-8" },
-      });
-      expect(await ordinary.text()).toBe("ordinary POST");
-      const other = await fetch(new URL("/plain", server.url), {
-        method: "POST",
-        body: "original body",
-      });
-      expect(other.status).toBe(201);
-      expect(await other.text()).toBe("original body");
+      const server = await serveBuiltStart(serverEntry);
+      try {
+        const url = new URL("/native-form", server.url);
+        const response = await fetch(url);
+        expect(response.status).toBe(200);
+        const html = await response.text();
+        expect(html).toContain('id="native-form-state">0</output>');
+        expect(html).toContain("$ACTION_REF_");
+        const definingId = createHash("sha256")
+          .update(JSON.stringify(["src/native-form-action.ts", "increment"]))
+          .digest("hex")
+          .slice(0, 24);
+        expect(html).toContain(`forge:file#${definingId}`);
+        const multipart = new FormData();
+        multipart.set("intent", "increment");
+        const rejected = async (body: FormData, origin: string) =>
+          fetch(url, {
+            method: "POST",
+            body,
+            headers: { origin },
+          });
+        expect((await rejected(multipart, "https://example.invalid")).status).toBe(403);
+        expect((await rejected(multipart, url.origin)).status).toBe(400);
+        const oversized = new FormData();
+        oversized.set("intent", "x".repeat(65_536));
+        expect((await rejected(oversized, url.origin)).status).toBe(413);
+        const browser = await chromium.launch({
+          channel: "chrome",
+          timeout: 10_000,
+        });
+        try {
+          const page = await browser.newPage();
+          page.setDefaultTimeout(8_000);
+          const errors: string[] = [];
+          const posts: string[] = [];
+          page.on("request", (request) => {
+            if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
+          });
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          await page.goto(url.href);
+          const fields: [string, string][] = [];
+          for (const input of await page.locator("form input").all()) {
+            const name = await input.getAttribute("name");
+            if (name) fields.push([name, (await input.getAttribute("value")) ?? ""]);
+          }
+          const makeForm = () => {
+            const data = new FormData();
+            for (const [name, value] of fields) data.append(name, value);
+            return data;
+          };
+          const owned = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: url.origin, "x-own": "yes" },
+          });
+          expect(owned.status).toBe(202);
+          expect(await owned.text()).toBe("handler owns response");
+          const consumed = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: url.origin, "x-consume": "yes" },
+          });
+          expect(consumed.status).toBe(400);
+          expect(consumed.headers.get("x-handler-after-next")).toBe("yes");
+          const devtools = await page.context().newCDPSession(page);
+          await devtools.send("Emulation.setScriptExecutionDisabled", {
+            value: true,
+          });
+          await page.goto(url.href);
+          const button = page.getByRole("button", { name: "Increment" });
+          const { root } = await devtools.send("DOM.getDocument");
+          const { nodeId } = await devtools.send("DOM.querySelector", {
+            nodeId: root.nodeId,
+            selector: "form button",
+          });
+          const { attributes } = await devtools.send("DOM.getAttributes", {
+            nodeId,
+          });
+          expect(attributes).toEqual(["data-hydrated", "false"]);
+          const { model } = await devtools.send("DOM.getBoxModel", { nodeId });
+          const click = {
+            x: (model.content[0]! + model.content[4]!) / 2,
+            y: (model.content[1]! + model.content[5]!) / 2,
+            button: "left" as const,
+            clickCount: 1,
+          };
+          await page.route(url.href, async (route) => {
+            if (route.request().method() === "POST" && route.request().isNavigationRequest()) {
+              await devtools.send("Emulation.setScriptExecutionDisabled", {
+                value: false,
+              });
+            }
+            await route.continue();
+          });
+          const posted = page.waitForResponse((response) => response.request().method() === "POST");
+          await devtools.send("Input.dispatchMouseEvent", {
+            ...click,
+            type: "mousePressed",
+          });
+          await devtools.send("Input.dispatchMouseEvent", {
+            ...click,
+            type: "mouseReleased",
+          });
+          const document = await posted;
+          expect(document.request().isNavigationRequest()).toBe(true);
+          expect(document.status()).toBe(200);
+          expect(document.headers()["cache-control"]).toBe("no-store");
+          expect(document.headers()["x-handler-after-next"]).toBe("yes");
+          const postedHtml = await document.text();
+          expect(postedHtml).toContain('id="native-form-state">1</output>');
+          expect(postedHtml).toContain('id="native-form-loader">1</output>');
+          expect(postedHtml).toContain('id="native-form-marker">browser</output>');
+          await page.locator('button[data-hydrated="true"]').waitFor();
+          expect(await page.locator("#native-form-state").textContent()).toBe("1");
+          expect(await page.locator("#native-form-loader").textContent()).toBe("1");
+          expect(posts).toEqual(["/native-form"]);
+          expect(errors).toEqual([]);
+          const enhanced = page.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await button.click();
+          const action = await enhanced;
+          expect(action.request().isNavigationRequest()).toBe(false);
+          expect(action.status()).toBe(200);
+          expect(await action.json()).toBe(2);
+          await page.locator("#native-form-state").filter({ hasText: /^2$/ }).waitFor();
+          expect(posts).toEqual(["/native-form", "/native-form"]);
+          expect(errors).toEqual([]);
+          const concurrent = await Promise.all(
+            ["first", "second"].map(async (marker) => {
+              const response = await fetch(url, {
+                method: "POST",
+                body: makeForm(),
+                headers: { origin: url.origin, "x-marker": marker },
+              });
+              const result = await response.text();
+              expect(response.status).toBe(200);
+              expect(result).toContain(`id="native-form-marker">${marker}</output>`);
+              return Number(/id="native-form-state">(\d+)<\/output>/.exec(result)?.[1]);
+            }),
+          );
+          expect(concurrent.sort()).toEqual([3, 4]);
+          const replaced = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: url.origin, "x-replace": "yes" },
+          });
+          expect(replaced.status).toBe(203);
+          expect(await replaced.text()).toBe("handler replaced response");
+          const afterReplacement = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: url.origin, accept: "application/json" },
+          });
+          expect(await afterReplacement.json()).toBe(6);
+        } finally {
+          await browser.close();
+        }
+        const ordinary = await fetch(url, {
+          method: "POST",
+          body: "ordinary",
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        });
+        expect(await ordinary.text()).toBe("ordinary POST");
+        const other = await fetch(new URL("/plain", server.url), {
+          method: "POST",
+          body: "original body",
+        });
+        expect(other.status).toBe(201);
+        expect(await other.text()).toBe("original body");
+      } finally {
+        await server.stop();
+      }
     } finally {
-      await server.stop();
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}, 30_000);
+  },
+  30_000,
+);
 
 test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generation", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-start-flight-dev-test-"));
@@ -533,8 +824,13 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
       const next = (type: "open" | "message") =>
         new Promise<Event>((resolve, reject) => {
           deadline.throwIfAborted();
-          socket.addEventListener(type, resolve, { once: true, signal: deadline });
-          deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+          socket.addEventListener(type, resolve, {
+            once: true,
+            signal: deadline,
+          });
+          deadline.addEventListener("abort", () => reject(deadline.reason), {
+            once: true,
+          });
         });
       try {
         await next("open");
@@ -545,7 +841,10 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(payload).toMatchObject({ type });
           return payload;
         };
-        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        const browser = await chromium.launch({
+          channel: "chrome",
+          timeout: 10_000,
+        });
         try {
           const page = await browser.newPage();
           page.setDefaultTimeout(8_000);
@@ -586,7 +885,9 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           );
           expect(providerEdit.stylesheet).toBeUndefined();
           expect(providerEdit.flightRevision).toMatch(/\?forge-revision=[a-f0-9]{32}$/);
-          const editedHeading = page.getByRole("heading", { name: "Edited Flight" });
+          const editedHeading = page.getByRole("heading", {
+            name: "Edited Flight",
+          });
           await editedHeading.waitFor();
           expect(await editedHeading.evaluate((node, before) => node === before, heading)).toBe(
             true,
@@ -774,12 +1075,17 @@ test("Flight config makes the legacy client boundary assertion optional", () => 
   expect(validateForgeConfig(automatic)).toEqual(automatic);
   expect(validateForgeConfig(config)).toEqual(config);
   expect(() =>
-    validateForgeConfig({ tanstackStart: { flight: { ...flight, clientBoundary: "" } } }),
+    validateForgeConfig({
+      tanstackStart: { flight: { ...flight, clientBoundary: "" } },
+    }),
   ).toThrow("tanstackStart.flight.clientBoundary");
 });
 
 test("Forge rejects implicit Flight", async () => {
-  const options = { root: import.meta.dir, outdir: "unused-flight-test-output" };
+  const options = {
+    root: import.meta.dir,
+    outdir: "unused-flight-test-output",
+  };
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
 });
 
@@ -803,7 +1109,9 @@ test.each(["component", "renderServerComponent"])(
     });
     try {
       await Promise.all([
-        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        cp(join(import.meta.dir, "src"), join(root, "src"), {
+          recursive: true,
+        }),
         ...["package.json", "counter.tsx", "counter.css"].map((file) =>
           cp(join(import.meta.dir, file), join(root, file)),
         ),
@@ -833,8 +1141,15 @@ test.each(["component", "renderServerComponent"])(
         flightDevGeneration: generation,
       });
       const { default: handler } = await import(pathToFileURL(serverEntry).href);
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
-      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+      const browser = await chromium.launch({
+        channel: "chrome",
+        timeout: 10_000,
+      });
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: handler.fetch,
+      });
       const controller = new AbortController();
       const userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -909,9 +1224,15 @@ test.each(["component", "renderServerComponent"])(
         }
         expect(markup + htmlDecoder.decode()).toContain(`<p>${completion}</p>`);
         await page.getByText(completion, { exact: true }).waitFor();
-        const second = page.getByRole("button", { name: "Second: 20", exact: true });
+        const second = page.getByRole("button", {
+          name: "Second: 20",
+          exact: true,
+        });
         await second.click();
-        const hydrated = page.getByRole("button", { name: "Second: 21", exact: true });
+        const hydrated = page.getByRole("button", {
+          name: "Second: 21",
+          exact: true,
+        });
         expect(await hydrated.evaluate((button) => getComputedStyle(button).color)).toBe(
           "rgb(34, 56, 78)",
         );
@@ -935,7 +1256,11 @@ test.each(["component", "renderServerComponent"])(
 test("Forge React Start discovers reachable Flight boundaries and hydrates both in Chrome", async () => {
   const outdir = await mkdtemp(join(tmpdir(), "forge-start-flight-"));
   try {
-    const options = { root: import.meta.dir, outdir, flight: { entry: flight.entry } };
+    const options = {
+      root: import.meta.dir,
+      outdir,
+      flight: { entry: flight.entry },
+    };
     const { serverEntry } = await buildTanStackStart(options);
     const assertedDir = join(outdir, "asserted");
     await buildTanStackStart({ ...options, outdir: assertedDir, flight });
@@ -1009,7 +1334,10 @@ test("Forge React Start discovers reachable Flight boundaries and hydrates both 
       }
       expect(boundaryCss).toHaveLength(2);
       expect((await fetch(flightUrl, { method: "POST" })).status).toBe(405);
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({
+        channel: "chrome",
+        timeout: 10_000,
+      });
       try {
         const page = await browser.newPage();
         page.setDefaultTimeout(5_000);
@@ -1027,13 +1355,19 @@ test("Forge React Start discovers reachable Flight boundaries and hydrates both 
         });
         await page.goto(server.url.href);
         await page.locator('button[data-hydrated="true"]').waitFor();
-        const counter = page.getByRole("button", { name: "Count: 7", exact: true });
+        const counter = page.getByRole("button", {
+          name: "Count: 7",
+          exact: true,
+        });
         expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
           "rgb(123, 45, 67)",
         );
         await counter.click();
         await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
-        const secondCounter = page.getByRole("button", { name: "Second: 20", exact: true });
+        const secondCounter = page.getByRole("button", {
+          name: "Second: 20",
+          exact: true,
+        });
         expect(await secondCounter.evaluate((button) => getComputedStyle(button).color)).toBe(
           "rgb(34, 56, 78)",
         );
@@ -1070,7 +1404,9 @@ test.each([false, true])(
     const root = await mkdtemp(join(tmpdir(), "forge-start-flight-function-"));
     try {
       await Promise.all([
-        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        cp(join(import.meta.dir, "src"), join(root, "src"), {
+          recursive: true,
+        }),
         cp(join(import.meta.dir, "package.json"), join(root, "package.json")),
         symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
       ]);
@@ -1206,7 +1542,10 @@ test.each([false, true])(
           expect(payload).toContain(`forge:file#${idFor("default")}`);
           expect(payload).toContain(`forge:file#${idFor("farewell")}`);
         }
-        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        const browser = await chromium.launch({
+          channel: "chrome",
+          timeout: 10_000,
+        });
         try {
           const page = await browser.newPage();
           page.setDefaultTimeout(5_000);
@@ -1256,7 +1595,9 @@ test.each([
     const root = await mkdtemp(join(tmpdir(), "forge-start-flight-rpc-"));
     try {
       await Promise.all([
-        cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+        cp(join(import.meta.dir, "src"), join(root, "src"), {
+          recursive: true,
+        }),
         ...["package.json", "counter.tsx", "counter.css"].map((file) =>
           cp(join(import.meta.dir, file), join(root, file)),
         ),
@@ -1429,7 +1770,9 @@ test.each([
         : serveBuiltStart(serverEntry));
       try {
         const plain = new URL("/plain", server.url);
-        const response = await fetch(plain, { headers: { "x-flight-proof": "ssr" } });
+        const response = await fetch(plain, {
+          headers: { "x-flight-proof": "ssr" },
+        });
         expect(response.status).toBe(200);
         const html = await response.text();
         let slotAsset: string | undefined;
@@ -1450,9 +1793,14 @@ test.each([
             dev ? /^\/_forge\/start\/dev-[\da-f]+\// : /^\/_forge\/start\/flight-/,
           );
         }
-        const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+        const browser = await chromium.launch({
+          channel: "chrome",
+          timeout: 10_000,
+        });
         try {
-          const page = await browser.newPage({ extraHTTPHeaders: { "x-flight-proof": "chrome" } });
+          const page = await browser.newPage({
+            extraHTTPHeaders: { "x-flight-proof": "chrome" },
+          });
           page.setDefaultTimeout(5_000);
           const flightRequests: string[] = [];
           const browserAssets = new Set<string>();
@@ -1474,7 +1822,9 @@ test.each([
               .waitFor();
             await result.getByRole("button", { name: "Second: 20" }).click();
             await result.getByRole("button", { name: "Second: 21" }).waitFor();
-            const composite = page.getByRole("region", { name: "SSR composite" });
+            const composite = page.getByRole("region", {
+              name: "SSR composite",
+            });
             await composite
               .getByRole("heading", { name: "Flight slot argument: SSR slot" })
               .waitFor();
@@ -1506,7 +1856,9 @@ test.each([
               .waitFor();
             await result.getByRole("button", { name: "Second: 20" }).click();
             await result.getByRole("button", { name: "Second: 21" }).waitFor();
-            const composite = page.getByRole("region", { name: "RPC composite" });
+            const composite = page.getByRole("region", {
+              name: "RPC composite",
+            });
             await composite
               .getByRole("heading", { name: "Flight slot argument: RPC slot" })
               .waitFor();

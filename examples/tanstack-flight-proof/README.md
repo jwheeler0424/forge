@@ -61,7 +61,8 @@ module scope. The
 provider can pass the resulting React server reference to a client boundary.
 After hydration, Chrome calls it through a same-origin `POST` to
 `/_forge/start-flight-action`; the scoped endpoint accepts only registered
-handlers and scalar arguments and returns a Flight response (`text/x-component`).
+handlers, supported captures, and scalar call arguments, and returns a Flight
+response (`text/x-component`).
 This is separate from `createServerFn` and Start's `getServerFnById` dispatcher.
 
 Reachable app-local `.ts` and `.tsx` modules with a file-level `"use server"`
@@ -83,10 +84,34 @@ A supported named async function declaration inside a Flight provider function
 can start with `"use server"` and be passed to a client boundary as a prop. The
 compiler hoists it into the provider. It can use module-scope imports and bind
 supported enclosing parameters or preceding local `const` bindings at the
-declaration, provided the captured values are `null`, booleans, strings, or
-finite numbers. Mutable bindings, arbitrary captured values, and captures in
-action parameter defaults are unsupported. Inline declarations are not
-direct-import targets. See the
+declaration. Captures can be `null`, booleans, strings, numbers (including
+`NaN` and infinities), bigints whose decimal representation is at most 300
+characters, or nested plain objects and dense arrays of these values. Shared
+references are supported, but cycles, `undefined`, class instances, accessors,
+symbol properties, and object keys containing `:` or named `__proto__`,
+`constructor`, or `prototype` are not. Objects and arrays must have enumerable
+data properties only, except for array `length`; arrays cannot have extra
+properties. Nesting is limited to depth 64 (capture root at depth 0). The
+compiler allows at most 32 captures. Binding checks their shape and limits
+their Parcel text encoding to 16 KiB. Each call additionally allows up to 32
+ordinary scalar arguments (`null`, booleans, strings, or finite numbers).
+For captured actions, the request body is limited to 32,767 bytes, and the
+capture and ordinary-argument portions are each limited to 16 KiB when
+re-serialized as JSON arrays. Actions without captures have a 16 KiB body
+limit. These limits count UTF-8 bytes, including encoding overhead.
+
+Before Parcel decoding, the endpoint parses UTF-8 JSON and validates the model,
+including supported capture values and reference markers, argument types,
+counts, and sizes. It rejects invalid data; this is not application-level
+validation. Action and native-form request body reads time out after 10 seconds
+or on request abort (HTTP 408); oversized bodies return HTTP 413. The read
+timeout does not limit action execution.
+
+Captured values are transmitted to the client and can be altered when returned;
+do not include secrets or rely on captures for authorization. Validate all
+inputs against application rules and authorize each action on the server.
+Mutable bindings, arbitrary captured values, and captures in action parameter
+defaults are unsupported. Inline declarations are not direct-import targets. See the
 [Chrome action tests](./start.test.ts) and [lowering tests](./modules.test.ts).
 
 ## Native forms

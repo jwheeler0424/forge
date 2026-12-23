@@ -1244,9 +1244,32 @@ fn project_handler_environment(
         references.is_empty()
             || references.into_iter().any(|reference| {
                 let span = semantic.nodes().get_node(reference.node_id()).span();
-                !handlers
+                let in_handler = handlers
                     .iter()
-                    .any(|handler| handler.start <= span.start && span.end <= handler.end)
+                    .any(|handler| handler.start <= span.start && span.end <= handler.end);
+                let in_private_capture = program.body.iter().any(|statement| {
+                    let Statement::VariableDeclaration(declaration) = statement else {
+                        return false;
+                    };
+                    let [declarator] = declaration.declarations.as_slice() else {
+                        return false;
+                    };
+                    let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+                        return false;
+                    };
+                    let Some(initializer) = &declarator.init else {
+                        return false;
+                    };
+                    let Some(symbol) = binding.symbol_id.get() else {
+                        return false;
+                    };
+                    declaration.kind == VariableDeclarationKind::Const
+                        && !declaration.declare
+                        && initializer.span().start <= span.start
+                        && span.end <= initializer.span().end
+                        && references_within_handlers(&semantic, symbol, &handlers)
+                });
+                !in_handler && !in_private_capture
             })
     }) {
         return Err(UnsupportedModule);
@@ -1263,6 +1286,26 @@ fn project_handler_environment(
         return Err(UnsupportedModule);
     }
     Ok(Some(projected))
+}
+
+fn references_within_handlers(
+    semantic: &Semantic<'_>,
+    symbol: SymbolId,
+    handlers: &[SourceSpan],
+) -> bool {
+    let mut used = false;
+    let valid = semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .all(|reference| {
+            let span = semantic.nodes().get_node(reference.node_id()).span();
+            used |= reference.is_value();
+            !reference.is_write()
+                && handlers
+                    .iter()
+                    .any(|handler| handler.start <= span.start && span.end <= handler.end)
+        });
+    used && valid
 }
 
 fn emit_client_declarations<'binding>(
@@ -1442,6 +1485,7 @@ struct MiddlewareBinding {
     factory: SourceSpan,
     nested: Option<MiddlewareArray>,
     client: Option<SourceSpan>,
+    server: Option<SourceSpan>,
 }
 
 #[derive(Clone, Copy)]
@@ -1651,6 +1695,12 @@ fn isolated_plan(
     }
 
     let (handler, declaration_span) = exported_handler(&export.declaration)?;
+    let [handler_argument] = handler.arguments.as_slice() else {
+        return None;
+    };
+    let handler_span = SourceSpan::from_oxc(handler_argument.as_expression()?.span());
+    let validator_binding = validator_binding
+        .filter(|symbol| !references_within_handlers(semantic, *symbol, &[handler_span]));
     let (factory, roots) = isolated_handler_factory(
         handler,
         validator_binding,
@@ -1706,6 +1756,7 @@ fn inspect_middleware_projection(
     server_import: Option<&ImportDeclaration<'_>>,
 ) -> Option<()> {
     let mut spans = vec![handler];
+    spans.extend(bindings.iter().filter_map(|binding| binding.server));
     let runtime =
         roots.filter(|roots| middleware_arrays(roots, bindings).any(MiddlewareArray::is_runtime));
     if let Some(roots) = runtime {
@@ -2034,7 +2085,7 @@ fn middleware_binding(
     let mut call = &**initializer;
     let mut nested = None;
     let mut client = None;
-    let mut server = false;
+    let mut server = None;
     while let Expression::StaticMemberExpression(member) = &call.callee {
         if member.optional || call.optional || call.type_arguments.is_some() || nested.is_some() {
             return None;
@@ -2053,8 +2104,8 @@ fn middleware_binding(
             {
                 if member.property.name == "client" && client.is_none() {
                     client = Some(SourceSpan::from_oxc(argument.span()));
-                } else if member.property.name == "server" && !server {
-                    server = true;
+                } else if member.property.name == "server" && server.is_none() {
+                    server = Some(SourceSpan::from_oxc(argument.span()));
                 } else {
                     return None;
                 }
@@ -2081,7 +2132,7 @@ fn middleware_binding(
     };
     let is_type = matches!(&property.key, PropertyKey::StaticIdentifier(key) if key.name == "type")
         || matches!(&property.key, PropertyKey::StaticStringLiteral(key) if key.value == "type");
-    if (!server && client.is_none() && nested.is_none())
+    if (server.is_none() && client.is_none() && nested.is_none())
         || factory.optional
         || factory.type_arguments.is_some()
         || property.shorthand
@@ -2097,6 +2148,7 @@ fn middleware_binding(
         factory: SourceSpan::from_oxc(factory.span),
         nested,
         client,
+        server,
     })
 }
 
@@ -2144,7 +2196,7 @@ fn named_validator_symbol(statement: &Statement<'_>) -> Option<SymbolId> {
                 return None;
             };
             if !matches!(
-                declarator.init.as_ref()?,
+                declarator.init.as_ref()?.without_parentheses(),
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
             ) {
                 return None;

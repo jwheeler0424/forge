@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,207 @@ function html(body: string) {
   });
 }
 
+test("rejects and cancels oversized streamed responses", async () => {
+  await withOutput(async (outdir) => {
+    let cancelled = false;
+    let request: Request | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(8 * 1024 * 1024 + 1));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const handler = {
+      fetch(received: Request) {
+        request = received;
+        return new Response(body, {
+          headers: { "content-type": "text/html", "content-length": "1" },
+        });
+      },
+    };
+    await expect(prerenderStartPaths({ outdir, handler, paths: ["/"] })).rejects.toThrow(
+      "response body exceeds",
+    );
+    expect(cancelled).toBe(true);
+    expect(request?.signal.aborted).toBe(true);
+    await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+  });
+});
+
+test("accepts a response exactly at the byte limit across chunks", async () => {
+  await withOutput(async (outdir) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4 * 1024 * 1024).fill(65));
+        controller.enqueue(new Uint8Array(4 * 1024 * 1024).fill(66));
+        controller.close();
+      },
+    });
+    const handler = {
+      fetch: () => new Response(body, { headers: { "content-type": "text/html" } }),
+    };
+    await prerenderStartPaths({ outdir, handler, paths: ["/"] });
+    const output = await readFile(join(outdir, "public", "index.html"));
+    expect(output.byteLength).toBe(8 * 1024 * 1024);
+    expect(output[0]).toBe(65);
+    expect(output[output.length - 1]).toBe(66);
+  });
+});
+
+test("bounds the work of reading tiny response chunks", async () => {
+  await withOutput(async (outdir) => {
+    let cancelled = false;
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (chunks++ < 16_385) controller.enqueue(new Uint8Array(1));
+          else controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const handler = {
+      fetch: () => new Response(body, { headers: { "content-type": "text/html" } }),
+    };
+    await expect(prerenderStartPaths({ outdir, handler, paths: ["/"] })).rejects.toThrow(
+      "response chunks exceeds",
+    );
+    expect(cancelled).toBe(true);
+    await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+  });
+});
+
+test("rejects excessive collected links even when they are duplicates", async () => {
+  await withOutput(async (outdir) => {
+    const handler = {
+      fetch: () => html('<a href="/same">link</a>'.repeat(10_001)),
+    };
+    await expect(
+      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true }),
+    ).rejects.toThrow("collected links exceeds");
+    await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+  });
+});
+
+test("times out handlers and cancels responses that arrive late", async () => {
+  await withOutput(async (outdir) => {
+    jest.useFakeTimers();
+    try {
+      const started = Promise.withResolvers<Request>();
+      const pending = Promise.withResolvers<Response>();
+      const handler = {
+        fetch(request: Request) {
+          started.resolve(request);
+          return pending.promise;
+        },
+      };
+      const operation = prerenderStartPaths({ outdir, handler, paths: ["/"] });
+      const assertion = expect(operation).rejects.toThrow("timed out");
+      const request = await started.promise;
+      await jest.advanceTimersByTimeAsync(30_000);
+      await assertion;
+      expect(request.signal.aborted).toBe(true);
+      let cancelled = false;
+      pending.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(cancelled).toBe(true);
+      await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+test("times out and cancels stalled response bodies without waiting for cancellation", async () => {
+  await withOutput(async (outdir) => {
+    jest.useFakeTimers();
+    try {
+      const started = Promise.withResolvers<void>();
+      let cancelled = false;
+      let request: Request | undefined;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull() {
+            started.resolve();
+          },
+          cancel() {
+            cancelled = true;
+            return new Promise<void>(() => {});
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const handler = {
+        fetch(received: Request) {
+          request = received;
+          return new Response(body, {
+            headers: { "content-type": "text/html" },
+          });
+        },
+      };
+      const operation = prerenderStartPaths({ outdir, handler, paths: ["/"] });
+      const assertion = expect(operation).rejects.toThrow("timed out");
+      await started.promise;
+      await jest.advanceTimersByTimeAsync(30_000);
+      await assertion;
+      expect(request?.signal.aborted).toBe(true);
+      expect(cancelled).toBe(true);
+      await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+test("cancels discarded redirect and error response bodies", async () => {
+  for (const status of [302, 404, 200]) {
+    await withOutput(async (outdir) => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true;
+          return new Promise<void>(() => {});
+        },
+      });
+      const handler = {
+        fetch: () =>
+          new Response(body, {
+            status,
+            headers: {
+              location: "https://outside.test/",
+              "content-type": "text/plain",
+            },
+          }),
+      };
+      await expect(
+        prerenderStartPaths({
+          outdir,
+          handler,
+          paths: ["/"],
+          crawlLinks: true,
+        }),
+      ).rejects.toThrow();
+      expect(cancelled).toBe(true);
+      await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
+    });
+  }
+});
+
 test("crawls same-origin HTML anchors in deterministic order", async () => {
   await withOutput(async (outdir) => {
     const visited: string[] = [];
@@ -36,7 +237,12 @@ test("crawls same-origin HTML anchors in deterministic order", async () => {
       },
     };
 
-    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+    await prerenderStartPaths({
+      outdir,
+      handler,
+      paths: ["/"],
+      crawlLinks: true,
+    });
 
     expect(visited).toEqual(["/", "/a", "/z"]);
     expect(await readFile(join(outdir, "public", "a", "index.html"), "utf8")).toBe("<p>page</p>");
@@ -51,11 +257,19 @@ test("follows bounded same-origin redirects and resolves links from the final UR
         const path = new URL(request.url).pathname;
         visited.push(path);
         if (path === "/start")
-          return new Response(null, { status: 302, headers: { location: "/dir/page" } });
+          return new Response(null, {
+            status: 302,
+            headers: { location: "/dir/page" },
+          });
         return html(path === "/dir/page" ? '<a href="child">child</a>' : path);
       },
     };
-    await prerenderStartPaths({ outdir, handler, paths: ["/start"], crawlLinks: true });
+    await prerenderStartPaths({
+      outdir,
+      handler,
+      paths: ["/start"],
+      crawlLinks: true,
+    });
     expect(visited).toEqual(["/start", "/dir/page", "/dir/child"]);
     expect(await readFile(join(outdir, "public", "start", "index.html"), "utf8")).toBe(
       '<a href="child">child</a>',
@@ -78,7 +292,12 @@ test("rejects unsafe, cyclic, and excessive redirects without leaving the origin
         },
       };
       await expect(
-        prerenderStartPaths({ outdir, handler, paths: ["/start"], crawlLinks: true }),
+        prerenderStartPaths({
+          outdir,
+          handler,
+          paths: ["/start"],
+          crawlLinks: true,
+        }),
       ).rejects.toThrow(reason);
       expect(calls).toBe(1);
     });
@@ -87,11 +306,20 @@ test("rejects unsafe, cyclic, and excessive redirects without leaving the origin
     let calls = 0;
     const handler = {
       fetch() {
-        return new Response(null, { status: 302, headers: { location: `/next${++calls}` } });
+        return new Response(null, {
+          status: 302,
+          headers: { location: `/next${++calls}` },
+        });
       },
     };
     await expect(
-      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true, maxRedirects: 2 }),
+      prerenderStartPaths({
+        outdir,
+        handler,
+        paths: ["/"],
+        crawlLinks: true,
+        maxRedirects: 2,
+      }),
     ).rejects.toThrow("redirect");
     expect(calls).toBe(3);
   });
@@ -99,16 +327,31 @@ test("rejects unsafe, cyclic, and excessive redirects without leaving the origin
 
 test("bounds seeds and discovered pages and reports output collisions", async () => {
   await withOutput(async (outdir) => {
-    const handler = { fetch: () => html('<a href="/one">one</a><a href="/two">two</a>') };
+    const handler = {
+      fetch: () => html('<a href="/one">one</a><a href="/two">two</a>'),
+    };
     await expect(
-      prerenderStartPaths({ outdir, handler, paths: ["/a", "/b"], maxPages: 1 }),
+      prerenderStartPaths({
+        outdir,
+        handler,
+        paths: ["/a", "/b"],
+        maxPages: 1,
+      }),
     ).rejects.toThrow("maxPages");
     await expect(
-      prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true, maxPages: 2 }),
+      prerenderStartPaths({
+        outdir,
+        handler,
+        paths: ["/"],
+        crawlLinks: true,
+        maxPages: 2,
+      }),
     ).rejects.toThrow("maxPages");
   });
   await withOutput(async (outdir) => {
-    const handler = { fetch: () => html('<a href="/One">one</a><a href="/one">other</a>') };
+    const handler = {
+      fetch: () => html('<a href="/One">one</a><a href="/one">other</a>'),
+    };
     await expect(
       prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true }),
     ).rejects.toThrow("collision");
@@ -132,7 +375,12 @@ test("ignores unsafe links and deduplicates canonical trailing-slash aliases", a
         );
       },
     };
-    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+    await prerenderStartPaths({
+      outdir,
+      handler,
+      paths: ["/"],
+      crawlLinks: true,
+    });
     expect(visited).toEqual(["/", "/ok"]);
   });
 });
@@ -152,7 +400,12 @@ test("decodes HTML character references and rejects noncanonical absolute paths"
         );
       },
     };
-    await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+    await prerenderStartPaths({
+      outdir,
+      handler,
+      paths: ["/"],
+      crawlLinks: true,
+    });
     expect(visited).toEqual(["/", "/cafe"]);
   });
 });
@@ -176,7 +429,12 @@ test("resolves links against the first HTML base without leaving the origin", as
           );
         },
       };
-      await prerenderStartPaths({ outdir, handler, paths: ["/"], crawlLinks: true });
+      await prerenderStartPaths({
+        outdir,
+        handler,
+        paths: ["/"],
+        crawlLinks: true,
+      });
       expect(visited).toEqual([...expected]);
     });
   }

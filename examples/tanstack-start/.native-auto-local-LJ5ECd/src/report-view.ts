@@ -1,0 +1,1 @@
+import "./report-view.css"; globalThis.__forgeLocalImportEffect = (globalThis.__forgeLocalImportEffect ?? 0) + 1; export const label = "import-effect-view-proof";
