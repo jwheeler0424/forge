@@ -172,6 +172,8 @@ test.each([
   "escaped route loader",
   "router lookup loader",
   "local router loader",
+  "escaped local router loader",
+  "reused router factory loader",
   "imported router loader",
   "imported nested router loader",
   "virtual imported router loader",
@@ -244,7 +246,7 @@ test.each([
               "  createRouter,",
               mode === "router lookup loader"
                 ? "  createRouter,\n  useRouter,"
-                : mode === "local router loader"
+                : mode === "local router loader" || mode === "escaped local router loader"
                   ? "  createRouter,\n  createRouter as assembleLocalRouter,"
                   : "  createRouter,",
             )
@@ -255,10 +257,10 @@ test.each([
               ${mode === "escaped route loader" ? "const escape = { addChildren(routes) { globalThis.__escapedRoute = routes[0]; } }; escape.addChildren([indexRoute]);" : ""}
           function LateProvider() {
                 ${mode === "router lookup loader" ? "const router = useRouter();" : ""}
-              ${mode === "local router loader" ? "const localRouter = assembleLocalRouter({ routeTree: rootRoute.addChildren([indexRoute]) });" : ""}
+              ${mode === "local router loader" || mode === "escaped local router loader" ? `const localRouter = assembleLocalRouter({ routeTree: rootRoute.addChildren([indexRoute]) });${mode === "escaped local router loader" ? " globalThis.__lateRouter = localRouter;" : ""}` : ""}
             globalThis.__lateStarted.resolve();
             use(globalThis.__lateGate.promise);
-              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
+              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "escaped local router loader" ? 'globalThis.__lateRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "reused router factory loader" ? 'getRouter().routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
           }
           const lateRoute = createRoute({
             getParentRoute: () => rootRoute,
@@ -410,12 +412,14 @@ test("Flight multipart inspection accepts a slow action with its context exactly
       let received;
       registerFlightServerFunction("submit", async (fields) => {
         calls++;
-        received = { context: context.getStore(), message: fields.get("message") };
+        const upload = fields.get("upload");
+        received = { context: context.getStore(), message: fields.get("message"), name: upload.name, contents: await upload.text() };
       });
       sealFlightServerFunctions();
       const encoder = new TextEncoder();
       const stream = new ReadableStream({ start(controller) {
         controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="message"\r\n\r\nhello\r\n'));
+        controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="upload"; filename="hello.txt"\r\nContent-Type: text/plain\r\n\r\nfile contents\r\n'));
         setTimeout(() => {
           controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="$ACTION_ID_forge:action:${generation}#submit"\r\n\r\n\r\n--example--\r\n'));
           controller.close();
@@ -439,7 +443,12 @@ test("Flight multipart inspection accepts a slow action with its context exactly
     handled: true,
     direct: true,
     calls: 1,
-    received: { context: "forwarded", message: "hello" },
+    received: {
+      context: "forwarded",
+      message: "hello",
+      name: "hello.txt",
+      contents: "file contents",
+    },
   });
 });
 
@@ -601,6 +610,52 @@ test("Flight multipart inspection bounds chunked and stalled ordinary requests",
   expect(result.elapsed).toBeGreaterThanOrEqual(9_000);
   expect(result.elapsed).toBeLessThan(13_000);
 }, 15_000);
+
+test("Flight configured native forms accept files but reject file-valued metadata", async () => {
+  const id = "forge:action#submit";
+  const generated = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      `${generated}
+      let calls = 0;
+      registerFlightServerFunction("submit", async (previous, fields) => {
+        calls++;
+        const upload = fields.get("upload");
+        if (!(upload instanceof File) || upload.name !== "blob.txt" || await upload.text() !== "contents") throw new Error("Invalid file");
+        return previous + 1;
+      });
+      sealFlightServerFunctions();
+      const submit = async (badMetadata) => {
+        const fields = new FormData();
+        fields.set("upload", new Blob(["contents"], { type: "text/plain" }), "blob.txt");
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: ${JSON.stringify(id)}, bound: "$@1" }));
+        fields.set("$ACTION_forge:1", "[0]");
+        fields.set("$ACTION_KEY", badMetadata ? new File(["p/form"], "key.txt") : "p/form");
+        return dispatchNativeForm(new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields }));
+      };
+      const bad = await submit(true);
+      const valid = await submit(false);
+      console.log(JSON.stringify({ bad: bad.status, valid, calls }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ bad: 400, valid: [1, "p/form", id, 0], calls: 1 });
+});
 
 test("Flight direct forms require the sealed generation and reject captured targets", async () => {
   const generation = "0123456789abcdef0123456789abcdef";
@@ -948,6 +1003,8 @@ test.each([
         }
         export async function direct(data) {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
+          const upload = data.get("upload");
+          if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           return ++mutations;
         }`,
         ),
@@ -986,6 +1043,8 @@ test.each([
         });
         const direct = registerFlightServerFunction("direct", async (data) => {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
+          const upload = data.get("upload");
+          if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           return ++mutations;
         });`
         }
@@ -1004,7 +1063,7 @@ test.each([
           useEffect(() => setHydrated(true), []);
           return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly />
             <output id="state">{${negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output><button data-hydrated={hydrated}>Increment</button></form>
-            <form id="direct-form" action={direct}><input name="intent" value="direct" readOnly /><button>Direct</button></form></>;
+            <form id="direct-form" action={direct}><input name="intent" value="direct" readOnly /><input name="upload" type="file" /><button>Direct</button></form></>;
         }
       `,
         ),
@@ -1244,6 +1303,11 @@ test.each([
         await hydrationPage.waitForFunction(
           () => document.querySelector("#state")?.textContent === "3",
         );
+        await page.locator('#direct-form input[type="file"]').setInputFiles({
+          name: "hello.txt",
+          mimeType: "text/plain",
+          buffer: Buffer.from("file contents"),
+        });
         const direct = page.waitForResponse((response) => response.request().method() === "POST");
         await page.locator("#direct-form button").click();
         const directResponse = await direct;

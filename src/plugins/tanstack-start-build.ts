@@ -315,7 +315,9 @@ function hasUnprovenFlightUse(
               routerFactory.parentPath?.node.type === "ExportNamedDeclaration" &&
               factoryBinding?.constant &&
               factoryBinding.path === routerFactory &&
-              factoryBinding.referencePaths.length === 0;
+              factoryBinding.referencePaths.every(
+                (reference) => reference === routerFactory.parentPath,
+              );
             if (!useLoaderData && !children) unsafe = true;
           }
         }

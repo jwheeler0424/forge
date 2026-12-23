@@ -1134,8 +1134,9 @@ export async function dispatchRegisteredNativeForm(request) {
   let count = 0;
   let invalid = false;
   for (const [name, value] of submitted) {
-    if (++count > 128 || name.length > 256 || typeof value !== "string") invalid = true;
+    if (++count > 128 || name.length > 256) invalid = true;
     if (!name.startsWith("$ACTION_")) { fields.append(name, value); continue; }
+    if (typeof value !== "string") invalid = true;
     if (metadata.has(name)) invalid = true;
     metadata.set(name, value);
     if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
@@ -1220,8 +1221,9 @@ export async function dispatchNativeForm(request) {
   const metadata = new Map();
   const fields = new FormData();
   for (const [name, value] of submitted) {
-    if (++count > 128 || name.length > 256 || typeof value !== "string") return formError(400);
+    if (++count > 128 || name.length > 256) return formError(400);
     if (!name.startsWith("$ACTION_")) { fields.append(name, value); continue; }
+    if (typeof value !== "string") return formError(400);
     if (metadata.has(name)) return formError(400);
     metadata.set(name, value);
     if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
