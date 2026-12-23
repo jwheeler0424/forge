@@ -45,7 +45,10 @@ test("Chrome applies only an exact pinned provider revision", async () => {
     expect(originalAssets.urls.some((url) => url.endsWith(".css"))).toBe(true);
     expect(originalAssets.urls.some((url) => url.endsWith(".js"))).toBe(true);
     const pinnedAction = await runAction();
-    expect(pinnedAction).toEqual([proof.actionUrl.href, expect.stringMatching(/^forge:file#/)]);
+    expect(pinnedAction).toEqual([
+      proof.actionUrl.href,
+      expect.stringMatching(/^forge:file:[a-f0-9]{32}#/),
+    ]);
     await page.getByText("Action result: 42").waitFor();
     const requestStart = requests.length;
 

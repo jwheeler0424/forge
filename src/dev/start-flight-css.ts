@@ -5,6 +5,7 @@ import type { HmrStylesheet, HmrStylesheetUpdate } from "./hmr-hub.ts";
 interface Generation {
   directory: string;
   flightDevPrefix?: string;
+  flightProviderParcelGeneration?: string;
 }
 
 export const ordinaryStartAssetPrefix = "/_forge/start/";
@@ -48,7 +49,11 @@ function normalizeAssetTable(
   );
 }
 
-async function snapshot({ directory, flightDevPrefix }: Generation) {
+async function snapshot({
+  directory,
+  flightDevPrefix,
+  flightProviderParcelGeneration,
+}: Generation) {
   const generation = /^\/_forge\/start\/dev-([a-f0-9]{32})\/$/.exec(flightDevPrefix ?? "")?.[1];
   if (!generation || !flightDevPrefix) return;
   const publicDir = join(directory, "public", flightDevPrefix.slice(1));
@@ -66,7 +71,13 @@ async function snapshot({ directory, flightDevPrefix }: Generation) {
     source
       .replaceAll(flightDevPrefix, "/_forge/start/dev-@generation@/")
       .replaceAll(`__forgeParcel_${generation}`, "__forgeParcel_@generation@")
-      .replaceAll(`__forgeRscSsr_${generation}`, "__forgeRscSsr_@generation@");
+      .replaceAll(
+        `__forgeParcel_${flightProviderParcelGeneration ?? generation}`,
+        "__forgeParcel_@generation@",
+      )
+      .replaceAll(`__forgeRscSsr_${generation}`, "__forgeRscSsr_@generation@")
+      .replaceAll(`forge:file:${generation}`, "forge:file:@generation@")
+      .replaceAll(`forge:action:${generation}`, "forge:action:@generation@");
   const urls = new Set(browser.map(({ name }) => flightDevPrefix + name));
   const [executables, assets] = await Promise.all([
     Promise.all(

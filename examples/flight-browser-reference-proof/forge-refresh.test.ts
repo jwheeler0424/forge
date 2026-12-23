@@ -138,6 +138,12 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     const initialRequest = await request();
     const color = () => view.evaluate('getComputedStyle(document.querySelector("#counter")).color');
     await expect.poll(color).toBe("rgb(255, 0, 0)");
+    const staleForm =
+      (await view.evaluate(`fetch("/form").then(response => response.text()).then(html => {
+      const form = new DOMParser().parseFromString(html, "text/html").querySelector("form");
+      return [...new FormData(form).entries()];
+    })`)) as [string, string][];
+    expect(staleForm.some(([name]) => name.startsWith("$ACTION_REF_"))).toBe(true);
 
     await Bun.write(stylesheet, "#counter { color: blue; }");
     await expect
@@ -175,9 +181,12 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
       .find(([path]) => /\/forge-flight-client\.js$/.test(path))?.[0]
       .replace(/forge-flight-client\.js$/, "");
     expect(pinned).toBeDefined();
-    const pinnedRequest = [pinned + "flight", ""];
+    const pinnedRequest: [string, string] = [pinned + "flight", ""];
     const refreshQuery = `?${new URLSearchParams({ "forge-refresh-from": pinned! })}`;
-    const patchResource = [expect.stringMatching(/\/flight-[a-f0-9]{24}\.js$/), refreshQuery];
+    const patchResource: [string, string] = [
+      expect.stringMatching(/\/flight-[a-f0-9]{24}\.js$/),
+      refreshQuery,
+    ];
     expect(firstResources.filter(([path]) => path.endsWith("/flight"))).toEqual([pinnedRequest]);
     expect(firstResources.filter(([path]) => !path.startsWith(pinned!))).toEqual([patchResource]);
     await view.click("#counter");
@@ -227,6 +236,15 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     await expect.poll(() => events.at(-1)).toMatchObject({ type: "update" });
     await expect.poll(navigation).not.toBe(initialNavigation);
     await expect.poll(text).toBe("Incompatible: 1");
+
+    const staleBody = new FormData();
+    for (const [name, value] of staleForm) staleBody.append(name, value);
+    const staleResponse = await fetch(new URL("/form", url), {
+      method: "POST",
+      headers: { origin: new URL(url).origin },
+      body: staleBody,
+    });
+    expect(staleResponse.status).toBe(400);
 
     await view.navigate(new URL("/form", url).href);
     const formState = () => view.evaluate('document.querySelector("#form-state")?.textContent');

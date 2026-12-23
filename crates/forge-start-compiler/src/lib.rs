@@ -12,8 +12,8 @@ use oxc_ast::{
     AstKind,
     ast::{
         BindingPattern, CallExpression, Declaration, Expression, IdentifierReference,
-        ImportDeclaration, ImportDeclarationSpecifier, ObjectPropertyKind, Program, PropertyKey,
-        Statement, VariableDeclarationKind,
+        ImportDeclaration, ImportDeclarationSpecifier, ImportSpecifier, ObjectPropertyKind,
+        Program, PropertyKey, Statement, VariableDeclaration, VariableDeclarationKind,
     },
 };
 use oxc_diagnostics::Diagnostics;
@@ -335,6 +335,161 @@ pub struct ServerFunctionModule {
     pub browser: String,
     pub ssr: String,
     pub providers: Vec<NamedServerProvider>,
+}
+
+/// Lowers a single action whose middleware import has been verified by the caller.
+///
+/// # Errors
+///
+/// Rejects invalid syntax and actions outside the isolated imported-middleware subset.
+pub fn lower_imported_middleware_action(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    projected_import: &str,
+    framework: Framework,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    if filename.contains('\0') || projected_import.is_empty() {
+        return Err(UnsupportedModule);
+    }
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let scoping = semantic.scoping();
+    if program.hashbang.is_some()
+        || !program.directives.is_empty()
+        || scoping.root_scope_flags().contains_direct_eval()
+    {
+        return Err(UnsupportedModule);
+    }
+    let [
+        Statement::ImportDeclaration(start),
+        Statement::ImportDeclaration(import),
+        Statement::ExportDeclaration(export),
+    ] = program.body.as_slice()
+    else {
+        return Err(UnsupportedModule);
+    };
+    if !valid_start_import(start, false, framework.start_module()) {
+        return Err(UnsupportedModule);
+    }
+    let (binding, named) = imported_middleware_binding(import).ok_or(UnsupportedModule)?;
+    let symbol = binding.symbol;
+    let (handler, declaration) = exported_handler(&export.declaration).ok_or(UnsupportedModule)?;
+    let (factory, roots) = isolated_handler_factory(
+        handler,
+        None,
+        &[binding],
+        PredicateScope {
+            scoping,
+            aliases: &[],
+        },
+    )
+    .ok_or(UnsupportedModule)?;
+    let roots = roots.ok_or(UnsupportedModule)?;
+    if roots.is_runtime()
+        || roots.symbols.as_slice() != [symbol]
+        || scoping.get_resolved_references(symbol).count() != 1
+    {
+        return Err(UnsupportedModule);
+    }
+    let plan = inspect_isolated_factory(&semantic, factory, true, framework.start_module())
+        .filter(|plan| plan.initializer_span == SourceSpan::from_oxc(handler.span))
+        .ok_or(UnsupportedModule)?;
+    let start_import =
+        source_slice(source, SourceSpan::from_oxc(start.span)).ok_or(UnsupportedModule)?;
+    let original_import =
+        source_slice(source, SourceSpan::from_oxc(import.span)).ok_or(UnsupportedModule)?;
+    let action_factory =
+        source_slice(source, SourceSpan::from_oxc(factory.span)).ok_or(UnsupportedModule)?;
+    let id = base64url(filename.as_bytes());
+    validate_function_id(&id)?;
+    let local = named.local.name.as_str();
+    let imported = js_string(named.imported.name().as_str());
+    let projected = js_string(projected_import);
+    let start_module = framework.start_module();
+    let export_name = &plan.export_name;
+    let caller = |path: &str, rpc_factory: &str, middleware_import: &str| {
+        let rpc = fresh_module_name(scoping, rpc_factory);
+        format!(
+            "{start_import}\n{middleware_import}\nimport {{ {rpc_factory} as {rpc} }} from \"{start_module}/{path}\";\nexport const {export_name} = {action_factory}.middleware([{local}]).handler({rpc}(\"{id}\"));\n"
+        )
+    };
+    let before_handler = source
+        .get(declaration.start as usize..plan.handler_span.start as usize)
+        .ok_or(UnsupportedModule)?;
+    let after_handler = source
+        .get(plan.handler_span.start as usize..declaration.end as usize)
+        .ok_or(UnsupportedModule)?;
+    let rpc_factory = fresh_module_name(scoping, "__forgeServerRpc");
+    let rpc = fresh_module_name(scoping, "__forgeExtractedRpc");
+    let name = js_string(export_name);
+    let filename = js_string(filename);
+    let provider_export = format!("{export_name}_createServerFn_handler");
+    let provider = format!(
+        "{start_import}\n{original_import}\nimport {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\nconst {rpc} = {rpc_factory}({{ id: \"{id}\", name: {name}, filename: {filename} }}, (options) => {export_name}.__executeServer(options));\n{before_handler}{rpc}, {after_handler}\nexport {{ {rpc} as {provider_export} }};\n"
+    );
+    Ok(ServerFunctionModule {
+        browser: caller(
+            "client-rpc",
+            "createClientRpc",
+            &format!("import {{ {imported} as {local} }} from {projected};"),
+        ),
+        ssr: caller("ssr-rpc", "createSsrRpc", original_import),
+        providers: vec![NamedServerProvider {
+            binding: export_name.clone(),
+            id,
+            provider: ServerProvider {
+                code: provider,
+                export_name: provider_export,
+            },
+        }],
+    })
+}
+
+fn imported_middleware_binding<'node, 'ast>(
+    import: &'node ImportDeclaration<'ast>,
+) -> Option<(MiddlewareBinding, &'node ImportSpecifier<'ast>)> {
+    if !valid_middleware_import(import) {
+        return None;
+    }
+    let [ImportDeclarationSpecifier::ImportSpecifier(named)] = import
+        .specifiers
+        .as_ref()
+        .map(|specifiers| specifiers.as_slice())?
+    else {
+        return None;
+    };
+    if named.import_kind.is_type() {
+        return None;
+    }
+    let symbol = named.local.symbol_id.get()?;
+    let empty_span = SourceSpan { start: 0, end: 0 };
+    let binding = MiddlewareBinding {
+        symbol,
+        declaration: empty_span,
+        factory: empty_span,
+        nested: None,
+        client: None,
+        server: None,
+    };
+    Some((binding, named))
+}
+
+fn valid_middleware_import(import: &ImportDeclaration<'_>) -> bool {
+    let Some(specifier) = import.source.value.as_str() else {
+        return false;
+    };
+    !import.import_kind.is_type()
+        && import.with_clause.is_none()
+        && import.phase.is_none()
+        && !specifier.is_empty()
+        && !specifier.starts_with('/')
+        && !specifier.contains(['?', '#', '\\', ':'])
+        && !specifier.chars().any(char::is_control)
 }
 
 /// Lowers a module with IDs derived from its logical filename and bindings.
@@ -1333,6 +1488,526 @@ fn emit_client_declarations<'binding>(
     Ok(())
 }
 
+/// A browser middleware module and the graph edges its host must resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareProjectionPlan {
+    /// Projected module source, preserving top-level initialization order.
+    pub code: String,
+    /// Module dependencies that must be resolved by the host.
+    pub dependencies: Vec<MiddlewareProjectionDependency>,
+}
+
+/// A dependency of a projected middleware module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareProjectionDependency {
+    /// The original module specifier.
+    pub specifier: String,
+    /// The source range of its string literal in the projected code.
+    pub specifier_span: SourceSpan,
+    /// The requested export, or `None` for an initialization-only import.
+    pub imported_name: Option<String>,
+}
+
+/// A host-resolved module supplied to the browser middleware graph planner.
+pub struct MiddlewareGraphModule<'source> {
+    /// Canonical target-specific module identity.
+    pub id: &'source str,
+    /// Original module source.
+    pub source: &'source str,
+    /// Parser mode for this module.
+    pub syntax: Syntax,
+    /// Resolutions for the module's non-runtime dependencies.
+    pub resolutions: &'source [MiddlewareGraphResolution<'source>],
+}
+
+/// A target-specific resolution supplied by the host.
+pub struct MiddlewareGraphResolution<'source> {
+    /// Original module specifier.
+    pub specifier: &'source str,
+    /// Canonical target identity, present in the input graph.
+    pub target: &'source str,
+}
+
+/// A projected module and its resolved edges in dependency order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiddlewareGraphProjection {
+    /// Canonical identity shared by every import of this module.
+    pub id: String,
+    /// Projected source and its dependency spans.
+    pub projection: MiddlewareProjectionPlan,
+    /// Canonical targets aligned with `projection.dependencies`.
+    pub targets: Vec<String>,
+}
+
+/// Validates and projects a host-resolved browser middleware graph.
+///
+/// The host must resolve every edge under browser conditions, provide canonical
+/// identities, rewrite each dependency span to its aligned target, and load
+/// exactly one projected module per identity. Preserve ESM evaluation semantics;
+/// do not concatenate modules or evaluate them in the returned vector order.
+/// Initialization-only modules may contain imports, expressions, and one
+/// supported middleware export. The Start runtime import is external; SSR and
+/// providers must use original modules. Cycles are allowed when each reexport
+/// chain resolves to a concrete declaration. Modules reached with different
+/// requested exports are rejected.
+///
+/// # Errors
+/// Rejects unsupported syntax, unresolved or ambiguous edges, and export cycles.
+pub fn plan_middleware_graph(
+    modules: &[MiddlewareGraphModule<'_>],
+    entry: &str,
+    name: &str,
+    framework: Framework,
+) -> Result<Vec<MiddlewareGraphProjection>, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let mut indexed = HashMap::new();
+    for module in modules {
+        if module.id.is_empty() || indexed.insert(module.id, module).is_some() {
+            return Err(UnsupportedModule);
+        }
+    }
+    let mut graph = MiddlewareGraphPlanner {
+        modules: indexed,
+        visiting: HashSet::new(),
+        requested: HashMap::new(),
+        exports: HashMap::new(),
+        output: Vec::new(),
+        framework,
+    };
+    graph.visit(entry, Some(name))?;
+    graph.validate_exports()?;
+    Ok(graph.output)
+}
+
+struct MiddlewareGraphPlanner<'module, 'source> {
+    modules: HashMap<&'source str, &'module MiddlewareGraphModule<'source>>,
+    visiting: HashSet<String>,
+    requested: HashMap<String, Option<String>>,
+    exports: HashMap<String, Option<String>>,
+    output: Vec<MiddlewareGraphProjection>,
+    framework: Framework,
+}
+
+impl MiddlewareGraphPlanner<'_, '_> {
+    fn visit(&mut self, id: &str, name: Option<&str>) -> Result<(), ServerFunctionLoweringError> {
+        use ServerFunctionLoweringError::UnsupportedModule;
+
+        if let Some(previous) = self.requested.get(id) {
+            return if name.is_none() || previous.as_deref() == name {
+                Ok(())
+            } else {
+                Err(UnsupportedModule)
+            };
+        }
+        if self.visiting.len() >= 128 {
+            return Err(UnsupportedModule);
+        }
+        let module = self.modules.get(id).ok_or(UnsupportedModule)?;
+        let (projection, exported_name) =
+            plan_middleware_module(module.source, module.syntax, name, self.framework)?;
+        let mut targets = Vec::new();
+        for dependency in &projection.dependencies {
+            let mut resolutions = module
+                .resolutions
+                .iter()
+                .filter(|resolution| resolution.specifier == dependency.specifier);
+            let target = resolutions.next().ok_or(UnsupportedModule)?.target;
+            if resolutions.next().is_some() || !self.modules.contains_key(target) {
+                return Err(UnsupportedModule);
+            }
+            targets.push(target.to_owned());
+        }
+        if exported_name.is_some() {
+            let target = projection
+                .dependencies
+                .iter()
+                .zip(&targets)
+                .find(|(dependency, _)| dependency.imported_name.is_some())
+                .map(|(_, target)| target.clone());
+            self.exports.insert(id.to_owned(), target);
+        }
+        self.requested.insert(id.to_owned(), exported_name);
+        self.visiting.insert(id.to_owned());
+        for (dependency, target) in projection.dependencies.iter().zip(&targets) {
+            self.visit(target, dependency.imported_name.as_deref())?;
+        }
+        self.visiting.remove(id);
+        self.output.push(MiddlewareGraphProjection {
+            id: id.to_owned(),
+            projection,
+            targets,
+        });
+        Ok(())
+    }
+
+    fn validate_exports(&self) -> Result<(), ServerFunctionLoweringError> {
+        use ServerFunctionLoweringError::UnsupportedModule;
+
+        let mut verified = HashSet::new();
+        for id in self.exports.keys() {
+            let mut path = HashSet::new();
+            let mut current = id;
+            while !verified.contains(current) {
+                if !path.insert(current) {
+                    return Err(UnsupportedModule);
+                }
+                match self.exports.get(current).ok_or(UnsupportedModule)? {
+                    Some(target) => current = target,
+                    None => break,
+                }
+            }
+            verified.extend(path);
+        }
+        Ok(())
+    }
+}
+
+/// Plans a browser projection without discarding module initialization.
+///
+/// # Errors
+/// Rejects invalid syntax and modules whose projection is not proven safe.
+pub fn plan_middleware_projection(
+    source: &str,
+    syntax: Syntax,
+    name: &str,
+    framework: Framework,
+) -> Result<MiddlewareProjectionPlan, ServerFunctionLoweringError> {
+    plan_middleware_module(source, syntax, Some(name), framework).map(|(projection, _)| projection)
+}
+
+fn plan_middleware_module(
+    source: &str,
+    syntax: Syntax,
+    name: Option<&str>,
+    framework: Framework,
+) -> Result<(MiddlewareProjectionPlan, Option<String>), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let scoping = semantic.scoping();
+    if program.hashbang.is_some()
+        || !program.directives.is_empty()
+        || scoping.root_scope_flags().contains_direct_eval()
+    {
+        return Err(UnsupportedModule);
+    }
+    let inferred_name = if name.is_none() {
+        program.body.iter().find_map(|statement| match statement {
+            Statement::ExportDeclaration(export) => {
+                let Declaration::VariableDeclaration(declaration) = &export.declaration else {
+                    return None;
+                };
+                let [declarator] = declaration.declarations.as_slice() else {
+                    return None;
+                };
+                let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+                    return None;
+                };
+                Some(binding.name.to_string())
+            }
+            Statement::ExportFromDeclaration(export) => {
+                let [specifier] = export.specifiers.as_slice() else {
+                    return None;
+                };
+                Some(specifier.exported.name().to_string())
+            }
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let selected_name = name.or(inferred_name.as_deref());
+    let (projection, removed_server) =
+        project_middleware_statements(&program.body, source, selected_name, framework, scoping)?;
+    for node in semantic.nodes().iter() {
+        let span = node.span();
+        if removed_server
+            .is_some_and(|removed| removed.start <= span.start && span.end <= removed.end)
+        {
+            continue;
+        }
+        match node.kind() {
+            AstKind::ImportExpression(_) | AstKind::ImportMeta(_) | AstKind::NewTarget(_) => {
+                return Err(UnsupportedModule);
+            }
+            AstKind::IdentifierReference(reference)
+                if matches!(reference.name.as_str(), "require" | "eval" | "Function")
+                    && resolved_symbol(scoping, reference).is_none() =>
+            {
+                return Err(UnsupportedModule);
+            }
+            _ => {}
+        }
+    }
+    Ok((projection, selected_name.map(str::to_owned)))
+}
+
+fn project_middleware_statements(
+    statements: &[Statement<'_>],
+    source: &str,
+    name: Option<&str>,
+    framework: Framework,
+    scoping: &Scoping,
+) -> Result<(MiddlewareProjectionPlan, Option<SourceSpan>), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let mut imported = None;
+    let mut projected = false;
+    let mut output = String::new();
+    let mut dependencies = Vec::new();
+    let mut removed_server = None;
+    for statement in statements {
+        match statement {
+            Statement::ImportDeclaration(import)
+                if !import.import_kind.is_type()
+                    && import.with_clause.is_none()
+                    && import
+                        .specifiers
+                        .as_ref()
+                        .is_none_or(|items| items.is_empty()) =>
+            {
+                append_middleware_dependency(
+                    &mut output,
+                    &mut dependencies,
+                    source,
+                    import.span,
+                    import.source.span,
+                    import.source.value.as_str().ok_or(UnsupportedModule)?,
+                    None,
+                )?;
+            }
+            Statement::ImportDeclaration(import)
+                if imported.is_none()
+                    && import.source.value == framework.start_module()
+                    && !import.import_kind.is_type()
+                    && import.with_clause.is_none()
+                    && import
+                        .specifiers
+                        .as_ref()
+                        .is_some_and(|items| items.len() == 1) =>
+            {
+                imported = middleware_import_symbol(import);
+                if imported.is_none() {
+                    return Err(UnsupportedModule);
+                }
+                output.push_str(
+                    source_slice(source, SourceSpan::from_oxc(import.span))
+                        .ok_or(UnsupportedModule)?,
+                );
+                output.push('\n');
+            }
+            Statement::ExportDeclaration(export) if !projected => {
+                let Declaration::VariableDeclaration(declaration) = &export.declaration else {
+                    return Err(UnsupportedModule);
+                };
+                let factory = imported.ok_or(UnsupportedModule)?;
+                removed_server = project_middleware_declaration(
+                    declaration,
+                    factory,
+                    source,
+                    name,
+                    scoping,
+                    &mut output,
+                )?;
+                projected = true;
+            }
+            Statement::ExportFromDeclaration(export)
+                if !projected && !export.export_kind.is_type() && export.with_clause.is_none() =>
+            {
+                append_middleware_reexport(export, source, name, &mut output, &mut dependencies)?;
+                projected = true;
+            }
+            Statement::ExpressionStatement(_) => {
+                output.push_str(
+                    source_slice(source, SourceSpan::from_oxc(statement.span()))
+                        .ok_or(UnsupportedModule)?,
+                );
+                output.push('\n');
+            }
+            _ => return Err(UnsupportedModule),
+        }
+    }
+    if projected != name.is_some() {
+        return Err(UnsupportedModule);
+    }
+    Ok((
+        MiddlewareProjectionPlan {
+            code: output,
+            dependencies,
+        },
+        removed_server,
+    ))
+}
+
+fn append_middleware_reexport(
+    export: &oxc_ast::ast::ExportFromDeclaration<'_>,
+    source: &str,
+    name: Option<&str>,
+    output: &mut String,
+    dependencies: &mut Vec<MiddlewareProjectionDependency>,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let [specifier] = export.specifiers.as_slice() else {
+        return Err(UnsupportedModule);
+    };
+    if specifier.export_kind.is_type() || Some(specifier.exported.name().as_str()) != name {
+        return Err(UnsupportedModule);
+    }
+    append_middleware_dependency(
+        output,
+        dependencies,
+        source,
+        export.span,
+        export.source.span,
+        export.source.value.as_str().ok_or(UnsupportedModule)?,
+        Some(specifier.local.name().to_string()),
+    )
+}
+
+fn project_middleware_declaration(
+    declaration: &VariableDeclaration<'_>,
+    factory: SymbolId,
+    source: &str,
+    name: Option<&str>,
+    scoping: &Scoping,
+    output: &mut String,
+) -> Result<Option<SourceSpan>, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let binding = middleware_declaration(
+        declaration,
+        factory,
+        &[],
+        PredicateScope {
+            scoping,
+            aliases: &[],
+        },
+    )
+    .ok_or(UnsupportedModule)?;
+    if Some(scoping.symbol_name(binding.symbol)) != name
+        || scoping.get_resolved_references(factory).count() != 1
+        || binding.client.is_some_and(|callback| {
+            !source_slice(source, callback).is_some_and(javascript_callback)
+        })
+    {
+        return Err(UnsupportedModule);
+    }
+    emit_client_middleware(output, source, &binding, scoping)?;
+    writeln!(
+        output,
+        "export {{ {} }};",
+        scoping.symbol_name(binding.symbol)
+    )
+    .expect("writing to a string cannot fail");
+    Ok(binding.server)
+}
+
+fn append_middleware_dependency(
+    output: &mut String,
+    dependencies: &mut Vec<MiddlewareProjectionDependency>,
+    source: &str,
+    statement: Span,
+    specifier: Span,
+    name: &str,
+    imported_name: Option<String>,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let offset = u32::try_from(output.len()).map_err(|_| UnsupportedModule)?;
+    let start = offset
+        .checked_add(specifier.start - statement.start)
+        .ok_or(UnsupportedModule)?;
+    let end = offset
+        .checked_add(specifier.end - statement.start)
+        .ok_or(UnsupportedModule)?;
+    output
+        .push_str(source_slice(source, SourceSpan::from_oxc(statement)).ok_or(UnsupportedModule)?);
+    output.push('\n');
+    dependencies.push(MiddlewareProjectionDependency {
+        specifier: name.to_owned(),
+        specifier_span: SourceSpan { start, end },
+        imported_name,
+    });
+    Ok(())
+}
+
+/// Projects a directly exported function middleware into its browser form.
+///
+/// # Errors
+///
+/// Rejects syntax errors and modules outside the supported isolated subset.
+pub fn project_exported_middleware(
+    source: &str,
+    syntax: Syntax,
+    name: &str,
+    framework: Framework,
+) -> Result<String, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let scoping = semantic.scoping();
+    if program.hashbang.is_some()
+        || !program.directives.is_empty()
+        || scoping.root_scope_flags().contains_direct_eval()
+    {
+        return Err(UnsupportedModule);
+    }
+    let [
+        Statement::ImportDeclaration(import),
+        Statement::ExportDeclaration(export),
+    ] = program.body.as_slice()
+    else {
+        return Err(UnsupportedModule);
+    };
+    if import.source.value != framework.start_module()
+        || import.import_kind.is_type()
+        || import.with_clause.is_some()
+        || import
+            .specifiers
+            .as_ref()
+            .is_none_or(|specifiers| specifiers.len() != 1)
+    {
+        return Err(UnsupportedModule);
+    }
+    let imported = middleware_import_symbol(import).ok_or(UnsupportedModule)?;
+    let Declaration::VariableDeclaration(declaration) = &export.declaration else {
+        return Err(UnsupportedModule);
+    };
+    let binding = middleware_declaration(
+        declaration,
+        imported,
+        &[],
+        PredicateScope {
+            scoping,
+            aliases: &[],
+        },
+    )
+    .ok_or(UnsupportedModule)?;
+    if scoping.symbol_name(binding.symbol) != name
+        || scoping.get_resolved_references(imported).count() != 1
+        || binding.client.is_some_and(|callback| {
+            !source_slice(source, callback).is_some_and(javascript_callback)
+        })
+    {
+        return Err(UnsupportedModule);
+    }
+    let mut output = source_slice(source, SourceSpan::from_oxc(import.span))
+        .ok_or(UnsupportedModule)?
+        .to_owned();
+    output.push('\n');
+    emit_client_middleware(&mut output, source, &binding, scoping)?;
+    writeln!(output, "export {{ {name} }};").expect("writing to a string cannot fail");
+    Ok(output)
+}
+
 fn emit_client_middleware(
     output: &mut String,
     source: &str,
@@ -2066,10 +2741,19 @@ fn middleware_binding(
     available: &[MiddlewareBinding],
     scope: PredicateScope<'_>,
 ) -> Option<MiddlewareBinding> {
-    let scoping = scope.scoping;
     let Statement::VariableDeclaration(declaration) = statement else {
         return None;
     };
+    middleware_declaration(declaration, imported, available, scope)
+}
+
+fn middleware_declaration(
+    declaration: &VariableDeclaration<'_>,
+    imported: SymbolId,
+    available: &[MiddlewareBinding],
+    scope: PredicateScope<'_>,
+) -> Option<MiddlewareBinding> {
+    let scoping = scope.scoping;
     if declaration.kind != VariableDeclarationKind::Const || declaration.declare {
         return None;
     }
@@ -2144,7 +2828,7 @@ fn middleware_binding(
     }
     Some(MiddlewareBinding {
         symbol: binding.symbol_id.get()?,
-        declaration: SourceSpan::from_oxc(statement.span()),
+        declaration: SourceSpan::from_oxc(declaration.span),
         factory: SourceSpan::from_oxc(factory.span),
         nested,
         client,

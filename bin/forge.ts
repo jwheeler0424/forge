@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
-import { rmSync, watch, type FSWatcher } from "node:fs";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { rmSync, statSync, watch, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 
 import { FORGE_VERSION } from "../src/index.ts";
@@ -11,6 +11,7 @@ import { createTypeScriptBridge } from "../src/core/ts-bridge.ts";
 import { ForgeDevServer } from "../src/dev/server.ts";
 import type { HmrPayload } from "../src/dev/hmr-hub.ts";
 import { buildTanStackStart, tanstackStartPlugin } from "../src/plugins/tanstack-start.ts";
+import { runMiddlewareResolutionWorker } from "../src/plugins/tanstack-start-middleware.ts";
 import { prerenderStartPaths } from "../src/plugins/tanstack-start-prerender.ts";
 import { tanstackRouterWatchDirectories } from "../src/plugins/tanstack-router.ts";
 import { BrowserReload } from "../src/dev/browser-reload.ts";
@@ -209,7 +210,12 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           );
         }
         const outdir = resolve(projectRoot, "dist");
-        const buildStart = (outputDir: string, flightDevGeneration?: string) =>
+        const buildStart = (
+          outputDir: string,
+          flightDevGeneration?: string,
+          flightProviderParcelGeneration?: string,
+          provisionalMiddlewareFiles?: Set<string>,
+        ) =>
           buildTanStackStart({
             root: projectRoot,
             outdir: outputDir,
@@ -219,11 +225,13 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             reactCompiler: config.reactCompiler,
             flight: startFlight,
             flightDevGeneration,
+            flightProviderParcelGeneration,
             routeStylesheets,
             dev: command === "dev",
             lazyRouteCss: command === "build" && config.tanstackStart?.lazyRouteCss,
             autoSplitRouteComponents:
               command === "build" && config.tanstackStart?.autoSplitRouteComponents,
+            provisionalMiddlewareFiles,
           });
         if (command === "dev") {
           const scratch = await mkdtemp(resolve(tmpdir(), "forge-start-dev-"));
@@ -232,20 +240,25 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           const workspaceChanges = new Set<string>();
           const watchKey = (file: string) =>
             process.platform === "win32" ? file.toLowerCase() : file;
-          let workspaceFiles = new Map<string, string>();
+          let workspaceFiles = new Map<string, Set<string>>();
           let workspaceTimer: ReturnType<typeof setTimeout> | undefined;
           const cleanup = () => {
             clearTimeout(workspaceTimer);
             for (const watcher of workspaceWatchers.values()) watcher.close();
             rmSync(scratch, { recursive: true, force: true });
           };
-          const buildGeneration = async () => {
+          const buildGeneration = async (provisionalMiddlewareFiles?: Set<string>) => {
             const generation = await mkdtemp(resolve(scratch, "generation-"));
             try {
               const flightDevGeneration = startFlight
                 ? crypto.randomUUID().replaceAll("-", "")
                 : undefined;
-              const { serverEntry, ...output } = await buildStart(generation, flightDevGeneration);
+              const { serverEntry, ...output } = await buildStart(
+                generation,
+                flightDevGeneration,
+                undefined,
+                provisionalMiddlewareFiles,
+              );
               const { default: handler, withFlightRevision } = await import(
                 pathToFileURL(serverEntry).href
               );
@@ -274,6 +287,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           };
           try {
             let current = await buildGeneration();
+            const canonicalSrcRoot = await realpath(srcRoot);
             let flightRefreshPins = [current];
             const flightGenerations = new Map<string, typeof current.fetch>();
             const flightRevisions = new Map<string, typeof current.fetch>();
@@ -298,6 +312,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             const rebuild = async (paths: string[]): Promise<HmrPayload> => {
               let next: typeof current | undefined;
               let candidateDirectory: string | undefined;
+              const provisionalMiddlewareFiles = new Set<string>();
               try {
                 const pinned = current;
                 if (
@@ -307,7 +322,12 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 ) {
                   candidateDirectory = await mkdtemp(resolve(scratch, "revision-"));
                   const candidate = {
-                    ...(await buildStart(candidateDirectory, pinned.flightDevGeneration)),
+                    ...(await buildStart(
+                      candidateDirectory,
+                      pinned.flightDevGeneration,
+                      crypto.randomUUID().replaceAll("-", ""),
+                      provisionalMiddlewareFiles,
+                    )),
                     directory: candidateDirectory,
                   };
                   if (
@@ -331,7 +351,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   await rm(candidateDirectory, { recursive: true, force: true });
                   candidateDirectory = undefined;
                 }
-                next = await buildGeneration();
+                next = await buildGeneration(provisionalMiddlewareFiles);
                 const updateStylesheet = startFlight
                   ? startFlightStylesheetUpdate
                   : ordinaryStartStylesheetUpdate;
@@ -368,6 +388,10 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   await rm(candidateDirectory, { recursive: true, force: true }).catch(() => {});
                 if (next)
                   await rm(next.directory, { recursive: true, force: true }).catch(() => {});
+                watchWorkspaceFiles([
+                  ...current.workspaceWatchFiles,
+                  ...provisionalMiddlewareFiles,
+                ]);
                 return {
                   type: "error",
                   message: error instanceof Error ? error.message : String(error),
@@ -375,9 +399,28 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               }
             };
             const watchWorkspaceFiles = (files: readonly string[]) => {
-              if (startFlight)
-                files = files.filter((file) => !watchKey(file).startsWith(watchKey(srcRoot + sep)));
-              const parents = new Set(files.map((file) => dirname(file)));
+              files = files.filter(
+                (file) => !watchKey(file).startsWith(watchKey(canonicalSrcRoot + sep)),
+              );
+              const parents = new Set<string>();
+              const watchedFiles = new Map<string, Set<string>>();
+              for (const file of files) {
+                let parent = dirname(file);
+                while (true) {
+                  try {
+                    if (statSync(parent).isDirectory()) break;
+                  } catch {}
+                  const next = dirname(parent);
+                  if (next === parent) throw new Error(`Cannot watch middleware path ${file}`);
+                  parent = next;
+                }
+                parents.add(parent);
+                const component = relative(parent, file).split(sep)[0]!;
+                const key = watchKey(resolve(parent, component));
+                const targets = watchedFiles.get(key) ?? new Set<string>();
+                targets.add(file);
+                watchedFiles.set(key, targets);
+              }
               const added = new Map<string, FSWatcher>();
               try {
                 for (const parent of parents) {
@@ -392,10 +435,11 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                       const changes = [...workspaceChanges];
                       workspaceChanges.clear();
                       void enqueue(async () => {
-                        const paths = changes.flatMap((file) => {
-                          const path = workspaceFiles.get(file);
-                          return path === undefined ? [] : [path];
-                        });
+                        const paths = [
+                          ...new Set(
+                            changes.flatMap((file) => [...(workspaceFiles.get(file) ?? [])]),
+                          ),
+                        ];
                         if (!paths.length) return;
                         const payload = await rebuild(paths);
                         browserReload.record(payload);
@@ -419,7 +463,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 workspaceWatchers.delete(parent);
               }
               for (const [parent, watcher] of added) workspaceWatchers.set(parent, watcher);
-              workspaceFiles = new Map(files.map((file) => [watchKey(file), file]));
+              workspaceFiles = watchedFiles;
             };
             const devServer = new ForgeDevServer({
               config,
@@ -933,6 +977,10 @@ export function main(args: string[] = Bun.argv.slice(2)): number {
 }
 
 if (import.meta.main) {
-  const exitCode = await mainAsync();
-  if (exitCode !== 0) process.exit(exitCode);
+  if (Bun.argv[2] === "--forge-middleware-resolution-worker") {
+    await runMiddlewareResolutionWorker();
+  } else {
+    const exitCode = await mainAsync();
+    if (exitCode !== 0) process.exit(exitCode);
+  }
 }

@@ -7,6 +7,7 @@ type Generation = {
   flightDevPrefix?: string;
   flightRevisionSource?: RevisionSource;
   flightProviderEntry?: string;
+  flightProviderParcelGeneration?: string;
   workspaceWatchFiles: readonly string[];
 };
 
@@ -97,8 +98,19 @@ export async function proveFlightProviderRevision(
       const previous = Bun.file(join(current.directory, name));
       const replacement = Bun.file(join(next.directory, name));
       if (join(next.directory, name) === next.flightProviderEntry) {
-        const parts = (await previous.text()).split(JSON.stringify(left));
-        if (parts.length !== 2 || parts.join(JSON.stringify(right)) !== (await replacement.text()))
+        if (!current.flightProviderParcelGeneration || !next.flightProviderParcelGeneration)
+          return false;
+        const normalize = (source: string, generation: string) =>
+          source.replaceAll(`__forgeParcel_${generation}`, "__forgeParcel_@generation@");
+        const parts = normalize(
+          await previous.text(),
+          current.flightProviderParcelGeneration,
+        ).split(JSON.stringify(left));
+        if (
+          parts.length !== 2 ||
+          parts.join(JSON.stringify(right)) !==
+            normalize(await replacement.text(), next.flightProviderParcelGeneration)
+        )
           return false;
         providerVerified = true;
       } else if (

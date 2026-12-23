@@ -39,7 +39,12 @@ function canonicalAssetTable(source: string, urls: ReadonlySet<string>) {
   );
 }
 
-async function artifactMismatch(original: string, candidate: string) {
+async function artifactMismatch(
+  original: string,
+  candidate: string,
+  generation: string,
+  candidateParcel: string,
+) {
   const files = async (directory: string) =>
     Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: directory, dot: true }), (name) =>
       name.replaceAll("\\", "/"),
@@ -54,8 +59,17 @@ async function artifactMismatch(original: string, candidate: string) {
     const left = Bun.file(join(original, name));
     const right = Bun.file(join(candidate, name));
     if (name === providerFile) {
-      const parts = (await left.text()).split(originalHeading);
-      if (parts.length !== 2 || parts.join(revisedHeading) !== (await right.text()))
+      const parts = (await left.text())
+        .replaceAll(`__forgeParcel_${generation}`, "__forgeParcel_@generation@")
+        .split(originalHeading);
+      if (
+        parts.length !== 2 ||
+        parts.join(revisedHeading) !==
+          (await right.text()).replaceAll(
+            `__forgeParcel_${candidateParcel}`,
+            "__forgeParcel_@generation@",
+          )
+      )
         return `${name}: heading occurrences ${parts.length - 1}`;
     } else if (name === "server.mjs") {
       if (
@@ -111,6 +125,7 @@ function RevisionControl() {
 
 export async function startRevisionProof() {
   const generation = crypto.randomUUID().replaceAll("-", "");
+  const candidateParcel = crypto.randomUUID().replaceAll("-", "");
   const endpoint = `/_forge/start/dev-${generation}/flight`;
   const root = await mkdtemp(join(tmpdir(), "forge-provider-revision-"));
   try {
@@ -148,8 +163,8 @@ export function ActionProbe({ action }: { action: (value: number) => Promise<num
         router,
         (await Bun.file(router).text())
           .replace(
-            "import { loadFlight }",
-            'import { pluginSerializationAdapters } from "#tanstack-start-plugin-adapters";\nimport { useRouter } from "@tanstack/react-router";\nimport { loadFlight }',
+            "import { loadFlight, registerFlightRevision }",
+            'import { pluginSerializationAdapters } from "#tanstack-start-plugin-adapters";\nimport { useRouter } from "@tanstack/react-router";\nimport { loadFlight, registerFlightRevision }',
           )
           .replace("const indexRoute", `${revisionControl(endpoint)}\nconst indexRoute`)
           .replace(
@@ -157,25 +172,26 @@ export function ActionProbe({ action }: { action: (value: number) => Promise<num
             "stagedFlight ?? loadFlight(abortController.signal)",
           )
           .replace(
-            "<Suspense fallback={null}>{indexRoute.useLoaderData()}</Suspense>",
-            "<><RevisionControl /><Suspense fallback={null}>{indexRoute.useLoaderData()}</Suspense></>",
+            "<Suspense fallback={null}>{revision?.loaded === loaded ? revision.value : loaded}</Suspense>",
+            "<><RevisionControl /><Suspense fallback={null}>{revision?.loaded === loaded ? revision.value : loaded}</Suspense></>",
           ),
       ),
     ]);
 
-    const build = (outdir: string) =>
+    const build = (outdir: string, isolated = true) =>
       buildTanStackStart({
         root,
         outdir,
         flight: config.tanstackStart.flight,
         flightDevGeneration: generation,
+        ...(isolated && { flightProviderParcelGeneration: candidateParcel }),
       });
     const original = join(root, "original");
     const candidate = join(root, "candidate");
-    const initial = await build(original);
+    const initial = await build(original, false);
     await Bun.write(provider, revised);
     await build(candidate);
-    const mismatch = await artifactMismatch(original, candidate);
+    const mismatch = await artifactMismatch(original, candidate, generation, candidateParcel);
     if (mismatch) throw new Error(`Provider-only artifact check failed: ${mismatch}`);
 
     const handler = async (entry: string) =>
@@ -215,7 +231,7 @@ export function ActionProbe({ action }: { action: (value: number) => Promise<num
         const output = join(root, "changed-client");
         try {
           await build(output);
-          return Boolean(await artifactMismatch(original, output));
+          return Boolean(await artifactMismatch(original, output, generation, candidateParcel));
         } finally {
           await Bun.write(counter, counterSource);
         }
@@ -224,7 +240,7 @@ export function ActionProbe({ action }: { action: (value: number) => Promise<num
         await Bun.write(provider, revised.replace("value + 41", "value + 99"));
         const output = join(root, "changed-action");
         await build(output);
-        return Boolean(await artifactMismatch(original, output));
+        return Boolean(await artifactMismatch(original, output, generation, candidateParcel));
       },
       async [Symbol.asyncDispose]() {
         await server.stop(true);

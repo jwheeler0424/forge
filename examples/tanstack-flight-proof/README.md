@@ -86,15 +86,20 @@ compiler hoists it into the provider. It can use module-scope imports and bind
 supported enclosing parameters or preceding local `const` bindings at the
 declaration. Captures can be `null`, booleans, strings, numbers (including
 `NaN` and infinities), bigints whose decimal representation is at most 300
-characters, or nested plain objects and dense arrays of these values. Shared
-references are supported, but cycles, `undefined`, class instances, accessors,
-symbol properties, and object keys containing `:` or named `__proto__`,
-`constructor`, or `prototype` are not. Objects and arrays must have enumerable
+characters, valid Dates, Maps, Sets, runtime-supported standard typed arrays
+(including `Float16Array` where available), or nested plain objects and
+dense arrays of these values. Shared references are supported, but cycles,
+`undefined`, other class instances, accessors, symbol properties, and object
+keys containing `:` or named `__proto__`, `constructor`, or `prototype` are not.
+Ordinary `$forge` keys are supported. Objects and arrays must have enumerable
 data properties only, except for array `length`; arrays cannot have extra
-properties. Nesting is limited to depth 64 (capture root at depth 0). The
+properties. Rich values cannot have custom properties; typed arrays must cover
+their entire non-shared buffer and cannot share that buffer with another captured
+view. Every path, including paths through shared references, is limited to
+depth 64 (capture root at depth 0). The
 compiler allows at most 32 captures. Binding checks their shape and limits
 their Parcel text encoding to 16 KiB. Each call additionally allows up to 32
-ordinary scalar arguments (`null`, booleans, strings, or finite numbers).
+ordinary scalar arguments (`null`, booleans, strings, or finite numbers, including `-0`).
 For captured actions, the request body is limited to 32,767 bytes, and the
 capture and ordinary-argument portions are each limited to 16 KiB when
 re-serialized as JSON arrays. Actions without captures have a 16 KiB body
@@ -107,8 +112,8 @@ validation. Action and native-form request body reads time out after 10 seconds
 or on request abort (HTTP 408); oversized bodies return HTTP 413. The read
 timeout does not limit action execution.
 
-Captured values are transmitted to the client and can be altered when returned;
-do not include secrets or rely on captures for authorization. Validate all
+**Captured values are transmitted to the browser and are untrusted when returned.**
+Do not include secrets or rely on captures for authorization. Validate all
 inputs against application rules and authorize each action on the server.
 Mutable bindings, arbitrary captured values, and captures in action parameter
 defaults are unsupported. Inline declarations are not direct-import targets. See the
@@ -116,19 +121,55 @@ defaults are unsupported. Inline declarations are not direct-import targets. See
 
 ## Native forms
 
-Opt in with `tanstackStart.flight.nativeForms`, a map from exact document
-paths to app-local `use server` targets, for example
+With Flight and the default Start entries, React forms can use registered
+actions without `nativeForms` or route configuration. The
+[automatic form test](./automatic-native-form.test.ts) covers direct form
+actions and `useActionState(action, initialState, permalink)`, with JavaScript
+disabled and after hydration, using file-level and provider-registered actions.
+Stateful forms require scalar previous and returned state (`null`, boolean,
+string, or finite number); captured action targets are not supported.
+
+On unmapped paths, a route `POST` or `ANY` handler runs first. Its terminal
+response wins; after `next()`, Forge inspects a multipart POST before the
+loader only when there is no response and the original request remains unread
+and unlocked. A replacement request or consumed or locked body is not
+automatically dispatched. Forwarded context is preserved. Ordinary
+multipart requests pass through, including when inspection reaches its 64 KiB
+or 10-second limit before recognizing an action. Recognized forms require a
+same-origin request, text-only fields, at most 64 KiB (65,536 bytes) total, at most 128
+fields, and field names at most 256 characters. Oversized recognized forms
+return 413; stalled or aborted recognized reads return 408. The read timeout
+does not limit action execution.
+
+Names beginning with `$ACTION_` are reserved for React metadata and are not
+passed to recognized actions; do not use them for application fields. Ordinary uploads
+that are not recognized as action forms pass through unchanged. The sealed
+action registry is app-wide, not a per-route allowlist: an action ID is not
+authentication or authorization. React keys, previous state, and submitted
+fields are also untrusted. Authenticate and authorize each action and validate
+its inputs and prior state on the server; returned state is embedded in HTML
+for hydration and must not contain secrets.
+
+The [codec tests](./modules.test.ts) use actual React-generated state keys with
+and without permalinks, including queries and fragments, and check malformed
+keys. The [automatic form test](./automatic-native-form.test.ts) covers
+query-bearing permalinks and preserves numeric `-0` in previous and returned
+state through SSR and hydration. A key is opaque and does not authorize a route.
+
+For compatibility, opt in to an explicit map with
+`tanstackStart.flight.nativeForms` from exact document paths to app-local
+`use server` targets, for example
 `{ "/native-form": "src/native-form-action.ts#increment" }`. The target can
 resolve through supported static forwarding to a defining action. In the component, call
 `useActionState(nativeFormAction(path), initialState, path)` with the declared
 path as the permalink. Attach the route's `POST` with
 `nativeFormRouteOptions({ POST })`; the handler must explicitly return
-`delegateNativeForm(request, next)` to select the native form behavior. It can
-still return its own responses for other POSTs. Forge does not intercept POSTs
-globally or change Start's loader and handler ordering.
+`delegateNativeForm(request, next)` to select the mapped form behavior. It can
+still return its own responses for other POSTs. Automatic dispatch applies to
+unmapped paths as described above.
 
 The delegated request must be same-origin, with React's text-only multipart
-form metadata (up to 64 KiB and 128 fields). The previous state and return value
+form metadata (at most 64 KiB, or 65,536 bytes, and 128 fields). The previous state and return value
 are JSON scalars; validate and authorize the submitted fields in the action.
 Forge admits only the declared action, dispatches it before the loader, and
 supplies React's `formState` to SSR and hydration without repeating the mutation.
@@ -136,6 +177,16 @@ The [native form test](./start.test.ts) submits with JavaScript disabled, verifi
 the POST response HTML, then checks hydration and a subsequent enhanced submit.
 The generic RSC runtime still does not expose action or form-state decoding to
 app code.
+
+Provider action capability is classified per build. When a request invokes an
+action-capable provider before HTML rendering, Forge waits for the full React
+render so suspended forms remain visible without JavaScript. Other requests can
+stream their shell. Mapped paths and restored form state always wait. Direct
+consumer action references, direct provider imports, and `loadFlight` uses that
+are not provably direct route loader calls retain build-wide buffering. In
+particular, a provider can be invoked during a suspended render, after the
+streaming decision; a late request marker cannot retract an emitted shell. The
+separate Flight stream still streams.
 
 ## Generated modules
 
@@ -165,7 +216,7 @@ negative payloads and checks that the unknown URL is never requested.
 
 [The Start integration tests](./start.test.ts) check real SSR and Chrome
 hydration, client navigation without a document reload, request-scoped assets,
-shell streaming, cancellation, and
+shell streaming in builds without actions, cancellation, and
 dev rebuilds that retain the last good generation on failure. They also check
 ordinary RPC, coexisting renderable and composite RPC results with a named slot
 and a stateful client child, and the separate hydrated React Server Function call.
@@ -189,5 +240,21 @@ matching mounted route still reload. Eligible Flight client leaves have separate
 
 Start file-route handlers and `createServerFn` middleware use a separate compiler
 path. See the [handler and middleware bounds](../../docs/CONFIGURATION.md#tanstack-start-server-handlers-and-middleware)
-for the proven dynamic handler and static middleware shapes. Those proofs do
-not establish support for opaque mixed client/server graphs.
+for the proven dynamic handler and static middleware shapes. The
+[imported middleware fixture](../tanstack-start/native-imported-middleware.test.ts)
+also verifies isolated actions with target-specific browser and SSR resolution
+across React, Vue, and Solid; the provider keeps the original server import.
+The React browser-mapping case also verifies an acyclic side-effect import graph
+through the middleware and barrel, preserving target-specific effect order and
+identity. Opaque or mutable middleware, cyclic side-effect imports, ambiguous or
+cyclic re-exports, duplicate references, and unproven private server import
+graphs remain rejected. These proofs do not establish support for opaque mixed
+client/server graphs. Dev watches resolved graph dependencies and relevant
+package manifests, retains the last good generation on failure, and can recover
+when a missing candidate within the admitted app or package boundary appears.
+After a successful graph change, stale files and unrelated siblings no longer
+trigger rebuilds. The [route split fixture](../tanstack-start/native-auto-route-components.test.ts)
+separately verifies grouped local main, error, pending, and not-found components
+with matched SSR preloads and stylesheets and styled browser navigation.
+Imported components and ambiguous or unsupported closures remain eager;
+arbitrary route-property splitting is not supported.

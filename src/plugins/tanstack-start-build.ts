@@ -1,6 +1,7 @@
 import type { BuildConfig, BuildOutput, BunPlugin } from "bun";
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
+import { builtinModules, createRequire } from "node:module";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -16,12 +17,17 @@ import {
   createRustStartAnalyzer,
   invokeRustStartCompiler,
   lowerRustStartFunctions,
+  planRustStartMiddlewareGraph,
   type RustServerFunctionCall,
   type StartFramework,
 } from "./tanstack-start-rust.ts";
 import { tanstackRouterPlugin } from "./tanstack-router.ts";
 import { compileVueSfc } from "./tanstack-router-vue.ts";
 import { projectRustStartEnvironment } from "./tanstack-start-environment.ts";
+import {
+  createMiddlewareGraphResolver,
+  middlewareResolutionKey,
+} from "./tanstack-start-middleware.ts";
 import {
   browserStylesheetLoader,
   createTanStackFlightModules,
@@ -47,6 +53,27 @@ type AutoRouteComponents = {
   targets: Map<string, string>;
   verified?: ReadonlyMap<string, readonly string[]>;
 };
+
+type MiddlewareSyntax = {
+  type: string;
+  name?: string;
+  value?: string;
+  extra?: { raw?: string };
+  importKind?: string;
+  exportKind?: string;
+  source?: MiddlewareSyntax | null;
+  local?: MiddlewareSyntax;
+  imported?: MiddlewareSyntax;
+  exported?: MiddlewareSyntax;
+  specifiers?: MiddlewareSyntax[];
+  declaration?: MiddlewareSyntax | null;
+  declarations?: MiddlewareSyntax[];
+  id?: MiddlewareSyntax | null;
+};
+
+function middlewareName(node: MiddlewareSyntax | undefined): string | undefined {
+  return node?.type === "Identifier" ? node.name : undefined;
+}
 
 const namespace = "forge-start";
 const clientEntryId = "forge-start:client";
@@ -90,6 +117,217 @@ function checkUnsupportedSource(file: string, source: string, checkUseServer = t
   if ((checkUseServer ? unsupportedSource : unsupportedServerTransforms).test(source)) {
     throw new Error(`Forge TanStack Start: unsupported server or environment transform in ${file}`);
   }
+}
+
+function hasUnprovenFlightUse(
+  root: string,
+  file: string,
+  source: string,
+  inspectRouterAccess: boolean,
+  router: string,
+): boolean {
+  const imports = new Bun.Transpiler({ loader: scriptLoader(file) }).scanImports(source);
+  if (imports.some(({ path }) => path === "forge-start:flight-stream")) return true;
+  if (
+    inspectRouterAccess &&
+    imports.some(({ path }) => {
+      if (path === routerId) return true;
+      try {
+        return Bun.resolveSync(path, dirname(file)) === router;
+      } catch {
+        return false;
+      }
+    })
+  )
+    return true;
+  if (
+    !imports.some(
+      ({ path }) => path === flightId || (inspectRouterAccess && path === "@tanstack/react-router"),
+    )
+  )
+    return false;
+  type Node = {
+    type: string;
+    name?: string;
+    value?: string;
+    imported?: Node;
+    local?: Node;
+    source?: Node;
+    callee?: Node;
+    body?: Node;
+    key?: Node;
+    id?: Node;
+    init?: Node;
+    object?: Node;
+    property?: Node;
+    computed?: boolean;
+    specifiers?: Node[];
+    importKind?: string;
+  };
+  type Path = {
+    node: Node;
+    parentPath?: Path;
+    scope: {
+      getBinding(
+        name: string,
+      ): { referencePaths: Path[]; path: Path; constant: boolean } | undefined;
+    };
+  };
+  const parse = loadFlightParser(root);
+  const ast = parse(source, {
+    sourceType: "module",
+    sourceFilename: file,
+    plugins: /\.[jt]sx$/.test(file) ? ["typescript", "jsx"] : ["typescript"],
+    createParenthesizedExpressions: true,
+    tokens: true,
+  });
+  let declarations = 0;
+  let routerDeclarations = 0;
+  let unsafe = false;
+  parse.loadScope()(ast, {
+    ImportDeclaration(importPath) {
+      const path = importPath as unknown as Path;
+      if (inspectRouterAccess && path.node.source?.value === "@tanstack/react-router") {
+        routerDeclarations++;
+        if (path.node.importKind === "type") return;
+        for (const specifier of path.node.specifiers ?? []) {
+          if (specifier.importKind === "type") continue;
+          if (
+            specifier.type !== "ImportSpecifier" ||
+            ![
+              "createRootRoute",
+              "createRoute",
+              "createRouter",
+              "HeadContent",
+              "Link",
+              "Outlet",
+              "Scripts",
+            ].includes(specifier.imported?.name ?? "")
+          )
+            unsafe = true;
+        }
+        return;
+      }
+      if (path.node.source?.value !== flightId) return;
+      declarations++;
+      if (path.node.importKind === "type") return;
+      for (const specifier of path.node.specifiers ?? []) {
+        if (specifier.importKind === "type") continue;
+        if (specifier.type !== "ImportSpecifier") {
+          unsafe = true;
+          continue;
+        }
+        if (specifier.imported?.name !== "loadFlight") continue;
+        const binding = specifier.local?.name && path.scope.getBinding(specifier.local.name);
+        if (!binding) {
+          unsafe = true;
+          continue;
+        }
+        for (const reference of binding.referencePaths) {
+          const call = reference.parentPath;
+          const loader = call?.parentPath;
+          const property = loader?.parentPath;
+          const object = property?.parentPath;
+          const route = object?.parentPath;
+          const routeName = route?.node.callee?.name;
+          const routeBinding = routeName ? route?.scope.getBinding(routeName) : undefined;
+          if (
+            call?.node.type !== "CallExpression" ||
+            call.node.callee !== reference.node ||
+            loader?.node.type !== "ArrowFunctionExpression" ||
+            loader.node.body !== call.node ||
+            property?.node.type !== "ObjectProperty" ||
+            property.node.computed ||
+            property.node.key?.name !== "loader" ||
+            object?.node.type !== "ObjectExpression" ||
+            route?.node.type !== "CallExpression" ||
+            routeBinding?.path.node.type !== "ImportSpecifier" ||
+            routeBinding.path.node.imported?.name !== "createRoute" ||
+            routeBinding.path.parentPath?.node.source?.value !== "@tanstack/react-router"
+          )
+            unsafe = true;
+          const declaration = route?.parentPath;
+          const routeVariable = declaration?.node.id?.name;
+          const routeObjectBinding = routeVariable && declaration?.scope.getBinding(routeVariable);
+          if (
+            declaration?.node.type !== "VariableDeclarator" ||
+            !routeObjectBinding ||
+            !routeObjectBinding.constant ||
+            routeObjectBinding.path !== declaration ||
+            declaration.parentPath?.parentPath?.node.type === "ExportNamedDeclaration"
+          ) {
+            unsafe = true;
+            continue;
+          }
+          for (const routeReference of routeObjectBinding.referencePaths) {
+            const parent = routeReference.parentPath;
+            const member = parent?.node;
+            const useLoaderData =
+              member?.type === "MemberExpression" &&
+              member.object === routeReference.node &&
+              !member.computed &&
+              member.property?.name === "useLoaderData" &&
+              parent?.parentPath?.node.type === "CallExpression" &&
+              parent.parentPath.node.callee === member;
+            const addChildren = parent?.parentPath;
+            const treeProperty = addChildren?.parentPath;
+            const routerOptions = treeProperty?.parentPath;
+            const routerCall = routerOptions?.parentPath;
+            const rootName = addChildren?.node.callee?.object?.name;
+            const rootBinding = rootName ? addChildren?.scope.getBinding(rootName) : undefined;
+            const rootFactoryName = rootBinding?.path.node.init?.callee?.name;
+            const rootFactoryBinding = rootFactoryName
+              ? rootBinding?.path.scope.getBinding(rootFactoryName)
+              : undefined;
+            const routerName = routerCall?.node.callee?.name;
+            const routerBinding = routerName ? routerCall?.scope.getBinding(routerName) : undefined;
+            const routerReturn = routerCall?.parentPath;
+            const routerBody = routerReturn?.parentPath;
+            const routerFactory = routerBody?.parentPath;
+            const factoryName = routerFactory?.node.id?.name;
+            const factoryBinding = factoryName
+              ? routerFactory?.scope.getBinding(factoryName)
+              : undefined;
+            const children =
+              parent?.node.type === "ArrayExpression" &&
+              addChildren?.node.type === "CallExpression" &&
+              addChildren.node.callee?.type === "MemberExpression" &&
+              !addChildren.node.callee.computed &&
+              addChildren.node.callee.property?.name === "addChildren" &&
+              rootBinding?.constant &&
+              rootBinding?.path.node.type === "VariableDeclarator" &&
+              rootBinding.path.node.init?.type === "CallExpression" &&
+              rootFactoryBinding?.path.node.type === "ImportSpecifier" &&
+              rootFactoryBinding.path.node.imported?.name === "createRootRoute" &&
+              rootFactoryBinding.path.parentPath?.node.source?.value === "@tanstack/react-router" &&
+              treeProperty?.node.type === "ObjectProperty" &&
+              !treeProperty.node.computed &&
+              treeProperty.node.key?.name === "routeTree" &&
+              routerOptions?.node.type === "ObjectExpression" &&
+              routerCall?.node.type === "CallExpression" &&
+              routerBinding?.path.node.type === "ImportSpecifier" &&
+              routerBinding.path.node.imported?.name === "createRouter" &&
+              routerBinding.path.parentPath?.node.source?.value === "@tanstack/react-router" &&
+              routerReturn?.node.type === "ReturnStatement" &&
+              routerBody?.node.type === "BlockStatement" &&
+              routerFactory?.node.type === "FunctionDeclaration" &&
+              routerFactory.node.id?.name === "getRouter" &&
+              routerFactory.parentPath?.node.type === "ExportNamedDeclaration" &&
+              factoryBinding?.constant &&
+              factoryBinding.path === routerFactory &&
+              factoryBinding.referencePaths.length === 0;
+            if (!useLoaderData && !children) unsafe = true;
+          }
+        }
+      }
+    },
+  });
+  return (
+    unsafe ||
+    declarations !== imports.filter(({ path }) => path === flightId).length ||
+    (inspectRouterAccess &&
+      routerDeclarations !== imports.filter(({ path }) => path === "@tanstack/react-router").length)
+  );
 }
 
 async function selectStartRuntime(root: string) {
@@ -322,16 +560,27 @@ function nativePlugin(
   solid?: Awaited<ReturnType<typeof loadSolidCompiler>>,
   discoverAction?: DiscoverAction,
   admitSource?: Awaited<ReturnType<typeof createWorkspaceSourceAdmission>>,
-  flightSource?: { entry: string; publicRender: boolean; publicComposite: boolean },
+  flightSource?: {
+    entry: string;
+    publicRender: boolean;
+    publicComposite: boolean;
+    nativeForms: ReadonlyMap<string, string>;
+    noteDirectProviderUse(): void;
+  },
   ownedStyles?: ReadonlyMap<string, OwnedRouteStyle>,
   workspaceWatchFiles?: Set<string>,
   autoComponents?: AutoRouteComponents,
+  middlewareFiles?: ReadonlyMap<string, string>,
+  middlewareSources?: ReadonlySet<string>,
+  middlewareResolutions?: ReadonlyMap<string, string>,
 ): BunPlugin {
   const host = new ForgePluginHost();
   host.register(tanstackRouterPlugin);
   let ordinaryRoutes: ReadonlyMap<string, string> | undefined;
   const vueStyles = new Map<string, { contents: string; resolveDir: string }>();
   const autoRouteModules = new Map<string, string>();
+  const importedAppModules = new Set<string>();
+  const flightRouterModules = new Set<string>();
   const mayProjectEnvironment = (file: string, source: string) =>
     !!rustCompiler &&
     (environmentFactories.test(source) ||
@@ -374,6 +623,16 @@ function nativePlugin(
   return {
     name: "forge-native-tanstack-start",
     setup(builder) {
+      if (middlewareResolutions?.size) {
+        builder.onResolve({ filter: /.*/ }, async ({ importer, path }) => {
+          let resolved = middlewareResolutions.get(middlewareResolutionKey(importer, path));
+          if (!resolved && isAbsolute(importer)) {
+            const canonicalImporter = await realpath(importer).catch(() => importer);
+            resolved = middlewareResolutions.get(middlewareResolutionKey(canonicalImporter, path));
+          }
+          if (resolved) return { path: resolved };
+        });
+      }
       builder.onResolve({ filter: /\.forge-auto-route\.[jt]sx?$/ }, ({ path, resolveDir }) => {
         const target = resolve(resolveDir, path);
         if (autoRouteModules.has(target)) return { path: target };
@@ -391,7 +650,15 @@ function nativePlugin(
           loader: "css",
         }));
       }
-      const resolveVirtual = ({ path }: { path: string }) => {
+      const resolveVirtual = ({ path, importer }: { path: string; importer: string }) => {
+        if (
+          !browser &&
+          flightSource &&
+          (path === flightId || path === "forge-start:flight-stream") &&
+          /(?:^|[/\\])node_modules[/\\]/.test(importer) &&
+          !/[/\\]start-server-core[/\\]dist[/\\]esm[/\\]createStartHandler\.js$/.test(importer)
+        )
+          flightSource.noteDirectProviderUse();
         if (path === flightId && !flightSource) {
           throw new Error(
             "Forge TanStack Start: Flight requires an explicit tanstackStart.flight opt-in",
@@ -439,6 +706,63 @@ function nativePlugin(
           resolveDir: dirname(path),
         }),
       );
+      if (!browser && flightSource) {
+        builder.onLoad(
+          { filter: /[/\\]start-server-core[/\\]dist[/\\]esm[/\\]createStartHandler\.js$/ },
+          async ({ path }) => {
+            const source = await Bun.file(path).text();
+            const ast = loadFlightParser(root)(source, {
+              sourceType: "module",
+              sourceFilename: path,
+              plugins: [],
+              createParenthesizedExpressions: true,
+              tokens: true,
+            });
+            const dispatcher = ast.program.body.find(
+              (node) =>
+                node.type === "FunctionDeclaration" && node.id?.name === "handleServerRoutes",
+            );
+            const body = dispatcher?.body;
+            const statements =
+              body && !Array.isArray(body) && Array.isArray(body.body) ? body.body : [];
+            const declaration = statements.find(
+              (node) =>
+                node.type === "VariableDeclaration" &&
+                node.declarations?.some((item) => item.id?.name === "terminalHandler"),
+            );
+            const terminal = declaration?.declarations?.find(
+              (item) => item.id?.name === "terminalHandler",
+            )?.init;
+            if (
+              createHash("sha256").update(source).digest("hex") !==
+                "487192f446b9d91a5627cb5a7de9c77c40db41517679f1b6d4ca4d4a65054596" ||
+              terminal?.type !== "ArrowFunctionExpression" ||
+              source.slice(terminal.start, terminal.end) !==
+                "(ctx) => executeRouter(ctx.context, matchedRoutes, router)"
+            )
+              throw new Error("Forge TanStack Start: unsupported Flight route dispatcher");
+            return {
+              contents:
+                `import { dispatchRegisteredNativeForm } from "forge-start:flight-stream";\n` +
+                source.slice(0, terminal.start) +
+                `(async (ctx) => {
+                  if (!ctx.response && ctx.request === request && request.method === "POST" && !request.bodyUsed && !request.body?.locked && request.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data;") && !new Map(${JSON.stringify([...flightSource.nativeForms])}).has(pathname)) {
+                    const form = await dispatchRegisteredNativeForm(request);
+                    if (form.handled) {
+                      if (form.response) return form.response;
+                      if (request.headers.get("accept") === "application/json") return Response.json(form.direct ? null : form.formState[0], { headers: { "cache-control": "no-store" } });
+                      ctx.context = safeObjectMerge(ctx.context, form.direct ? { __forgeNativeFormExecuted: true } : { __forgeNativeFormState: form.formState });
+                    }
+                  }
+                  return executeRouter(ctx.context, matchedRoutes, router);
+                })` +
+                source.slice(terminal.end),
+              loader: "js",
+              resolveDir: dirname(path),
+            };
+          },
+        );
+      }
       if (solid) {
         builder.onLoad(
           {
@@ -467,8 +791,13 @@ function nativePlugin(
         );
       }
       builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
+        if (browser && middlewareFiles?.size && scriptFile.test(resolvedPath)) {
+          const contents = middlewareFiles.get(await realpath(resolvedPath));
+          if (contents !== undefined) return loadLowered(resolvedPath, contents);
+        }
         if (resolvedPath === flightSource?.entry) {
           if (!browser && flightSource.publicRender) {
+            flightSource.noteDirectProviderUse();
             return {
               contents: `export { renderFlight${flightSource.publicComposite ? ", renderComposite" : ""} } from "forge-start:flight-stream";`,
               loader: "js",
@@ -488,6 +817,7 @@ function nativePlugin(
           : /(?:^|[/\\])node_modules[/\\]/.test(resolvedPath);
         if (dependency && !(admitSource && actionPackagePath.test(local))) return undefined;
         if ((admitSource && !admitted) || isAbsolute(local) || /^\.\.(?:\/|$)/.test(local)) {
+          if (middlewareSources?.has(await realpath(resolvedPath))) return undefined;
           throw new Error(
             `Forge TanStack Start: native build imports a source file outside the app: ${path}`,
           );
@@ -530,9 +860,46 @@ function nativePlugin(
           return { contents, loader: "js", resolveDir: dirname(path) };
         }
         if (scriptFile.test(local)) {
+          let source = await Bun.file(path).text();
+          if (!browser && flightSource) {
+            if (!dependency) {
+              const imports = new Bun.Transpiler({ loader: scriptLoader(path) }).scanImports(
+                source,
+              );
+              const entryBody =
+                path === router
+                  ? loadFlightParser(root)(source, {
+                      sourceType: "module",
+                      sourceFilename: path,
+                      plugins: /\.[jt]sx$/.test(path) ? ["typescript", "jsx"] : ["typescript"],
+                      createParenthesizedExpressions: true,
+                      tokens: true,
+                    }).program.body
+                  : [];
+              const entryReexportsOnly =
+                entryBody.length > 0 &&
+                entryBody.every(
+                  (statement) => statement.type === "ExportNamedDeclaration" && statement.source,
+                );
+              if (
+                imports.some(({ path }) => path === flightId) &&
+                imports.some(({ path }) => path === "@tanstack/react-router")
+              )
+                flightRouterModules.add(await realpath(path).catch(() => path));
+              for (const { path: specifier } of entryReexportsOnly ? [] : imports) {
+                try {
+                  const target = Bun.resolveSync(specifier, dirname(path));
+                  importedAppModules.add(await realpath(target).catch(() => target));
+                } catch {}
+              }
+              if ([...flightRouterModules].some((target) => importedAppModules.has(target)))
+                flightSource.noteDirectProviderUse();
+            }
+            if (hasUnprovenFlightUse(root, path, source, !dependency, router))
+              flightSource.noteDirectProviderUse();
+          }
           const caller = callers?.get(local);
           if (caller !== undefined) return loadLowered(path, caller);
-          let source = await Bun.file(path).text();
           if (admitted && actionFactory.test(source)) {
             const replacement = await discoverAction?.(admitted, source);
             if (replacement !== undefined) return loadLowered(path, replacement);
@@ -641,6 +1008,54 @@ async function bundle(config: BuildConfig) {
       { cause: error },
     );
   }
+}
+
+async function resolveMiddlewareGraphImport(
+  importer: string,
+  specifier: string,
+  runtime: StartFramework,
+  browser: boolean,
+  development: boolean,
+) {
+  let result: Awaited<ReturnType<Bun.PluginBuilder["resolve"]>> | undefined;
+  await bundle({
+    entrypoints: ["forge-start:middleware-resolution"],
+    target: browser ? "browser" : "bun",
+    ...(runtime === "solid" && { conditions: ["solid", browser ? "browser" : "node"] }),
+    ...(browser && development && { development: true }),
+    plugins: [
+      {
+        name: "forge-start-middleware-resolution",
+        setup(builder) {
+          builder.onResolve({ filter: /^forge-start:middleware-resolution$/ }, ({ path }) => ({
+            path,
+            namespace: "forge-start-middleware-resolution",
+          }));
+          builder.onLoad(
+            { filter: /.*/, namespace: "forge-start-middleware-resolution" },
+            async () => {
+              result = await builder.resolve(specifier, {
+                kind: "import-statement",
+                resolveDir: dirname(importer),
+                importer,
+              });
+              return { contents: "export {};", loader: "js" };
+            },
+          );
+        },
+      },
+    ],
+  });
+  if (
+    !result ||
+    result.errors.length ||
+    result.external ||
+    result.namespace !== "file" ||
+    !isAbsolute(result.path)
+  ) {
+    throw new Error(`Cannot prove middleware resolution for ${specifier} in ${importer}`);
+  }
+  return realpath(result.path);
 }
 
 async function findEntry(stem: string) {
@@ -788,7 +1203,11 @@ function browserArtifacts(
       const css = name.endsWith(".css");
       const script = name.endsWith(".js") && (entries.includes(output) || output.kind === "chunk");
       const image = output.kind === "asset" && /\.(png|webp)$/.exec(name)?.[1];
-      if ((!css && !script && !image) || !/^[\w-]+\.(?:js|css|png|webp)$/.test(name)) {
+      const font = output.kind === "asset" && /\.(ttf|otf|woff|woff2)$/.exec(name)?.[1];
+      if (
+        (!css && !script && !image && !font) ||
+        !/^[\w-]+\.(?:js|css|png|webp|ttf|otf|woff|woff2)$/.test(name)
+      ) {
         throw new Error(
           `Forge TanStack Start: unsupported browser artifact ${output.path} (${output.kind})`,
         );
@@ -802,7 +1221,9 @@ function browserArtifacts(
             ? "text/css; charset=utf-8"
             : image
               ? `image/${image}`
-              : "text/javascript; charset=utf-8",
+              : font
+                ? `font/${font}`
+                : "text/javascript; charset=utf-8",
         },
       ] as const;
     }),
@@ -1080,6 +1501,7 @@ async function prepareFlight(
   actionEndpoint: string,
   generation?: string,
   refresh = false,
+  providerParcelGeneration = generation,
 ) {
   const manifest = await Bun.file(resolve(root, "package.json")).json();
   for (const [name, version] of [
@@ -1183,7 +1605,7 @@ async function prepareFlight(
         `Forge TanStack Start: native form target must be a named use server export: ${target}`,
       );
     }
-    nativeForms.set(path, `forge:file#${id}`);
+    nativeForms.set(path, `forge:file${generation ? `:${generation}` : ""}#${id}`);
     formSources.add(source);
   }
   const assertion =
@@ -1225,6 +1647,8 @@ async function prepareFlight(
   const sources = new Set<string>();
   const serverFiles = new Set<string>();
   const consumerActions = new Set<string>();
+  let providerRegistersActions = false;
+  let directProviderUse = false;
   let boundariesFrozen = false;
   const loadServerReferences = async (path: string) => {
     const local = relative(root, path).replaceAll("\\", "/");
@@ -1258,7 +1682,7 @@ async function prepareFlight(
   const functionDispatch = () => `
     ${[...new Set([...formSources, ...[...consumerActions].sort()])].map((source) => `import ${JSON.stringify(source)};`).join("\n")}
     import { sealFlightServerFunctions } from "forge-start:flight-functions";
-    export { dispatchFlightServerFunction } from "forge-start:flight-functions";
+    export { dispatchFlightServerFunction, dispatchRegisteredNativeForm } from "forge-start:flight-functions";
     ${nativeForms.size ? 'export { dispatchNativeForm } from "forge-start:flight-functions";' : ""}
     sealFlightServerFunctions();
   `;
@@ -1287,7 +1711,13 @@ async function prepareFlight(
             ["ClientSlot"],
           );
         }
-        if (/(?:^|[/\\])node_modules[/\\]/.test(path)) return;
+        if (/(?:^|[/\\])node_modules[/\\]/.test(path)) {
+          const contents = await Bun.file(path).text();
+          providerRegistersActions ||= new Bun.Transpiler({ loader: scriptLoader(path) })
+            .scanImports(contents)
+            .some(({ path }) => path === "forge-start:flight-functions");
+          return;
+        }
         const local = relative(root, path).replaceAll("\\", "/");
         const contents = await Bun.file(path).text();
         if (path === entry) revisionSource = contents;
@@ -1295,6 +1725,9 @@ async function prepareFlight(
           throw new Error(`Forge TanStack Start: out-of-root Flight module ${path}`);
         }
         sources.add(path);
+        providerRegistersActions ||= new Bun.Transpiler({ loader: scriptLoader(path) })
+          .scanImports(contents)
+          .some(({ path }) => path === "forge-start:flight-functions");
         if (await isStartAction(local, contents)) {
           throw new Error(
             `Forge TanStack Start: registered Start action in the Flight provider graph: ${local}`,
@@ -1371,7 +1804,11 @@ async function prepareFlight(
       conditions: ["react-server"],
       define: {
         "process.env.NODE_ENV": '"production"',
-        ...(generation && { "globalThis.__RSC_SSR__": `globalThis.__forgeRscSsr_${generation}` }),
+        ...(generation && {
+          parcelRequire: `globalThis.__forgeParcel_${providerParcelGeneration}`,
+          "globalThis.parcelRequire": `globalThis.__forgeParcel_${providerParcelGeneration}`,
+          "globalThis.__RSC_SSR__": `globalThis.__forgeRscSsr_${generation}`,
+        }),
       },
       plugins: [
         createTanStackFlightModules({
@@ -1381,6 +1818,7 @@ async function prepareFlight(
           publicComposite,
           tanstackRscDir,
           nativeForms,
+          generation,
         }).plugin("rsc"),
         guard,
         {
@@ -1470,6 +1908,7 @@ async function prepareFlight(
       loadServerReferences,
       nativeForms,
       refresh,
+      generation,
       boundaries: boundaries.map((boundary) => ({
         ...boundary,
         deps: deps?.get(boundary.artifact),
@@ -1512,6 +1951,21 @@ async function prepareFlight(
     boundaryEntries,
     verifyExports,
     nativeForms,
+    noteDirectProviderUse() {
+      directProviderUse = true;
+    },
+    get providerMayRenderActions() {
+      return (
+        providerRegistersActions ||
+        [...sources].some((source) => actionPlans.has(relative(root, source).replaceAll("\\", "/")))
+      );
+    },
+    get mustBufferGlobally() {
+      return consumerActions.size > 0 || (directProviderUse && this.providerMayRenderActions);
+    },
+    get mayRenderActions() {
+      return this.providerMayRenderActions || consumerActions.size > 0;
+    },
     refreshLeaves,
     buildProvider: () =>
       [...consumerActions].some((source) => !serverFiles.has(source))
@@ -1532,10 +1986,12 @@ export async function buildTanStackStart({
   reactCompiler = false,
   flight,
   flightDevGeneration,
+  flightProviderParcelGeneration,
   routeStylesheets,
   lazyRouteCss = false,
   autoSplitRouteComponents = false,
   dev = false,
+  provisionalMiddlewareFiles,
 }: {
   root: string;
   outdir: string;
@@ -1546,10 +2002,12 @@ export async function buildTanStackStart({
   reactCompiler?: boolean;
   flight?: TanStackStartFlightConfig;
   flightDevGeneration?: string;
+  flightProviderParcelGeneration?: string;
   routeStylesheets?: Readonly<Record<string, string>>;
   lazyRouteCss?: boolean;
   autoSplitRouteComponents?: boolean;
   dev?: boolean;
+  provisionalMiddlewareFiles?: Set<string>;
 }) {
   root = resolve(root);
   if (
@@ -1557,6 +2015,12 @@ export async function buildTanStackStart({
     (!flight || !/^[a-f0-9]{32}$/.test(flightDevGeneration))
   ) {
     throw new Error("Forge TanStack Start: invalid Flight dev generation");
+  }
+  if (
+    flightProviderParcelGeneration !== undefined &&
+    (!flightDevGeneration || !/^[a-f0-9]{32}$/.test(flightProviderParcelGeneration))
+  ) {
+    throw new Error("Forge TanStack Start: invalid Flight provider Parcel generation");
   }
   const flightDevPrefix = flightDevGeneration && `${startAssetPrefix}dev-${flightDevGeneration}/`;
   const clientPrefix = flightDevPrefix || startAssetPrefix;
@@ -1654,6 +2118,19 @@ export async function buildTanStackStart({
       );
     }
   };
+  const projectedMiddleware = new Map<string, string>();
+  const browserMiddleware = new Map<string, string>();
+  const middlewareFiles = new Map<string, string>();
+  const browserMiddlewareSources = new Set<string>();
+  const serverMiddlewareSources = new Set<string>();
+  const middlewareManifestWatchFiles = new Set<string>();
+  const middlewareResolver = createMiddlewareGraphResolver({
+    root: explicitActions ? await realpath(root) : root,
+    runtime,
+    development: !!refresh,
+    provisional: provisionalMiddlewareFiles,
+    watched: middlewareManifestWatchFiles,
+  });
   if (explicitActions) {
     if (!rustCompiler || start || customServer) {
       throw new Error(
@@ -1678,12 +2155,230 @@ export async function buildTanStackStart({
         throw new Error(`Invalid or duplicate Start server function module: ${entry}`);
       }
       await checkActionRuntime(file, path);
-      const compiled = await lowerRustStartFunctions(
-        resolve(root, rustCompiler),
-        file,
-        await Bun.file(path).text(),
-        runtime,
-      );
+      const source = await Bun.file(path).text();
+      let compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>;
+      try {
+        compiled = await lowerRustStartFunctions(
+          resolve(root, rustCompiler),
+          file,
+          source,
+          runtime,
+        );
+      } catch (originalError) {
+        const app = createRequire(resolve(root, "package.json"));
+        const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
+        const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
+        const { parse } = routerUtils("@babel/parser") as {
+          parse: ReturnType<typeof loadFlightParser>;
+        };
+        const parseModule = (contents: string, filename: string) =>
+          parse(contents, {
+            sourceType: "module",
+            sourceFilename: filename,
+            plugins: /\.[jt]sx$/.test(filename) ? ["typescript", "jsx"] : ["typescript"],
+            createParenthesizedExpressions: true,
+            tokens: true,
+          }).program.body as unknown as MiddlewareSyntax[];
+        const imports = parseModule(source, file).filter(
+          (node) =>
+            node.type === "ImportDeclaration" &&
+            node.importKind !== "type" &&
+            typeof node.source?.value === "string" &&
+            node.source.value !== `@tanstack/${runtime}-start`,
+        );
+        const [actionImport] = imports;
+        const [actionSpecifier] = actionImport?.specifiers ?? [];
+        const importedName = middlewareName(actionSpecifier?.imported);
+        if (
+          imports.length !== 1 ||
+          actionImport?.specifiers?.length !== 1 ||
+          actionSpecifier?.type !== "ImportSpecifier" ||
+          actionSpecifier.importKind === "type" ||
+          !importedName ||
+          !actionImport.source?.value
+        )
+          throw originalError;
+        const graph = new Map<
+          string,
+          {
+            id: string;
+            source: string;
+            resolutions: { specifier: string; target: string; literals: string[] }[];
+          }
+        >();
+        let graphBytes = 0;
+        const discoverMiddleware = async (
+          importer: string,
+          specifier: string,
+          packageRoot?: string,
+        ): Promise<string> => {
+          const resolvedDependency = await middlewareResolver.resolve(
+            importer,
+            specifier,
+            true,
+            packageRoot,
+          );
+          const { resolved } = resolvedDependency;
+          packageRoot = resolvedDependency.packageRoot;
+          if (graph.has(resolved)) return resolved;
+          if (graph.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
+          browserMiddlewareSources.add(resolved);
+          provisionalMiddlewareFiles?.add(resolved);
+          const contents = await Bun.file(resolved).text();
+          graphBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
+          if (graphBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
+          const body = parseModule(contents, resolved);
+          const module = {
+            id: resolved,
+            source: contents,
+            resolutions: [] as { specifier: string; target: string; literals: string[] }[],
+          };
+          graph.set(resolved, module);
+          for (const node of body) {
+            if (
+              (node.type !== "ImportDeclaration" ||
+                (node.specifiers?.length ?? 0) !== 0 ||
+                node.importKind === "type") &&
+              (node.type !== "ExportNamedDeclaration" || node.exportKind === "type")
+            )
+              continue;
+            const dependency = node.source?.value;
+            if (typeof dependency !== "string" || typeof node.source?.extra?.raw !== "string")
+              continue;
+            const existing = module.resolutions.find((edge) => edge.specifier === dependency);
+            if (existing) {
+              existing.literals.push(node.source.extra.raw);
+              continue;
+            }
+            const target = await discoverMiddleware(resolved, dependency, packageRoot);
+            module.resolutions.push({
+              specifier: dependency,
+              target,
+              literals: [node.source.extra.raw],
+            });
+          }
+          return resolved;
+        };
+        const browserEntry = await discoverMiddleware(path, actionImport.source.value);
+        const graphProjection = await planRustStartMiddlewareGraph(
+          resolve(root, rustCompiler),
+          [...graph.values()],
+          browserEntry,
+          importedName,
+          runtime,
+        );
+        for (const [module, contents] of graphProjection) {
+          const previous = middlewareFiles.get(module);
+          if (previous !== undefined && previous !== contents)
+            throw new Error(`Conflicting middleware projections for ${module}`);
+          const projectedTarget = await resolveMiddlewareGraphImport(
+            resolve(root, "forge-start-middleware-resolution.js"),
+            module,
+            runtime,
+            true,
+            !!refresh,
+          );
+          if (projectedTarget !== module)
+            throw new Error(`Middleware browser resolution differs for ${module} in ${root}`);
+          middlewareFiles.set(module, contents);
+        }
+        const projected = `forge-start:middleware:${createHash("sha256").update(`${browserEntry}\0${importedName}`).digest("hex")}`;
+        projectedMiddleware.set(
+          projected,
+          `export { ${importedName} } from ${JSON.stringify(browserEntry)};`,
+        );
+        browserMiddleware.set(
+          projected,
+          `export { ${importedName} } from ${JSON.stringify(browserEntry)};`,
+        );
+        const serverSeen = new Set<string>();
+        let serverBytes = 0;
+        const followServer = async (
+          importer: string,
+          specifier: string,
+          packageRoot?: string,
+        ): Promise<void> => {
+          const resolvedDependency = await middlewareResolver.resolve(
+            importer,
+            specifier,
+            false,
+            packageRoot,
+          );
+          const { resolved } = resolvedDependency;
+          packageRoot = resolvedDependency.packageRoot;
+          if (serverSeen.has(resolved)) return;
+          if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
+          serverSeen.add(resolved);
+          serverMiddlewareSources.add(resolved);
+          provisionalMiddlewareFiles?.add(resolved);
+          if (!scriptFile.test(resolved)) {
+            serverBytes += Bun.file(resolved).size + Buffer.byteLength(resolved);
+            if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
+            return;
+          }
+          const contents = await Bun.file(resolved).text();
+          serverBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
+          if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
+          const pending: unknown[] = [...parseModule(contents, resolved)];
+          const dependencies = new Set<string>();
+          while (pending.length) {
+            const value = pending.pop();
+            if (!value || typeof value !== "object") continue;
+            if (Array.isArray(value)) {
+              pending.push(...value);
+              continue;
+            }
+            const node = value as Record<string, unknown>;
+            const source = node.source as { value?: unknown } | undefined;
+            const callee = node.callee as { type?: unknown } | undefined;
+            const args = node.arguments as { value?: unknown }[] | undefined;
+            const specifiers = node.specifiers as
+              | { importKind?: unknown; exportKind?: unknown }[]
+              | undefined;
+            const typeOnly =
+              specifiers?.length &&
+              specifiers.every(
+                (entry) => entry.importKind === "type" || entry.exportKind === "type",
+              );
+            if (
+              ((node.type === "ImportDeclaration" && node.importKind !== "type" && !typeOnly) ||
+                ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
+                  node.exportKind !== "type" &&
+                  !typeOnly) ||
+                node.type === "ImportExpression") &&
+              typeof source?.value === "string"
+            )
+              dependencies.add(source.value);
+            if (
+              node.type === "CallExpression" &&
+              callee?.type === "Import" &&
+              typeof args?.[0]?.value === "string"
+            )
+              dependencies.add(args[0].value);
+            for (const [key, child] of Object.entries(node)) {
+              if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+                pending.push(child);
+            }
+          }
+          for (const dependency of dependencies) {
+            if (
+              /^(?:node:|bun:)/.test(dependency) ||
+              builtinModules.includes(dependency) ||
+              dependency === `@tanstack/${runtime}-start`
+            )
+              continue;
+            await followServer(resolved, dependency, packageRoot);
+          }
+        };
+        await followServer(path, actionImport.source.value);
+        compiled = await lowerRustStartFunctions(
+          resolve(root, rustCompiler),
+          file,
+          source,
+          runtime,
+          projected,
+        );
+      }
       registerAction(file, path, compiled);
     }
   }
@@ -1704,6 +2399,7 @@ export async function buildTanStackStart({
       flightActionEndpoint,
       flightDevGeneration,
       !!refresh,
+      flightProviderParcelGeneration,
     ));
   const resolver = () =>
     registrations.length
@@ -1717,6 +2413,7 @@ export async function buildTanStackStart({
   `
       : 'export function getServerFnById() { throw new Error("Forge TanStack Start: server functions are not supported"); }';
   const shared = new Map([
+    ...projectedMiddleware,
     [
       startId,
       start
@@ -1728,6 +2425,7 @@ export async function buildTanStackStart({
       "export const hasPluginAdapters = false; export const pluginSerializationAdapters = [];",
     ],
   ]);
+  const browserShared = new Map([...shared, ...browserMiddleware]);
   const nativeForms =
     rsc && rsc.nativeForms.size ? JSON.stringify([...rsc.nativeForms]) : undefined;
   const noNativeForms = `
@@ -1752,7 +2450,7 @@ export async function buildTanStackStart({
   `;
   const browserModules = rsc
     ? new Map([
-        ...shared,
+        ...browserShared,
         [
           nativeFormsId,
           nativeForms
@@ -1800,7 +2498,7 @@ export async function buildTanStackStart({
   `,
         ],
       ])
-    : shared;
+    : browserShared;
   const define = () => ({
     "process.env.NODE_ENV": '"production"',
     "process.env.TSS_ROUTER_BASEPATH": '"/"',
@@ -1827,7 +2525,14 @@ export async function buildTanStackStart({
       splitting: true,
       metafile: true,
       ...(cssCandidate && { minify: { whitespace: true } }),
-      loader: { ".png": "file", ".webp": "file" },
+      loader: {
+        ".png": "file",
+        ".webp": "file",
+        ".ttf": "file",
+        ".otf": "file",
+        ".woff": "file",
+        ".woff2": "file",
+      },
       naming: {
         entry: rsc ? "[name].[ext]" : "client-[hash].[ext]",
         chunk: "chunk-[hash].[ext]",
@@ -1842,7 +2547,7 @@ export async function buildTanStackStart({
           router,
           runtime,
           customClient
-            ? shared
+            ? browserShared
             : new Map([
                 ...browserModules,
                 ...(autoComponents?.verified &&
@@ -1878,7 +2583,7 @@ export async function buildTanStackStart({
                         : `
       import { StartClient } from "@tanstack/react-start/client";
       import { hydrateRoot } from "react-dom/client";
-      hydrateRoot(document, <StartClient />${nativeForms ? ", { formState: globalThis.__forgeNativeFormState }" : ""});
+      hydrateRoot(document, <StartClient />${rsc ? ", { formState: globalThis.__forgeNativeFormState }" : ""});
     `,
                 ],
               ]),
@@ -1896,6 +2601,9 @@ export async function buildTanStackStart({
           discover ? undefined : ownedStyles,
           discover ? undefined : workspaceWatchFiles,
           autoComponents,
+          middlewareFiles,
+          browserMiddlewareSources,
+          middlewareResolver.resolutions.browser,
         ),
       ],
     });
@@ -1991,11 +2699,21 @@ export async function buildTanStackStart({
                   [
                     "forge-start:flight-stream",
                     `
+            import { getStartContext } from "@tanstack/start-storage-context";
+            import { AsyncLocalStorage } from "node:async_hooks";
+            const actionRequests = new AsyncLocalStorage();
+            export const withFlightRequest = (run) => actionRequests.run(new WeakSet(), run);
+            function markActionRequest() {
+              if (!${rsc.providerMayRenderActions}) return;
+              let request;
+              try { request = getStartContext().request; } catch { return; }
+              if (request) actionRequests.getStore()?.add(request);
+            }
+            export const requestMayRenderActions = (request) => actionRequests.getStore()?.has(request) ?? false;
             const loadProvider = () => import(new URL(${JSON.stringify(`./${flightProvider}`)}, import.meta.url).href);
             ${
               flightDevGeneration
                 ? `
-            import { AsyncLocalStorage } from "node:async_hooks";
             const revisions = new AsyncLocalStorage();
             export const withFlightRevision = (provider, run) => revisions.run(provider, run);
             const defaultProvider = await loadProvider();
@@ -2005,6 +2723,9 @@ export async function buildTanStackStart({
             }
             export async function dispatchFlightServerFunction(request) {
               return (await loadProvider()).dispatchFlightServerFunction(request);
+            }
+            export async function dispatchRegisteredNativeForm(request) {
+              return (await renderProvider()).dispatchRegisteredNativeForm(request);
             }
             ${
               nativeForms
@@ -2016,13 +2737,13 @@ export async function buildTanStackStart({
             ${
               rsc.publicRender
                 ? `
-              import { getStartContext } from "@tanstack/start-storage-context";
               import "virtual:tanstack-start-plugin-adapters/server";
-              export async function render(signal, ...args) { return (await renderProvider()).render(signal, ...args); }
+              export async function render(signal, ...args) { markActionRequest(); return (await renderProvider()).render(signal, ...args); }
               export function renderFlight(...args) { return render(getStartContext().request.signal, ...args); }
               ${
                 rsc.publicComposite
                   ? `export async function renderComposite(...args) {
+                markActionRequest();
                 const { signal } = getStartContext().request;
                 return (await loadProvider()).renderCompositeFlight(signal, ...args);
               }`
@@ -2032,6 +2753,7 @@ export async function buildTanStackStart({
                 : ""
             }
             export async function openFlight(signal) {
+              markActionRequest();
               const provider = await renderProvider();
               return provider.openFlight(signal);
             }
@@ -2069,23 +2791,26 @@ export async function buildTanStackStart({
               serverEntryId,
               `
         ${
-          nativeForms
+          rsc
             ? `
         import { createStartHandler, StartServer, defaultStreamHandler } from "@tanstack/react-start/server";
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
-        const formPaths = new Map(${nativeForms});
+        const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
           const formState = router.options.additionalContext?.serverContext?.__forgeNativeFormState;
-          if (!formPaths.has(new URL(request.url).pathname)) return defaultStreamHandler(ctx);
+          const formExecuted = router.options.additionalContext?.serverContext?.__forgeNativeFormExecuted;
           try {
-            const stream = await renderToReadableStream(<StartServer router={router} />, {
+            const options = {
               signal: request.signal, nonce: router.options.ssr?.nonce, formState,
-              bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + JSON.stringify(formState).replaceAll("<", "\\\\u003c") + ";",
-            });
-            await waitForRequest(stream.allReady, request.signal);
-            if (formState) responseHeaders.set("cache-control", "no-store");
+              bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + (Object.is(formState[0], -0) ? "[-0," + JSON.stringify(formState.slice(1)).slice(1) : JSON.stringify(formState)).replaceAll("<", "\\\\u003c") + ";",
+            };
+            const stream = await renderToReadableStream(<StartServer router={router} />, options);
+            if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
+              await waitForRequest(stream.allReady, request.signal);
+            }
+            if (formState || formExecuted) responseHeaders.set("cache-control", "no-store");
             return createSsrStreamResponse(router, new Response(transformReadableStreamWithRouter(router, stream, {
               signal: request.signal, rendererSafePoint: "script-close",
             }), { status: getSsrStatus(router), headers: responseHeaders }));
@@ -2097,7 +2822,7 @@ export async function buildTanStackStart({
         `
             : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};`
         }
-        ${rsc ? 'import { dispatchFlightServerFunction, openFlight } from "forge-start:flight-stream";' : ""}
+        ${rsc ? 'import { dispatchFlightServerFunction, openFlight, requestMayRenderActions, withFlightRequest } from "forge-start:flight-stream";' : ""}
         ${flightDevGeneration ? 'export { withFlightRevision } from "forge-start:flight-stream";' : ""}
         if (typeof handler?.fetch !== "function") throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
         const assets = new Map(${JSON.stringify(artifacts?.assets.map(({ url, type }) => [url, type]).sort(([left], [right]) => left!.localeCompare(right!)) ?? [])});
@@ -2122,7 +2847,7 @@ export async function buildTanStackStart({
             });
           }
           if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
-          return handler.fetch(request, ...options);
+          return ${rsc ? "withFlightRequest(() => handler.fetch(request, ...options))" : "handler.fetch(request, ...options)"};
         } };
       `,
             ],
@@ -2140,6 +2865,10 @@ export async function buildTanStackStart({
           rsc || undefined,
           undefined,
           discover ? undefined : workspaceWatchFiles,
+          undefined,
+          undefined,
+          serverMiddlewareSources,
+          middlewareResolver.resolutions.server,
         ),
       ],
     });
@@ -2335,7 +3064,14 @@ export async function buildTanStackStart({
   }
   const { assets, clientUrl } = artifacts;
   if (refresh) assets.push(refresh.asset);
-  const server = await buildServer(artifacts);
+  const classifiedActions = rsc?.mayRenderActions;
+  const classifiedGlobalBuffer = rsc?.mustBufferGlobally;
+  let server = await buildServer(artifacts);
+  if (
+    (!classifiedActions && rsc?.mayRenderActions) ||
+    (!classifiedGlobalBuffer && rsc?.mustBufferGlobally)
+  )
+    server = await buildServer(artifacts);
   const provider = rsc && (await rsc.buildProvider());
   if (flightDevPrefix && rsc) {
     for (const source of rsc.sources) workspaceWatchFiles.add(source);
@@ -2353,8 +3089,39 @@ export async function buildTanStackStart({
     }
   }
   const outputName = (path: string) => posix.basename(path.replaceAll("\\", "/"));
+  const serverFonts = server.outputs.filter(
+    ({ kind, path }) => kind === "asset" && /\.(?:ttf|otf|woff|woff2)$/.test(path),
+  );
+  const serverCss = serverFonts.length
+    ? (
+        await Promise.all(
+          server.outputs
+            .filter(({ kind, path }) => kind === "asset" && path.endsWith(".css"))
+            .map((output) => output.text()),
+        )
+      ).join("\n")
+    : "";
+  const serverCssFonts = new Set(
+    [...serverCss.matchAll(/url\(\s*["']?\.\/([^\s"'()]+\.(?:ttf|otf|woff|woff2))["']?\s*\)/g)].map(
+      (match) => match[1],
+    ),
+  );
+  const serverScripts = serverFonts.length
+    ? (
+        await Promise.all(
+          server.outputs.filter(({ path }) => path.endsWith(".js")).map((output) => output.text()),
+        )
+      ).join("\n")
+    : "";
   const serverRuntimeOutputs = server.outputs.filter(
-    ({ kind, path }) => kind !== "asset" || !path.endsWith(".css"),
+    ({ kind, path }) =>
+      kind !== "asset" ||
+      (!path.endsWith(".css") &&
+        !(
+          serverFonts.some((font) => font.path === path) &&
+          serverCssFonts.has(outputName(path)) &&
+          !serverScripts.includes(outputName(path))
+        )),
   );
   const serverEntries = serverRuntimeOutputs.filter((output) => output.kind === "entry-point");
   const serverAsset = serverEntries.find(
@@ -2398,6 +3165,7 @@ export async function buildTanStackStart({
       rsc && {
         flightRevisionSource: { path: rsc.entry, source: revisionSource },
         flightProviderEntry: resolve(outdir, flightProvider),
+        flightProviderParcelGeneration: flightProviderParcelGeneration ?? flightDevGeneration,
       }),
     ...(refresh && { refreshBootstrap: refresh.asset.url }),
     ...(refresh && !rsc && { refreshGraph: startRefreshGraph(client, refresh.leaves) }),
@@ -2408,13 +3176,24 @@ export async function buildTanStackStart({
         flightRefreshGraph: {
           build: client,
           leaves: rsc.refreshLeaves,
-          provider: (await provider.text()).replaceAll(
-            `__forgeRscSsr_${flightDevGeneration}`,
-            "__forgeRscSsr_@generation@",
-          ),
+          provider: (await provider.text())
+            .replaceAll(`__forgeRscSsr_${flightDevGeneration}`, "__forgeRscSsr_@generation@")
+            .replaceAll(
+              `__forgeParcel_${flightProviderParcelGeneration ?? flightDevGeneration}`,
+              "__forgeParcel_@generation@",
+            )
+            .replaceAll(`forge:file:${flightDevGeneration}`, "forge:file:@generation@")
+            .replaceAll(`forge:action:${flightDevGeneration}`, "forge:action:@generation@"),
         },
       }),
-    workspaceWatchFiles: [...workspaceWatchFiles].sort(),
+    workspaceWatchFiles: [
+      ...new Set([
+        ...workspaceWatchFiles,
+        ...browserMiddlewareSources,
+        ...serverMiddlewareSources,
+        ...middlewareManifestWatchFiles,
+      ]),
+    ].sort(),
     ...(inspect && {
       rustAnalysis: {
         browser: Object.fromEntries([...rustCalls.browser].sort()),

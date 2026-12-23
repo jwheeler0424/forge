@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { chromium } from "playwright-core";
 import {
   createTanStackFlightModules,
   loadFlightParser,
@@ -80,6 +82,185 @@ test("binds shared object captures supported by the pinned Parcel text serialize
   expect(encoded).toContain('"$0:0"');
 });
 
+test("round-trips rich captures through the official Parcel reply codec", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const shared = { label: "shared" };
+  const capture = {
+    date: new Date("2024-01-02T03:04:05.000Z"),
+    map: new Map([["key", shared]]),
+    set: new Set([shared]),
+    bytes: new Uint8Array([0, 127, 255]),
+    shared,
+  };
+  const browser = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+  }).source("browser", "virtual:tanstack-rsc-browser-decode");
+  let callback: ((id: string, args: unknown[]) => Promise<unknown>) | undefined;
+  let encoded: BodyInit | null | undefined;
+  new Function(
+    "codec",
+    "globalThis",
+    "fetch",
+    "location",
+    browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+  )(
+    {
+      encodeReply,
+      setServerCallback(value: typeof callback) {
+        callback = value;
+      },
+      createFromFetch() {
+        return Promise.resolve(null);
+      },
+    },
+    {},
+    async (_url: string, init: RequestInit) => {
+      encoded = init.body;
+      return new Response("result", { headers: { "content-type": "text/x-component" } });
+    },
+    { pathname: "/" },
+  );
+  await callback!("forge:file#0123456789abcdef01234567", [capture, shared]);
+  expect(typeof encoded).toBe("string");
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const script = `${generated}
+    async function action(value, shared) {
+      return value.date instanceof Date && value.date.toISOString() === "2024-01-02T03:04:05.000Z" &&
+        value.map instanceof Map && value.set instanceof Set && value.bytes instanceof Uint8Array &&
+        value.bytes.join(",") === "0,127,255" && value.shared === shared &&
+        value.map.get("key") === shared && value.set.has(shared) ? "rich identity preserved" : "lost";
+    }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 2);
+    const shared = { label: "shared" };
+    bindFlightFileFunction(action, { date: new Date("2024-01-02T03:04:05.000Z"), map: new Map([["key", shared]]), set: new Set([shared]), bytes: new Uint8Array([0, 127, 255]), shared }, shared);
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(encoded)}
+    }));
+    console.log(JSON.stringify({ status: response.status, body: await response.text() }));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as { status: number; body: string };
+  expect(result.status).toBe(200);
+  expect(result.body).toContain("rich identity preserved");
+});
+
+test("round-trips a rich captured server reference in Chrome", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
+    const action = await createFromFetch(fetch("/flight"));
+    document.body.textContent = await action();`;
+  const build = await Bun.build({
+    entrypoints: ["flight-entry"],
+    target: "browser",
+    define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [
+      {
+        name: "flight-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^flight-entry$/ }, () => ({
+            path: "flight-entry",
+            namespace: "flight",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "flight" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browserCode = await build.outputs[0]!.text();
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const setup = `${generated}
+    async function action(value, shared) {
+      return value.date instanceof Date && value.date.toISOString() === "2024-01-02T03:04:05.000Z" &&
+        value.map instanceof Map && value.set instanceof Set && value.bytes instanceof Uint16Array &&
+        value.bytes.join(",") === "1,65535" && value.bytes === value.bytesAgain && value.date === value.dateAgain && value.map === value.mapAgain && value.shared === shared &&
+        value.map.get("key") === shared && value.set.has(shared) ? "rich identity preserved" : "identity lost";
+    }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 2);
+    const shared = { label: "shared" };
+    const date = new Date("2024-01-02T03:04:05.000Z"), map = new Map([["key", shared]]), bytes = new Uint16Array([1, 65535]);
+    const bound = bindFlightFileFunction(action, { date, dateAgain: date, map, mapAgain: map, set: new Set([shared]), bytes, bytesAgain: bytes, shared }, shared);`;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/")
+        return new Response('<script type="module" src="/browser.js"></script>', {
+          headers: { "content-type": "text/html" },
+        });
+      if (path === "/browser.js")
+        return new Response(browserCode, { headers: { "content-type": "text/javascript" } });
+      if (path !== "/flight" && path !== "/action") return new Response(null, { status: 404 });
+      const body = path === "/action" ? await request.text() : "";
+      const script = `${setup}
+        const response = ${path === "/flight" ? "new Response(renderToReadableStream(bound, { onError: () => {} }))" : `await dispatchFlightServerFunction(new Request("https://example.test/action", { method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(body)} }))`};
+        console.log(JSON.stringify({ status: response.status, body: Buffer.from(await response.arrayBuffer()).toString("base64") }));`;
+      const child = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
+        cwd: root,
+        env: { ...process.env, NODE_ENV: "production" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [output, error, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      if (exitCode !== 0) return new Response(error, { status: 500 });
+      const result = JSON.parse(output) as { status: number; body: string };
+      return new Response(Uint8Array.from(Buffer.from(result.body, "base64")), {
+        status: result.status,
+        headers: { "content-type": "text/x-component" },
+      });
+    },
+  });
+  try {
+    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    try {
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(server.url.href);
+      await page
+        .getByText("rich identity preserved", { exact: true })
+        .waitFor({ timeout: 8_000 })
+        .catch(async (cause) => {
+          throw new Error(
+            `Chrome Flight result: ${await page.locator("body").textContent()}; errors: ${errors.join("; ")}`,
+            { cause },
+          );
+        });
+      expect(errors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await server.stop(true);
+  }
+}, 25_000);
+
 test("dispatches shared object captures through the pinned Parcel decoder", async () => {
   const require = createRequire(join(root, "package.json"));
   const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
@@ -155,13 +336,15 @@ test("dispatches the maximum capture count alongside bounded ordinary arguments"
   expect(results[1]!.body).toContain("64");
 });
 
-test("round-trips Parcel numeric capture markers without losing values", async () => {
+test("round-trips Parcel numeric capture markers and ordinary negative zero without losing values", async () => {
   const require = createRequire(join(root, "package.json"));
   const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
     encodeReply(value: unknown): Promise<string | FormData>;
   };
   const encoded = await encodeReply([
     { negativeZero: -0, nan: NaN, infinity: Infinity, negativeInfinity: -Infinity, bigint: 123n },
+    -0,
+    "$-0",
   ]);
   expect(typeof encoded).toBe("string");
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
@@ -169,9 +352,10 @@ test("round-trips Parcel numeric capture markers without losing values", async (
     "forge-start:flight-functions",
   );
   const script = `${generated}
-    async function action(value) {
+    async function action(value, negativeZero, text) {
       return Object.is(value.negativeZero, -0) && Number.isNaN(value.nan) &&
-        value.infinity === Infinity && value.negativeInfinity === -Infinity && value.bigint === 123n ? "exact" : "lost";
+        value.infinity === Infinity && value.negativeInfinity === -Infinity && value.bigint === 123n &&
+        Object.is(negativeZero, -0) && text === "$-0" ? "exact" : "lost";
     }
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);
     bindFlightFileFunction(action, { negativeZero: -0, nan: NaN, infinity: Infinity, negativeInfinity: -Infinity, bigint: 123n });
@@ -337,6 +521,232 @@ test("matches Parcel byte boundaries for escaped, multibyte, and shared captures
   }
 });
 
+test("round-trips an ordinary $forge capture through a rendered action reference", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const setup = `${generated}
+    async function action(value) {
+      return value.$forge === "ordinary" && value.other === 1 && value.nested === value.again &&
+        value.nested.$forge[0] === "Date" && value.nested.$forge[1] === "2024-01-02T03:04:05.000Z" &&
+        !(value.nested instanceof Date) ? "preserved" : "lost";
+    }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 1);`;
+  const render = Bun.spawn(
+    [
+      "bun",
+      "--no-env-file",
+      "--conditions=react-server",
+      "-e",
+      `${setup}
+    const nested = { $forge: ["Date", "2024-01-02T03:04:05.000Z"] };
+    const bound = bindFlightFileFunction(action, { $forge: "ordinary", other: 1, nested, again: nested });
+    const stream = renderToReadableStream(bound, { onError: () => {} });
+    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`,
+    ],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [output, error, exitCode] = await Promise.all([
+    new Response(render.stdout).text(),
+    new Response(render.stderr).text(),
+    render.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const require = createRequire(join(root, "package.json"));
+  const codec = require("react-server-dom-parcel/client.browser") as {
+    setServerCallback(callback: (id: string, args: unknown[]) => Promise<unknown>): void;
+    createFromReadableStream(stream: ReadableStream<Uint8Array>): Promise<() => Promise<unknown>>;
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  let encoded: BodyInit | null | undefined;
+  const browser = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+  }).source("browser", "virtual:tanstack-rsc-browser-decode");
+  new Function(
+    "codec",
+    "globalThis",
+    "fetch",
+    "location",
+    browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+  )(
+    { ...codec, createFromFetch: async () => null },
+    {},
+    async (_url: string, init: RequestInit) => {
+      encoded = init.body;
+      return new Response("result", { headers: { "content-type": "text/x-component" } });
+    },
+    { pathname: "/" },
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const reference = await codec.createFromReadableStream(
+      new Response(Uint8Array.from(Buffer.from(JSON.parse(output) as string, "base64"))).body!,
+    );
+    await reference();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+  expect(typeof encoded).toBe("string");
+  const dispatch = Bun.spawn(
+    [
+      "bun",
+      "--no-env-file",
+      "--conditions=react-server",
+      "-e",
+      `${setup}
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(encoded)}
+    }));
+    console.log(JSON.stringify({ status: response.status, body: await response.text() }));`,
+    ],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [dispatchOutput, dispatchError, dispatchExit] = await Promise.all([
+    new Response(dispatch.stdout).text(),
+    new Response(dispatch.stderr).text(),
+    dispatch.exited,
+  ]);
+  expect({ exitCode: dispatchExit, error: dispatchError }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(dispatchOutput) as { status: number; body: string };
+  expect(result.status).toBe(200);
+  expect(result.body).toContain("preserved");
+});
+
+test("round-trips Date captures at the logical depth limit", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const setup = `${generated}
+    async function action(value) {
+      let depth = 0;
+      while (value && !(value instanceof Date)) { value = value.next; depth++; }
+      return value instanceof Date && value.toISOString() === "2024-01-02T03:04:05.000Z" ? depth : -1;
+    }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 1);`;
+  const render = Bun.spawn(
+    [
+      "bun",
+      "--no-env-file",
+      "--conditions=react-server",
+      "-e",
+      `${setup}
+    const references = [], rejected = [];
+    for (const depth of [62, 63, 64, 65]) {
+      let value = new Date("2024-01-02T03:04:05.000Z");
+      for (let index = 0; index < depth; index++) value = { next: value };
+      try { references.push(bindFlightFileFunction(action, value)); } catch { rejected.push(depth); }
+    }
+    const stream = renderToReadableStream(references, { onError: () => {} });
+    console.log(JSON.stringify({ rejected, flight: Buffer.from(await new Response(stream).arrayBuffer()).toString("base64") }));`,
+    ],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [output, error, exitCode] = await Promise.all([
+    new Response(render.stdout).text(),
+    new Response(render.stderr).text(),
+    render.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const rendered = JSON.parse(output) as { rejected: number[]; flight: string };
+  expect(rendered.rejected).toEqual([65]);
+  const require = createRequire(join(root, "package.json"));
+  const codec = require("react-server-dom-parcel/client.browser") as {
+    setServerCallback(callback: (id: string, args: unknown[]) => Promise<unknown>): void;
+    createFromReadableStream(
+      stream: ReadableStream<Uint8Array>,
+    ): Promise<Array<() => Promise<unknown>>>;
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const bodies: string[] = [];
+  const browser = modules.source("browser", "virtual:tanstack-rsc-browser-decode");
+  new Function(
+    "codec",
+    "globalThis",
+    "fetch",
+    "location",
+    browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+  )(
+    { ...codec, createFromFetch: async () => null },
+    {},
+    async (_url: string, init: RequestInit) => {
+      if (typeof init.body !== "string") throw new Error("Expected Parcel text");
+      bodies.push(init.body);
+      return new Response("result", { headers: { "content-type": "text/x-component" } });
+    },
+    { pathname: "/" },
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const references = await codec.createFromReadableStream(
+      new Response(Uint8Array.from(Buffer.from(rendered.flight, "base64"))).body!,
+    );
+    for (const reference of references) await reference();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+  const dispatchScript = `${setup}
+    const results = [];
+    for (const body of ${JSON.stringify(bodies)}) {
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    let tooDeep = { $forge: ["Date", "2024-01-02T03:04:05.000Z"] };
+    for (let index = 0; index < 65; index++) tooDeep = { next: tooDeep };
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: JSON.stringify([tooDeep])
+    }));
+    results.push({ status: response.status, body: await response.text() });
+    for (const shallowFirst of [true, false]) {
+      const shared = { next: { next: "leaf" } };
+      let deep = shallowFirst ? "$0:0:shallow" : shared;
+      for (let index = 0; index < 62; index++) deep = { next: deep };
+      const capture = shallowFirst ? { shallow: shared, deep } : { deep, shallow: "$0:0:deep" + ":next".repeat(62) };
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: JSON.stringify([capture])
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify(results));`;
+  const dispatch = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  dispatch.stdin.write(dispatchScript);
+  dispatch.stdin.end();
+  const [dispatchOutput, dispatchError, dispatchExit] = await Promise.all([
+    new Response(dispatch.stdout).text(),
+    new Response(dispatch.stderr).text(),
+    dispatch.exited,
+  ]);
+  expect({ exitCode: dispatchExit, error: dispatchError }).toEqual({ exitCode: 0, error: "" });
+  const results = JSON.parse(dispatchOutput) as { status: number; body: string }[];
+  expect(results.map((result) => result.status)).toEqual([200, 200, 200, 400, 400, 400]);
+  for (const [index, depth] of [62, 63, 64].entries())
+    expect(results[index]!.body).toContain(String(depth));
+});
+
 test("renders and calls a captured reference through the pinned Parcel codecs", async () => {
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
     "rsc",
@@ -345,10 +755,11 @@ test("renders and calls a captured reference through the pinned Parcel codecs", 
   const script = `${generated}
     async function action(first, second) { return first === second; }
     registerFlightFileFunction("0123456789abcdef01234567", action, 2);
-    const shared = { nested: ["value", 1], negativeZero: -0, nan: NaN, infinity: Infinity, negativeInfinity: -Infinity, bigint: 123n };
+    const shared = { nested: ["value", 1], negativeZero: -0, nan: NaN, infinity: Infinity, negativeInfinity: -Infinity, bigint: 123n,
+      date: new Date("2024-01-02T03:04:05.000Z"), map: new Map([["key", 1]]), set: new Set(["value"]), bytes: new Uint16Array([1, 65535]) };
     const bound = bindFlightFileFunction(action, shared, shared);
     const stream = renderToReadableStream(bound, { onError: () => {} });
-    console.log(JSON.stringify(await new Response(stream).text()));`;
+    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`;
   const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
     cwd: root,
     stdout: "pipe",
@@ -377,7 +788,7 @@ test("renders and calls a captured reference through the pinned Parcel codecs", 
   Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
   try {
     const reference = await codec.createFromReadableStream(
-      new Response(JSON.parse(output) as string).body!,
+      new Response(Uint8Array.from(Buffer.from(JSON.parse(output) as string, "base64"))).body!,
     );
     expect(await reference()).toBe("called");
     expect(received[0]).toBe(received[1]);
@@ -388,6 +799,12 @@ test("renders and calls a captured reference through the pinned Parcel codecs", 
       infinity: Infinity,
       negativeInfinity: -Infinity,
       bigint: 123n,
+      date: { $forge: ["Date", "2024-01-02T03:04:05.000Z"] },
+      map: { $forge: ["Map", [["key", 1]]] },
+      set: { $forge: ["Set", ["value"]] },
+      bytes: {
+        $forge: ["Uint16Array", Array.from(new Uint8Array(new Uint16Array([1, 65535]).buffer))],
+      },
     });
     expect(Object.is((received[0] as { negativeZero: number }).negativeZero, -0)).toBe(true);
     expect(typeof (await codec.encodeReply(received))).toBe("string");
@@ -439,10 +856,288 @@ test("generated browser callback posts Parcel text for shared captures", async (
     "content-type": "text/plain",
     "x-forge-flight-action": "forge:file#action",
   });
-  await expect(callback!("forge:file#action", [new Map([["key", "value"]])])).rejects.toThrow(
-    "text-encoded Server Function arguments",
-  );
+  expect(await callback!("forge:file#action", [new Map([["key", "value"]])])).toBe("decoded");
+  expect(typeof posted?.body).toBe("string");
 });
+
+test("rejects conflicting provider owners while preserving the SSR Parcel loader", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const createProvider = new Function(
+    "registerServerReference",
+    "registerServerActions",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { registerFlightServerFunction, registerFlightFileFunction, sealFlightServerFunctions, dispatchFlightServerFunction, dispatchRegisteredNativeForm };",
+  ) as (
+    register: (action: unknown) => unknown,
+    manifest: (value: object) => void,
+  ) => {
+    registerFlightServerFunction(name: string, action: () => Promise<string>): void;
+    registerFlightFileFunction(name: string, action: () => Promise<string>): void;
+    sealFlightServerFunctions(): void;
+    dispatchFlightServerFunction(request: Request): Promise<Response>;
+    dispatchRegisteredNativeForm(
+      request: Request,
+    ): Promise<{ handled: boolean; response?: Response }>;
+  };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  const loader = Object.assign((id: string) => ({ id }), {
+    meta: { devServer: "existing" },
+    load: async () => {},
+    extendImportMap: () => {},
+  });
+  Object.defineProperty(globalThis, "parcelRequire", {
+    value: loader,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const manifests: object[] = [];
+    const registerManifest = (manifest: object) => {
+      manifests.push(manifest);
+    };
+    const first = createProvider((action) => action, registerManifest);
+    first.registerFlightServerFunction("submit", async () => "first");
+    first.sealFlightServerFunctions();
+    const second = createProvider((action) => action, registerManifest);
+    let secondCalls = 0;
+    second.registerFlightServerFunction("submit", async () => {
+      secondCalls++;
+      return "second";
+    });
+    expect(() => second.sealFlightServerFunctions()).toThrow();
+    const require = Reflect.get(globalThis, "parcelRequire") as typeof loader;
+    expect(require("ssr:component")).toEqual({ id: "ssr:component" });
+    expect(require("forge:action-other")).toEqual({ id: "forge:action-other" });
+    expect(await Reflect.get(require("forge:action"), "submit")()).toBe("first");
+    expect(require.meta).toBe(loader.meta);
+    const action = await second.dispatchFlightServerFunction(
+      new Request("https://example.test/action", {
+        method: "POST",
+        headers: {
+          origin: "https://example.test",
+          "content-type": "text/plain",
+          "x-forge-flight-action": "forge:action#submit",
+        },
+        body: "[]",
+      }),
+    );
+    expect(action.status).toBe(404);
+    const fields = new FormData();
+    fields.set("$ACTION_REF_1", "");
+    fields.set("$ACTION_1:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+    fields.set("$ACTION_1:1", "[2]");
+    fields.set("$ACTION_KEY", "p/form");
+    const form = await second.dispatchRegisteredNativeForm(
+      new Request("https://example.test/form", {
+        method: "POST",
+        headers: { origin: "https://example.test" },
+        body: fields,
+      }),
+    );
+    expect(form.handled).toBe(true);
+    expect(form.response?.status).toBe(400);
+    expect(secondCalls).toBe(0);
+    const third = createProvider((action) => action, registerManifest);
+    third.registerFlightFileFunction("0123456789abcdef01234567", async () => "third");
+    third.sealFlightServerFunctions();
+    expect(Reflect.get(globalThis, "parcelRequire")).toBe(require);
+    expect(await Reflect.get(require("forge:file"), "0123456789abcdef01234567")()).toBe("third");
+    expect(manifests).toHaveLength(2);
+    expect(manifests[0]).toBe(manifests[1]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test("shares Parcel ownership with the generated SSR decoder in either initialization order", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [boundary] });
+  const providerSource = modules.source("rsc", "forge-start:flight-functions");
+  const ssrSource = modules.source("ssr", "virtual:tanstack-rsc-ssr-decode");
+  const createProvider = new Function(
+    "registerServerReference",
+    "registerServerActions",
+    providerSource.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { registerFlightServerFunction, sealFlightServerFunctions };",
+  ) as (
+    register: (action: unknown) => unknown,
+    manifest: () => void,
+  ) => {
+    registerFlightServerFunction(name: string, action: () => Promise<string>): void;
+    sealFlightServerFunctions(): void;
+  };
+  const createDecoder = new Function(
+    "codec",
+    "AsyncLocalStorage",
+    ssrSource
+      .replace(/^import .*?;\n/gm, "")
+      .replaceAll("import.meta.url", JSON.stringify("file:///test/server.mjs"))
+      .replace("import(url)", 'Promise.resolve({ named: "loaded" })')
+      .replaceAll("export ", ""),
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  try {
+    for (const providerFirst of [true, false]) {
+      const loaded: string[] = [];
+      const loader = Object.assign((id: string) => ({ id }), {
+        meta: {},
+        load: async (id: string) => {
+          loaded.push(id);
+        },
+        extendImportMap: () => {},
+      });
+      Object.defineProperty(globalThis, "parcelRequire", {
+        value: loader,
+        configurable: true,
+        writable: true,
+      });
+      const provider = createProvider(
+        (action) => action,
+        () => {},
+      );
+      provider.registerFlightServerFunction("submit", async () => "owner");
+      if (providerFirst) provider.sealFlightServerFunctions();
+      createDecoder({}, AsyncLocalStorage);
+      if (!providerFirst) provider.sealFlightServerFunctions();
+      const require = Reflect.get(globalThis, "parcelRequire") as typeof loader;
+      expect(() => require("forge:counter")).toThrow("Flight reference not loaded");
+      await require.load("forge:counter");
+      expect(Reflect.get(require("forge:counter"), "named")).toBe("loaded");
+      await require.load("ssr:ordinary");
+      expect(loaded).toEqual(["ssr:ordinary"]);
+      expect(require("forge:counter-other")).toEqual({ id: "forge:counter-other" });
+      expect(Reflect.get(require("forge:action"), "submit")).toBeFunction();
+      expect(require("ssr:ordinary")).toEqual({ id: "ssr:ordinary" });
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test.each([
+  [undefined, "/form", false],
+  ["a".repeat(32), "/form", false],
+  [undefined, undefined, false],
+  [undefined, "/form?view=all#section", false],
+  [undefined, "/form?view=all#section", true],
+])(
+  "automatically dispatches official React forms from a sealed registry (generation: %s, permalink: %s, negative zero: %s)",
+  async (generation, permalink, negativeZero) => {
+    const actionNamespace = generation ? `forge:action:${generation}` : "forge:action";
+    const generated = createTanStackFlightModules({ root, boundaries: [], generation }).source(
+      "rsc",
+      "forge-start:flight-functions",
+    );
+    const render = `
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createServerReference } from "react-server-dom-parcel/client.node";
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const action = createServerReference(${JSON.stringify(actionNamespace)}, "second");
+    function Form() {
+      const [state, submit] = useActionState(action, ${negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
+      return React.createElement("form", { action: submit },
+        React.createElement("input", { name: "amount", value: "3", readOnly: true }),
+        React.createElement("output", null, state));
+    }
+    const stream = await renderToReadableStream(React.createElement(Form));
+    console.log(JSON.stringify(await new Response(stream).text()));`;
+    const renderer = Bun.spawn(["bun", "--no-env-file", "-e", render], {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [html, renderError, renderExit] = await Promise.all([
+      new Response(renderer.stdout).text(),
+      new Response(renderer.stderr).text(),
+      renderer.exited,
+    ]);
+    expect({ renderExit, renderError }).toEqual({ renderExit: 0, renderError: "" });
+    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    let fields: string;
+    try {
+      const page = await browser.newPage();
+      await page.setContent(JSON.parse(html) as string);
+      fields = JSON.stringify(
+        await page
+          .locator("form")
+          .evaluate((form) => Array.from(new FormData(form as HTMLFormElement).entries())),
+      );
+    } finally {
+      await browser.close();
+    }
+    const formKey = (JSON.parse(fields) as [string, string][]).find(
+      ([name]) => name === "$ACTION_KEY",
+    )?.[1];
+    expect(formKey).toMatch(permalink === undefined ? /^k\d{19}$/ : /^p/);
+    const script = `${generated}
+    registerFlightServerFunction("first", async () => "wrong action");
+    registerFlightServerFunction("second", async (previous, fields) => Object.is(previous, -0) ? "negative-zero" : previous + Number(fields.get("amount")));
+    sealFlightServerFunctions();
+    const ordinary = new FormData();
+    ordinary.set("message", "ordinary");
+    ordinary.set("$ACTION_KEY", "ordinary key");
+    ordinary.set("upload", new File(["contents"], "ordinary.txt"));
+    const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: ordinary });
+    const passthrough = await dispatchRegisteredNativeForm(request);
+    const remaining = await request.formData();
+    const keyOnly = new FormData();
+    keyOnly.set("$ACTION_KEY", "alone");
+    const keyRequest = new Request("https://example.test/form", { method: "POST", body: keyOnly });
+    const keyResult = await dispatchRegisteredNativeForm(keyRequest);
+    const remainingKey = (await keyRequest.formData()).get("$ACTION_KEY");
+    const fields = new FormData();
+    for (const [name, value] of ${fields.trim()}) if (name === "$ACTION_KEY") fields.append(name, value);
+    for (const [name, value] of ${fields.trim()}) if (name !== "$ACTION_KEY") fields.append(name, value);
+    const extra = new FormData();
+    for (const [name, value] of fields) extra.append(name, value);
+    extra.set("$ACTION_extra", "invalid");
+    const extraResult = await dispatchRegisteredNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: extra
+    }));
+    const stale = new FormData();
+    for (const [name, value] of fields) stale.append(name, name.endsWith(":0") ? value.replace(${JSON.stringify(actionNamespace)}, "forge:action:stale") : value);
+    const staleResult = await dispatchRegisteredNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: stale
+    }));
+    const result = await dispatchRegisteredNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: fields
+    }));
+    console.log(JSON.stringify({ passthrough, remaining: remaining.get("message"), key: remaining.get("$ACTION_KEY"), file: await remaining.get("upload").text(), keyResult, remainingKey, extra: extraResult.response?.status, stale: staleResult.response?.status, result }));`;
+    const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-"], {
+      cwd: root,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    process.stdin.write(script);
+    process.stdin.end();
+    const [output, error, exitCode] = await Promise.all([
+      new Response(process.stdout).text(),
+      new Response(process.stderr).text(),
+      process.exited,
+    ]);
+    expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+    expect(JSON.parse(output)).toEqual({
+      passthrough: { handled: false },
+      remaining: "ordinary",
+      key: "ordinary key",
+      file: "contents",
+      keyResult: { handled: false },
+      remainingKey: "alone",
+      extra: 400,
+      stale: 404,
+      result: {
+        handled: true,
+        formState: [negativeZero ? "negative-zero" : 3, formKey, `${actionNamespace}#second`, 0],
+      },
+    });
+  },
+);
 
 test("captured references remain unavailable to native form dispatch", async () => {
   const id = "forge:file#0123456789abcdef01234567";
@@ -510,6 +1205,71 @@ test("dispatches ordinary actions and native forms from the same registry", asyn
   expect(result.status).toBe(200);
   expect(result.body).toContain("action:ok");
   expect(result.form).toEqual([5, "p/form", id, 0]);
+});
+
+test("validates native form scalars and opaque keys before invoking either dispatcher", async () => {
+  const id = "forge:action#submit";
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const script = `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => {
+      calls++;
+      return Object.is(previous, -0) ? "negative-zero" : JSON.stringify(previous);
+    });
+    sealFlightServerFunctions();
+    async function submit(kind, bound, key = "p/other?query=1#fragment", origin = "https://example.test", actionId = ${JSON.stringify(id)}) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: actionId, bound: "$@1" }));
+      fields.set("$ACTION_forge:1", bound);
+      fields.set("$ACTION_KEY", key);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin }, body: fields });
+      const result = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = kind === "registered" ? result.formState : result;
+      return state instanceof Response ? state.status : result.response ? result.response.status : state?.[0];
+    }
+    const results = {};
+    for (const kind of ["registered", "configured"]) {
+      const valid = [];
+      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]']) valid.push(await submit(kind, bound));
+      const invalid = [];
+      for (const bound of ['[1e400]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$@1"]', '["$n42"]', '[{}]', '[[]]', '[]', '[1,2]']) invalid.push(await submit(kind, bound));
+      const keys = [];
+      for (const key of ["", "ordinary", "k" + "1".repeat(33), "p" + "x".repeat(2048)]) keys.push(await submit(kind, '[0]', key));
+      results[kind] = { valid, invalid, keys, crossOrigin: await submit(kind, '[0]', 'k1234567890123456789', 'https://other.test'), unknown: await submit(kind, '[0]', 'k1234567890123456789', 'https://example.test', 'forge:action#missing') };
+    }
+    console.log(JSON.stringify({ results, calls }));`;
+  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  process.stdin.write(script);
+  process.stdin.end();
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const expected = {
+    valid: ["0", "negative-zero", "negative-zero", '"$-0"', "true", "null"],
+    invalid: Array(10).fill(400),
+    keys: Array(4).fill(400),
+    crossOrigin: 403,
+  };
+  expect(JSON.parse(output)).toEqual({
+    results: {
+      registered: { ...expected, unknown: 404 },
+      configured: { ...expected, unknown: 400 },
+    },
+    calls: 12,
+  });
 });
 
 test("aborts stalled action and form body reads even when cancellation stalls", async () => {
@@ -608,7 +1368,149 @@ test("aborts stalled action and form body reads even when cancellation stalls", 
   expect(calls).toBe(0);
 });
 
-test("rejects captures that cannot round-trip as plain Parcel text data", () => {
+test("enforces capture depth for shared graphs in either traversal order", () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const {
+    projectFlightValues,
+    restoreFlightValues,
+    registerFlightFileFunction,
+    bindFlightFileFunction,
+  } = new Function(
+    "registerServerReference",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { projectFlightValues, restoreFlightValues, registerFlightFileFunction, bindFlightFileFunction };",
+  )((fn: unknown) => fn) as {
+    projectFlightValues(values: unknown[], allowViews?: boolean): unknown[];
+    restoreFlightValues(values: unknown[]): unknown[];
+    registerFlightFileFunction(
+      name: string,
+      fn: () => Promise<void>,
+      captures: number,
+    ): () => Promise<void>;
+    bindFlightFileFunction(fn: () => Promise<void>, ...captures: unknown[]): unknown;
+  };
+  const action = registerFlightFileFunction("0123456789abcdef01234567", async () => {}, 1);
+  for (const [allowViews, limit] of [
+    [false, 64],
+    [true, 260],
+  ] as const) {
+    for (const shallowFirst of [true, false]) {
+      for (const shared of [
+        { next: { next: "leaf" } },
+        new Map([[{ next: "leaf" }, new Set(["leaf"])]]),
+      ]) {
+        for (const depth of [limit - 3, limit - 2]) {
+          let deep: unknown = shared;
+          for (let index = 0; index < depth; index++) deep = { next: deep };
+          const capture = shallowFirst ? { shallow: shared, deep } : { deep, shallow: shared };
+          if (depth === limit - 2) {
+            expect(() => projectFlightValues([capture], allowViews)).toThrow(
+              "capture graph exceeds limits",
+            );
+            if (!allowViews)
+              expect(() => bindFlightFileFunction(action, capture)).toThrow(
+                "capture graph exceeds limits",
+              );
+          } else {
+            const [restored] = restoreFlightValues(projectFlightValues([capture], allowViews)) as [
+              typeof capture,
+            ];
+            let nested: unknown = restored.deep;
+            for (let index = 0; index < depth; index++) nested = (nested as { next: unknown }).next;
+            expect(nested).toBe(restored.shallow);
+            if (!allowViews) expect(() => bindFlightFileFunction(action, capture)).not.toThrow();
+          }
+        }
+      }
+    }
+  }
+  const shared = { next: { next: "leaf" } };
+  let deep: unknown = shared;
+  for (let index = 0; index < 63; index++) deep = { next: deep };
+  for (const captures of [
+    [shared, deep],
+    [deep, shared],
+  ]) {
+    expect(() => projectFlightValues(captures)).toThrow("capture graph exceeds limits");
+  }
+  let diamond: unknown = "leaf";
+  for (let index = 0; index < 60; index++) diamond = { left: diamond, right: diamond };
+  expect(() => projectFlightValues([diamond])).not.toThrow();
+  expect(() => projectFlightValues([Array(16_383).fill(0)])).not.toThrow();
+  expect(() => projectFlightValues([Array(16_384).fill(0)])).toThrow(
+    "capture graph exceeds limits",
+  );
+  const cycle: { next?: unknown } = {};
+  cycle.next = new Map([["cycle", new Set([cycle])]]);
+  expect(() => projectFlightValues([cycle])).toThrow("cyclic captures");
+});
+
+test("round-trips every runtime-supported standard typed array", () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const { projectFlightValues, restoreFlightValues } = new Function(
+    "registerServerReference",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { projectFlightValues, restoreFlightValues };",
+  )((fn: unknown) => fn) as {
+    projectFlightValues(values: unknown[]): unknown[];
+    restoreFlightValues(values: unknown[]): unknown[];
+  };
+  for (const name of [
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+  ]) {
+    const constructor = Object.getOwnPropertyDescriptor(globalThis, name)?.value as
+      | (new (buffer: ArrayBuffer) => ArrayBufferView)
+      | undefined;
+    if (!constructor) continue;
+    const buffer = Uint8Array.from([0, 1, 2, 3, 252, 253, 254, 255]).buffer;
+    const value = new constructor(buffer);
+    const [restored, alias] = restoreFlightValues(projectFlightValues([value, value])) as [
+      ArrayBufferView,
+      ArrayBufferView,
+    ];
+    expect(restored).toBeInstanceOf(constructor);
+    expect(alias).toBe(restored);
+    expect(
+      Array.from(new Uint8Array(restored.buffer, restored.byteOffset, restored.byteLength)),
+    ).toEqual(Array.from(new Uint8Array(buffer)));
+    expect(() => projectFlightValues([new constructor(new ArrayBuffer(16_384))])).not.toThrow();
+    expect(() => projectFlightValues([new constructor(new ArrayBuffer(16_392))])).toThrow(
+      "typed capture exceeds limits",
+    );
+  }
+  const withoutFloat16 = new Function(
+    "registerServerReference",
+    "Float16Array",
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { projectFlightValues, restoreFlightValues };",
+  )((fn: unknown) => fn, undefined) as {
+    projectFlightValues: typeof projectFlightValues;
+    restoreFlightValues: typeof restoreFlightValues;
+  };
+  expect(() => withoutFloat16.projectFlightValues([new Uint8Array([1])])).not.toThrow();
+  expect(() => withoutFloat16.restoreFlightValues([{ $forge: ["Float16Array", [0, 0]] }])).toThrow(
+    "Invalid Flight typed array",
+  );
+});
+
+test("rejects captures that cannot round-trip through the bounded projection", () => {
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
     "rsc",
     "forge-start:flight-functions",
@@ -634,13 +1536,14 @@ test("rejects captures that cannot round-trip as plain Parcel text data", () => 
   const cycle: { self?: unknown } = {};
   cycle.self = cycle;
   const getter = Object.defineProperty({}, "value", { enumerable: true, get: () => 1 });
+  const buffer = new ArrayBuffer(4);
   for (const value of [
     undefined,
     10n ** 300n,
     Symbol("value"),
     () => {},
-    new Date(),
-    new Map(),
+    new Date(NaN),
+    new WeakMap(),
     Object.create(null),
     { value: undefined },
     { "a:b": 1 },
@@ -649,9 +1552,15 @@ test("rejects captures that cannot round-trip as plain Parcel text data", () => 
     getter,
     cycle,
     sparse,
+    new Uint8Array(buffer, 1, 2),
+    [new Uint8Array(buffer), new Int8Array(buffer)],
   ]) {
     expect(() => runtime.bindFlightFileFunction(action, value)).toThrow("compatible plain-data");
   }
+  expect(() => runtime.bindFlightFileFunction(action, cycle)).toThrow("cyclic captures");
+  expect(() =>
+    runtime.bindFlightFileFunction(action, [new Uint8Array(buffer), new Int8Array(buffer)]),
+  ).toThrow("shared typed-array buffers");
 });
 
 test("rejects untrusted Parcel tokens and non-capture object arguments", async () => {
@@ -668,6 +1577,13 @@ test("rejects untrusted Parcel tokens and non-capture object arguments", async (
     '[{"__proto__":{"polluted":true}},null]',
     '[{"constructor":{}},null]',
     '[{"x":1},{"not":"a scalar argument"}]',
+    '[{"$forge":["Date","not-a-date"]},null]',
+    '[{"$forge":["Map",[[1]]]},null]',
+    '[{"$forge":["Set",{}]},null]',
+    '[{"$forge":["Uint16Array",[1]]},null]',
+    '[{"$forge":["Uint8Array",[256]]},null]',
+    '[{"$forge":["constructor",[]]},null]',
+    '[{"$forge":["Date","2024-01-02T03:04:05.000Z"],"extra":1},null]',
   ];
   const script = `${generated}
     async function action() { return "ok"; }
@@ -694,7 +1610,9 @@ test("rejects untrusted Parcel tokens and non-capture object arguments", async (
     process.exited,
   ]);
   expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
-  expect(JSON.parse(output)).toEqual([400, 200, 400, 400, 400, 400, 400, 400]);
+  expect(JSON.parse(output)).toEqual([
+    400, 200, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400,
+  ]);
 });
 
 test.each([
@@ -808,6 +1726,105 @@ test("lowers a default arrow without colliding with escaped identifiers", () => 
   );
   expect(new Bun.Transpiler({ loader: "ts" }).scan(lowered!.contents).exports).toEqual(["default"]);
 });
+
+test.each(["browser", "ssr"] as const)(
+  "shares forwarded Flight action reference identity in %s bundles",
+  async (graph) => {
+    const direct = join(root, "src/native-form-action.ts");
+    const forward = join(root, "src/flight-provider.tsx");
+    const id = "0123456789abcdef01234567";
+    const modules = createTanStackFlightModules({
+      root,
+      boundaries: [],
+      actionEndpoint: "/action",
+      loadServerReferences: async (path) =>
+        path === direct
+          ? new Map([
+              ["action", id],
+              ["alias", id],
+              ["other", "abcdef0123456789abcdef01"],
+            ])
+          : path === forward
+            ? new Map([["forwarded", id]])
+            : undefined,
+    });
+    const build = await Bun.build({
+      entrypoints: ["flight-identity-entry"],
+      target: "bun",
+      ...(graph === "ssr" && { conditions: ["node", "server", "browser"] }),
+      define: { "process.env.NODE_ENV": '"development"' },
+      plugins: [
+        {
+          name: "identity-entry",
+          setup(builder) {
+            builder.onResolve({ filter: /^flight-identity-entry$/ }, () => ({
+              path: "entry",
+              namespace: "identity",
+            }));
+            builder.onLoad({ filter: /.*/, namespace: "identity" }, () => ({
+              contents: `import { action, alias, other } from ${JSON.stringify(direct)};
+            import { forwarded } from ${JSON.stringify(forward)};
+            report(action, alias, forwarded, other);`,
+              loader: "js",
+              resolveDir: root,
+            }));
+          },
+        },
+        modules.plugin(graph),
+      ],
+    });
+    expect(build.success).toBe(true);
+    let references: Array<(value: string) => Promise<string>> = [];
+    const generated = modules.source("rsc", "forge-start:flight-functions");
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+    try {
+      new Function(
+        "report",
+        "require",
+        "fetch",
+        (await build.outputs[0]!.text()).replaceAll(
+          "import.meta",
+          '({ url: "file:///test/server.mjs", require })',
+        ),
+      )(
+        (...values: typeof references) => {
+          references = values;
+        },
+        createRequire(join(root, "package.json")),
+        async (_url: string, init: RequestInit) => {
+          const script = `${generated}
+          registerFlightFileFunction(${JSON.stringify(id)}, async (value) => "called " + value);
+          const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+            method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#${id}" }, body: ${JSON.stringify(init.body)}
+          }));
+          console.log(JSON.stringify({ status: response.status, body: Buffer.from(await response.arrayBuffer()).toString("base64") }));`;
+          const child = Bun.spawn(
+            ["bun", "--no-env-file", "--conditions=react-server", "-e", script],
+            { cwd: root, stdout: "pipe", stderr: "pipe" },
+          );
+          const [output, error, exitCode] = await Promise.all([
+            new Response(child.stdout).text(),
+            new Response(child.stderr).text(),
+            child.exited,
+          ]);
+          expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+          const result = JSON.parse(output) as { status: number; body: string };
+          return new Response(Uint8Array.from(Buffer.from(result.body, "base64")), {
+            status: result.status,
+            headers: { "content-type": "text/x-component" },
+          });
+        },
+      );
+      expect(references[0]).toBe(references[1]);
+      expect(references[0]).toBe(references[2]);
+      expect(references[0]).not.toBe(references[3]);
+      if (graph === "browser") expect(await references[2]!("forwarded")).toBe("called forwarded");
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+      else Reflect.deleteProperty(globalThis, "parcelRequire");
+    }
+  },
+);
 
 test("generates graph-specific modules and stable Parcel references", () => {
   const modules = createTanStackFlightModules({ root, boundaries: [boundary] });

@@ -7,12 +7,20 @@ export async function lowerRustStartFunctions(
   file: string,
   source: string,
   framework: StartFramework = "react",
+  projectedImport?: string,
 ) {
   if (Buffer.byteLength(source) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["lower-many-v1", file.endsWith(".tsx") ? "tsx" : "ts", file, "--framework", framework],
+    [
+      projectedImport ? "lower-imported-v1" : "lower-many-v1",
+      file.endsWith(".tsx") ? "tsx" : "ts",
+      file,
+      ...(projectedImport ? [projectedImport] : []),
+      "--framework",
+      framework,
+    ],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code !== 0) throw new Error(`Forge Rust compiler could not lower ${file} (exit ${code})`);
@@ -69,6 +77,119 @@ export async function lowerRustStartFunctions(
   }
   if (offset !== bytes.length) throw invalid();
   return { browser, ssr, providers };
+}
+
+export async function projectRustStartMiddleware(
+  executable: string,
+  file: string,
+  source: string,
+  name: string,
+  framework: StartFramework,
+) {
+  if (Buffer.byteLength(source) > 4_194_304)
+    throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
+  const { output, code } = await invokeRustStartCompiler(
+    executable,
+    ["middleware-v1", file.endsWith(".tsx") ? "tsx" : "ts", name, "--framework", framework],
+    { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
+  );
+  const header = /^FORGE_START_MIDDLEWARE 1\n(\d+)\n/.exec(output);
+  if (code !== 0 || !header)
+    throw new Error(`Forge Rust compiler could not project middleware ${name} in ${file}`);
+  const contents = output.slice(header[0].length);
+  if (Buffer.byteLength(contents) !== Number(header[1]))
+    throw new Error(`Invalid Forge Rust middleware frame for ${file}`);
+  return contents;
+}
+
+export async function planRustStartMiddlewareGraph(
+  executable: string,
+  modules: readonly {
+    id: string;
+    source: string;
+    resolutions: readonly { specifier: string; target: string; literals: readonly string[] }[];
+  }[],
+  entry: string,
+  name: string,
+  framework: StartFramework,
+) {
+  const size = (value: string) => Buffer.byteLength(value);
+  let input = `FORGE_START_GRAPH_INPUT 1\n${modules.length} ${size(entry)} ${size(name)}\n${entry}${name}`;
+  for (const module of modules) {
+    input += `${size(module.id)} ${size(module.source)} ${/\.[jt]sx$/.test(module.id) ? 1 : 0} ${module.resolutions.length}\n${module.id}${module.source}`;
+    for (const edge of module.resolutions) {
+      input += `${size(edge.specifier)} ${size(edge.target)}\n${edge.specifier}${edge.target}`;
+    }
+  }
+  if (size(input) > 4_194_304) throw new Error("Forge Rust middleware graph exceeds 4 MiB");
+  const { output, code } = await invokeRustStartCompiler(
+    executable,
+    ["graph-v1", "ts", "--framework", framework],
+    { input, maxStdoutBytes: 16 * 1024 * 1024 },
+  );
+  if (code !== 0)
+    throw new Error(`Forge Rust compiler could not project middleware ${name} in ${entry}`);
+  const bytes = Buffer.from(output);
+  const prefix = Buffer.from("FORGE_START_GRAPH 1\n");
+  const invalid = () => new Error(`Invalid Forge Rust middleware graph frame for ${entry}`);
+  if (!bytes.subarray(0, prefix.length).equals(prefix)) throw invalid();
+  let offset = prefix.length;
+  const lengths = (count: number) => {
+    const end = bytes.indexOf(10, offset);
+    if (end < 0 || end - offset > 100) throw invalid();
+    const line = bytes.subarray(offset, end).toString("latin1");
+    if (!new RegExp(`^\\d+(?: \\d+){${count - 1}}$`).test(line)) throw invalid();
+    const values = line.split(" ").map(Number);
+    if (values.some((value) => !Number.isSafeInteger(value))) throw invalid();
+    offset = end + 1;
+    return values;
+  };
+  const field = (length: number) => {
+    if (length > bytes.length - offset) throw invalid();
+    const value = bytes.subarray(offset, offset + length);
+    offset += length;
+    return value;
+  };
+  const text = (value: Uint8Array) =>
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(value);
+  const [count] = lengths(1) as [number];
+  if (count < 1 || count > modules.length) throw invalid();
+  const inputs = new Map(modules.map((module) => [module.id, module]));
+  const projected = new Map<string, string>();
+  for (let index = 0; index < count; index++) {
+    const [idLength, codeLength, edgeCount] = lengths(3) as [number, number, number];
+    const id = text(field(idLength));
+    const source = field(codeLength);
+    const original = inputs.get(id);
+    if (!original || projected.has(id) || edgeCount > 16_384 || edgeCount > source.length)
+      throw invalid();
+    const edits: { start: number; end: number; target: string }[] = [];
+    for (let edge = 0; edge < edgeCount; edge++) {
+      const [start, end, targetLength] = lengths(3) as [number, number, number];
+      const target = text(field(targetLength));
+      if (start >= end || end > source.length || !inputs.has(target)) throw invalid();
+      const literal = text(source.subarray(start, end));
+      if (
+        !original.resolutions.some(
+          (resolution) => resolution.target === target && resolution.literals.includes(literal),
+        )
+      )
+        throw invalid();
+      edits.push({ start, end, target });
+    }
+    edits.sort((left, right) => left.start - right.start);
+    let position = 0;
+    const parts: Buffer[] = [];
+    for (const edit of edits) {
+      if (edit.start < position) throw invalid();
+      parts.push(source.subarray(position, edit.start), Buffer.from(JSON.stringify(edit.target)));
+      position = edit.end;
+    }
+    parts.push(source.subarray(position));
+    projected.set(id, text(Buffer.concat(parts)));
+  }
+  if (offset !== bytes.length || !projected.has(entry)) throw invalid();
+  return projected;
 }
 
 export async function lowerRustStartFunction(

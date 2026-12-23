@@ -29,6 +29,129 @@ fn run(args: &[&str], source: &[u8]) -> Output {
 }
 
 #[test]
+fn middleware_graph_frame_is_versioned_bounded_and_projects() {
+    let source = "import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'caf\u{e9}-public').server(() => 'private');";
+    let frame = format!(
+        "FORGE_START_GRAPH_INPUT 1\n1 5 5\nguardguard5 {} 0 0\nguard{source}",
+        source.len()
+    );
+    let output = run(&["graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    let result = String::from_utf8(output.stdout).unwrap();
+    assert!(result.starts_with("FORGE_START_GRAPH 1\n1\n"));
+    assert!(result.contains("caf\u{e9}-public"));
+    assert!(!result.contains("private"));
+    for malformed in [
+        frame.replacen("INPUT 1", "INPUT 2", 1),
+        frame.replacen("1 5 5", "4097 5 5", 1),
+        frame.replacen(
+            &format!("5 {} 0 0\n", source.len()),
+            &format!("5 {} 2 0\n", source.len()),
+            1,
+        ),
+        format!("{frame}trailing"),
+        "FORGE_START_GRAPH_INPUT 1\n1 1 1\n\u{e9}".to_owned(),
+    ] {
+        let output = run(&["graph-v1", "ts"], malformed.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{malformed}");
+        assert_eq!(output.stdout.as_slice(), b"");
+    }
+}
+
+#[test]
+fn middleware_graph_frame_preserves_cyclic_edges_and_utf8_spans() {
+    use forge_start_compiler::{Framework, MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "import './guard'; export { guard as layer } from './guard';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "guard",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import './init'; import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'caf\u{e9}').server(() => 'private');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./init",
+                target: "init",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "init",
+            source: "export { layer as duplicate } from './barrel';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel",
+                target: "barrel",
+            }],
+        },
+    ];
+    let mut frame = String::from("FORGE_START_GRAPH_INPUT 1\n3 6 5\nbarrellayer");
+    for module in &modules {
+        write!(
+            frame,
+            "{} {} 0 {}\n{}{}",
+            module.id.len(),
+            module.source.len(),
+            module.resolutions.len(),
+            module.id,
+            module.source
+        )
+        .unwrap();
+        for edge in module.resolutions {
+            write!(
+                frame,
+                "{} {}\n{}{}",
+                edge.specifier.len(),
+                edge.target.len(),
+                edge.specifier,
+                edge.target
+            )
+            .unwrap();
+        }
+    }
+    let projections =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    let mut expected = format!("FORGE_START_GRAPH 1\n{}\n", projections.len());
+    for module in &projections {
+        write!(
+            expected,
+            "{} {} {}\n{}{}",
+            module.id.len(),
+            module.projection.code.len(),
+            module.targets.len(),
+            module.id,
+            module.projection.code
+        )
+        .unwrap();
+        for (edge, target) in module.projection.dependencies.iter().zip(&module.targets) {
+            let literal = &module.projection.code
+                [edge.specifier_span.start as usize..edge.specifier_span.end as usize];
+            assert_eq!(literal, format!("'{}'", edge.specifier));
+            write!(
+                expected,
+                "{} {} {}\n{}",
+                edge.specifier_span.start,
+                edge.specifier_span.end,
+                target.len(),
+                target
+            )
+            .unwrap();
+        }
+    }
+    assert!(!expected.contains("private"));
+    let output = run(&["graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
 fn environment_targets_strip_opposite_implementations() {
     let source = br"
         import { createServerOnlyFn as serverOnly, createClientOnlyFn, createIsomorphicFn, useServerFn } from '@tanstack/vue-start';

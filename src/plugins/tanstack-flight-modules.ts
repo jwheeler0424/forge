@@ -33,6 +33,154 @@ const virtualIds = new Set([
 const namespace = "forge-tanstack-flight";
 const parcel = "react-server-dom-parcel";
 const literal = JSON.stringify;
+const sharedParcelLoader = `
+function sharedFlightParcel() {
+  const key = Symbol.for("forge.flight.server-owners");
+  const previous = globalThis.parcelRequire;
+  if (previous?.[key]) return previous[key];
+  if (previous !== undefined && typeof previous !== "function") throw new Error("Forge Flight requires a callable Parcel loader");
+  const owners = new Map();
+  const entries = new Map();
+  const manifest = Object.create(null);
+  const fallback = previous ?? Object.assign(() => { throw new Error("Unknown Parcel module"); }, {
+    meta: {}, load: async () => { throw new Error("Unknown Parcel module"); },
+    extendImportMap: (map) => { if (Object.keys(map).length) throw new Error("Flight does not accept a wire import map"); },
+  });
+  let shared;
+  const hook = new Proxy(fallback, {
+    apply(target, receiver, args) {
+      const owner = owners.get(args[0]);
+      if (owner) return owner;
+      const entry = entries.get(args[0]);
+      return entry ? entry.require() : Reflect.apply(target, receiver, args);
+    },
+    get(target, property) {
+      if (property === key) return shared;
+      if (property === "load") return (token, ...args) => {
+        const entry = entries.get(token);
+        return entry ? entry.load() : Reflect.apply(Reflect.get(target, property, target), target, [token, ...args]);
+      };
+      return Reflect.get(target, property, target);
+    },
+  });
+  shared = { owners, entries, manifest, hook };
+  globalThis.parcelRequire = hook;
+  return shared;
+}`;
+const captureProjection = `
+const flightTypes = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, ...(typeof Float16Array === "function" ? { Float16Array } : {}), Float32Array, Float64Array, BigInt64Array, BigUint64Array };
+function projectFlightValues(values, allowViews = false) {
+  const seen = new WeakMap();
+  const heights = new WeakMap();
+  const active = new WeakSet();
+  const buffers = new WeakSet();
+  let count = 0;
+  function project(value, depth) {
+    if (++count > 16_384 || depth > (allowViews ? 260 : 64)) throw new Error("Forge Flight capture graph exceeds limits");
+    if (value === null || typeof value !== "object") return value;
+    if (active.has(value)) throw new Error("Forge Flight does not support cyclic captures");
+    if (seen.has(value)) {
+      if (depth + heights.get(value) > (allowViews ? 260 : 64)) throw new Error("Forge Flight capture graph exceeds limits");
+      return seen.get(value);
+    }
+    active.add(value);
+    let height = 0;
+    function child(item) {
+      const result = project(item, depth + 1);
+      height = Math.max(height, 1 + (item !== null && typeof item === "object" ? heights.get(item) : 0));
+      return result;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    const type = Object.keys(flightTypes).find(name => prototype === flightTypes[name].prototype);
+    let result;
+    if (prototype === Date.prototype || prototype === Map.prototype || prototype === Set.prototype || type) {
+      if ((!type && Reflect.ownKeys(value).length) || (type && Reflect.ownKeys(value).length !== value.length)) throw new Error("Forge Flight does not support custom properties on captured values");
+      result = { $forge: [] };
+      seen.set(value, result);
+      if (prototype === Date.prototype) {
+        if (!Number.isFinite(value.getTime())) throw new Error("Forge Flight does not support invalid dates");
+        result.$forge = ["Date", value.toISOString()];
+      } else if (prototype === Map.prototype) {
+        result.$forge = ["Map", Array.from(value, ([key, item]) => [child(key), child(item)])];
+      } else if (prototype === Set.prototype) {
+        result.$forge = ["Set", Array.from(value, item => child(item))];
+      } else {
+        if (value.byteLength > 16_384 || Object.getPrototypeOf(value.buffer) !== ArrayBuffer.prototype) throw new Error("Forge Flight typed capture exceeds limits");
+        if (!allowViews && (value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength)) throw new Error("Forge Flight does not support partial typed-array views");
+        if (!allowViews && buffers.has(value.buffer)) throw new Error("Forge Flight does not support shared typed-array buffers");
+        buffers.add(value.buffer);
+        result.$forge = [type, Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))];
+      }
+    } else {
+      const array = Array.isArray(value);
+      if (prototype !== (array ? Array.prototype : Object.prototype)) throw new Error("Forge Flight does not support this capture type");
+      const keys = Reflect.ownKeys(value);
+      if (array && (keys.length !== value.length + 1 || keys[keys.length - 1] !== "length")) throw new Error("Forge Flight does not support sparse captures");
+      const escaped = !allowViews && !array && Object.hasOwn(value, "$forge");
+      result = escaped ? { $forge: ["Object", []] } : array ? [] : {};
+      seen.set(value, result);
+      for (const key of keys) {
+        if (array && key === "length") continue;
+        if (typeof key !== "string" || key.includes(":") || ["__proto__", "constructor", "prototype"].includes(key)) throw new Error("Forge Flight does not support this capture key");
+        const property = Object.getOwnPropertyDescriptor(value, key);
+        if (!property || !property.enumerable || !("value" in property)) throw new Error("Forge Flight does not support capture accessors");
+        if (escaped) result.$forge[1].push([key, child(property.value)]);
+        else result[key] = child(property.value);
+      }
+    }
+    active.delete(value);
+    heights.set(value, height);
+    return result;
+  }
+  return values.map(value => project(value, 0));
+}
+function restoreFlightValues(values) {
+  const seen = new WeakMap();
+  function restore(value) {
+    if (!value || typeof value !== "object") return value;
+    if (seen.has(value)) return seen.get(value);
+    if (!Array.isArray(value) && Object.hasOwn(value, "$forge")) {
+      const tag = value.$forge;
+      if (Object.keys(value).length !== 1 || !Array.isArray(tag) || tag.length !== 2 || typeof tag[0] !== "string") throw new Error("Invalid Flight capture tag");
+      const [type, payload] = tag;
+      let result;
+      if (type === "Object") {
+        if (!Array.isArray(payload)) throw new Error("Invalid Flight object");
+        result = {};
+        seen.set(value, result);
+        for (const item of payload) {
+          if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== "string" || item[0].includes(":") || ["__proto__", "constructor", "prototype"].includes(item[0]) || Object.hasOwn(result, item[0])) throw new Error("Invalid Flight object entry");
+          result[item[0]] = restore(item[1]);
+        }
+      } else if (type === "Date") {
+        if (typeof payload !== "string") throw new Error("Invalid Flight date");
+        result = new Date(payload);
+        if (!Number.isFinite(result.getTime()) || result.toISOString() !== payload) throw new Error("Invalid Flight date");
+      } else if (type === "Map" || type === "Set") {
+        if (!Array.isArray(payload)) throw new Error("Invalid Flight collection");
+        result = type === "Map" ? new Map() : new Set();
+        seen.set(value, result);
+        for (const item of payload) {
+          if (type === "Map") {
+            if (!Array.isArray(item) || item.length !== 2) throw new Error("Invalid Flight map entry");
+            result.set(restore(item[0]), restore(item[1]));
+          } else result.add(restore(item));
+        }
+      } else {
+        const constructor = Object.hasOwn(flightTypes, type) ? flightTypes[type] : undefined;
+        if (!constructor || !Array.isArray(payload) || payload.length > 16_384 || payload.length % constructor.BYTES_PER_ELEMENT || !payload.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) throw new Error("Invalid Flight typed array");
+        result = new constructor(Uint8Array.from(payload).buffer);
+      }
+      seen.set(value, result);
+      return result;
+    }
+    const result = Array.isArray(value) ? [] : {};
+    seen.set(value, result);
+    for (const [key, item] of Object.entries(value)) result[key] = restore(item);
+    return result;
+  }
+  return values.map(restore);
+}`;
 
 interface SyntaxNode {
   type: string;
@@ -518,6 +666,7 @@ export function createTanStackFlightModules({
   loadServerReferences,
   nativeForms,
   refresh,
+  generation,
 }: {
   root: string;
   boundaries: readonly FlightBoundary[];
@@ -529,9 +678,12 @@ export function createTanStackFlightModules({
   loadServerReferences?: (path: string) => Promise<ReadonlyMap<string, string> | undefined>;
   nativeForms?: ReadonlyMap<string, string>;
   refresh?: boolean;
+  generation?: string;
 }) {
   root = resolve(root);
   if (!/^\/(?:[\w-]+\/)*$/.test(assetBase)) throw new Error("Invalid Flight asset base");
+  const fileNamespace = generation ? `forge:file:${generation}` : "forge:file";
+  const actionNamespace = generation ? `forge:action:${generation}` : "forge:action";
   const references = new Map<string, string>();
   const entries = new Map<
     string,
@@ -583,6 +735,7 @@ export function createTanStackFlightModules({
 ${
   isSsr
     ? `import { AsyncLocalStorage } from "node:async_hooks";
+${sharedParcelLoader}
 const seenByDecode = new AsyncLocalStorage();
 let onClientReference;
 export function setOnClientReference(callback) { onClientReference = callback; }`
@@ -623,8 +776,16 @@ const hook = Object.assign(requireModule, {
   },
   meta: {},
 });
-if (globalThis.parcelRequire !== undefined) throw new Error("Flight requires an isolated Parcel decoder realm");
-globalThis.parcelRequire = hook;
+${
+  isSsr
+    ? `const shared = sharedFlightParcel();
+for (const token of entries.keys()) {
+  if (shared.owners.has(token) || shared.entries.has(token)) throw new Error("Flight Parcel namespace already owned: " + token);
+}
+for (const token of entries.keys()) shared.entries.set(token, { require: () => requireModule(token), load: () => hook.load(token) });`
+    : `if (globalThis.parcelRequire !== undefined) throw new Error("Flight requires an isolated Parcel decoder realm");
+globalThis.parcelRequire = hook;`
+}
 ${
   !isSsr && refresh
     ? `
@@ -666,11 +827,18 @@ codec.setServerCallback(async (id, args) => {
   }`
       : ""
   }
-  const body = await codec.encodeReply(args);
-  if (typeof body !== "string") throw new Error("Forge Flight only supports text-encoded Server Function arguments");
+  const form = args.at(-1) instanceof FormData;
+  let values = projectFlightValues(form ? args.slice(0, -1) : args, true);
+  if (form) {
+    const fields = new FormData();
+    for (const [name, value] of args.at(-1)) if (!name.startsWith("$ACTION_")) fields.append(name, value);
+    values = [...values, fields];
+  }
+  const body = await codec.encodeReply(values);
+  if (typeof body !== "string" && !form) throw new Error("Forge Flight only supports text-encoded Server Function arguments");
   const response = await fetch(${literal(actionEndpoint)}, {
     method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
-    headers: { "content-type": "text/plain", "x-forge-flight-action": id }, body,
+    headers: { ...(typeof body === "string" ? { "content-type": "text/plain" } : {}), "x-forge-flight-action": id }, body,
   });
   if (!response.ok || response.headers.get("content-type") !== "text/x-component") {
     throw new Error("Forge Flight Server Function request failed: " + response.status);
@@ -682,23 +850,24 @@ codec.setServerCallback(async (id, args) => {
 export function createFromReadableStream(stream) {
   return ${
     isSsr
-      ? `seenByDecode.run(new Set(), () => codec.createFromReadableStream(stream, {
-    encodeFormAction() { throw new Error("Forge Flight does not support native React action forms or useActionState"); },
-  }))`
+      ? `seenByDecode.run(new Set(), () => codec.createFromReadableStream(stream))`
       : "codec.createFromReadableStream(stream)"
   };
 }
-${isSsr ? "" : "export function createFromFetch(response) { return codec.createFromFetch(response); }"}`;
+${isSsr ? "" : "export function createFromFetch(response) { return codec.createFromFetch(response); }"}
+${!isSsr && actionEndpoint ? captureProjection : ""}`;
   }
 
   function source(graph: FlightGraph, id: string): string {
     if (graph === "rsc" && id === functionsId) {
-      return `import { ${nativeForms?.size ? "decodeFormState, " : ""}decodeReply, registerServerReference, renderToReadableStream } from "${parcel}/server.node";
+      return `import { decodeAction, decodeFormState, decodeReply, registerServerActions, registerServerReference, renderToReadableStream } from "${parcel}/server.node";
+    ${sharedParcelLoader}
 const actions = new Map();
 const registered = new WeakMap();
 const asyncPrototype = Object.getPrototypeOf(async function () {});
 const scalar = (value) => value === null || typeof value === "boolean" ||
   typeof value === "string" || Number.isFinite(value);
+${captureProjection}
 function compatibleCaptures(values) {
   const active = new WeakSet();
   const complete = new WeakSet();
@@ -706,7 +875,7 @@ function compatibleCaptures(values) {
     if (typeof value === "number") return true;
     if (typeof value === "bigint") return String(value).length <= 300;
     if (scalar(value)) return true;
-    if (!value || typeof value !== "object" || depth > 64 || active.has(value)) return false;
+    if (!value || typeof value !== "object" || depth > 260 || active.has(value)) return false;
     if (complete.has(value)) return true;
     const array = Array.isArray(value);
     if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) return false;
@@ -754,7 +923,7 @@ function compatibleModel(model, captures) {
         (value.startsWith("$n") && value.length <= 302 && /^-?(?:0|[1-9][0-9]*)$/.test(value.slice(2)));
     }
     if (scalar(value)) return true;
-    if (!value || typeof value !== "object" || depth > 64) return false;
+    if (!value || typeof value !== "object" || depth > 260) return false;
     for (const [key, child] of Object.entries(value)) {
       if (key.includes(":") || key === "__proto__" || key === "constructor" || key === "prototype" ||
           !visit(child, path + ":" + key, depth + 1)) return false;
@@ -764,9 +933,11 @@ function compatibleModel(model, captures) {
   }
   return model.every((value, index) => index < captures
     ? visit(value, "$0:" + index, 0)
-    : scalar(value) && (typeof value !== "string" || !value.startsWith("$") || value.startsWith("$$")));
+    : scalar(value) && (typeof value !== "string" || value === "$-0" || !value.startsWith("$") || value.startsWith("$$")));
 }
 let sealed = false;
+let ownedNamespaces;
+let sharedOwners;
 function register(moduleId, name, fn, captures = 0) {
   const id = moduleId + "#" + name;
   if (sealed || actions.has(id) ||
@@ -774,28 +945,65 @@ function register(moduleId, name, fn, captures = 0) {
     throw new Error("Forge Flight requires a unique top-level async Server Function registration");
   }
   actions.set(id, { action: registerServerReference(fn, moduleId, name), captures });
-  registered.set(fn, captures);
+  registered.set(fn, { captures, moduleId, name });
   return fn;
 }
 export function registerFlightServerFunction(name, fn) {
   if (typeof name !== "string" || !/^[\\w-]{1,64}$/.test(name)) {
     throw new Error("Forge Flight requires a unique top-level async Server Function registration");
   }
-  return register("forge:action", name, fn);
+  return register(${literal(actionNamespace)}, name, fn);
 }
 export function registerFlightFileFunction(name, fn, captures = 0) {
   if (typeof name !== "string" || !/^[a-f0-9]{24}$/.test(name)) {
     throw new Error("Forge Flight requires a valid file Server Function target");
   }
-  return register("forge:file", name, fn, captures);
+  return register(${literal(fileNamespace)}, name, fn, captures);
 }
 export function bindFlightFileFunction(fn, ...captures) {
-  if (!registered.has(fn) || registered.get(fn) !== captures.length || !compatibleCaptures(captures)) {
-    throw new Error("Forge Flight only supports compatible plain-data inline action captures");
+  const entry = registered.get(fn);
+  if (!entry || entry.captures !== captures.length) {
+    throw new Error("Forge Flight only supports compatible plain-data or supported rich inline action captures");
   }
-  return fn.bind(null, ...captures);
+  let projected;
+  try { projected = projectFlightValues(captures); }
+  catch (cause) { throw new Error("Forge Flight only supports compatible plain-data or supported rich inline action captures: " + cause.message); }
+  if (!compatibleCaptures(projected)) {
+    throw new Error("Forge Flight only supports compatible plain-data or supported rich inline action captures");
+  }
+  const reference = registerServerReference(async (...args) => fn(...captures, ...args.slice(captures.length)), entry.moduleId, entry.name);
+  return reference.bind(null, ...projected);
 }
-export function sealFlightServerFunctions() { sealed = true; }
+export function sealFlightServerFunctions() {
+  if (sealed) return;
+  const shared = sharedFlightParcel();
+  const namespaces = new Map();
+  for (const [id, entry] of actions) {
+    const index = id.lastIndexOf("#");
+    const namespace = id.slice(0, index);
+    if (!namespaces.has(namespace)) namespaces.set(namespace, Object.create(null));
+    namespaces.get(namespace)[id.slice(index + 1)] = entry.action;
+  }
+  for (const namespace of namespaces.keys()) {
+    if (shared.owners.has(namespace) || shared.entries.has(namespace)) throw new Error("Forge Flight server namespace already owned: " + namespace);
+  }
+  for (const [namespace, exports] of namespaces) {
+    shared.owners.set(namespace, exports);
+    shared.manifest[namespace] = [];
+  }
+  registerServerActions(shared.manifest);
+  ownedNamespaces = namespaces;
+  sharedOwners = shared;
+  sealed = true;
+}
+function ownsFlightAction(id) {
+  const current = globalThis.parcelRequire;
+  const shared = current?.[Symbol.for("forge.flight.server-owners")];
+  if (!shared) return !sealed;
+  const namespace = typeof id === "string" ? id.slice(0, id.lastIndexOf("#")) : "";
+  return sealed && shared === sharedOwners && current === shared.hook &&
+    shared.owners.get(namespace) === ownedNamespaces.get(namespace) && ownedNamespaces.has(namespace);
+}
 async function readFlightBody(request, limit) {
   const reader = request.body.getReader();
   const timeout = new AbortController();
@@ -819,7 +1027,11 @@ async function readFlightBody(request, limit) {
       rejectRead = undefined;
       abort.throwIfAborted();
       if (done) return { bytes: bytes.subarray(0, size) };
-      if (size + value.byteLength > limit) { cancel(); return { status: 413 }; }
+      if (size + value.byteLength > limit) {
+        bytes.set(value.subarray(0, limit - size), size);
+        cancel();
+        return { status: 413, bytes };
+      }
       bytes.set(value, size);
       size += value.byteLength;
     }
@@ -831,18 +1043,164 @@ async function readFlightBody(request, limit) {
     reader.releaseLock();
   }
 }
-${
-  nativeForms?.size
-    ? `
-const forms = new Map(${literal([...nativeForms])});
+${`
+const forms = new Map(${literal([...(nativeForms ?? [])])});
 const formLimit = 65_536;
 const formError = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+const validFormKey = (key) => typeof key === "string" && key.length <= 2048 && (key.startsWith("p") || /^k\\d{1,32}$/.test(key));
+async function decodeFormBound(value) {
+  const encoded = JSON.parse(value);
+  if (!Array.isArray(encoded) || encoded.length !== 1 || !compatibleModel(encoded, 0)) throw new Error("Invalid form state");
+  const decoded = await decodeReply(value);
+  if (!Array.isArray(decoded) || decoded.length !== 1 || !scalar(decoded[0])) throw new Error("Invalid form state");
+  return decoded[0];
+}
+async function inspectFlightForm(request, boundary) {
+  const reader = request.clone().body.getReader();
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), 10_000);
+  const abort = AbortSignal.any([request.signal, timeout.signal]);
+  const bytes = new Uint8Array(formLimit);
+  const decoder = new TextDecoder("latin1");
+  const marker = "\\r\\n--" + boundary;
+  let buffer = "\\r\\n";
+  let state = "body";
+  let size = 0;
+  let recognized = false;
+  let rejectRead;
+  const cancel = () => { void reader.cancel().catch(() => {}); rejectRead?.(abort.reason); };
+  abort.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      abort.throwIfAborted();
+      const { done, value } = await new Promise((resolve, reject) => {
+        rejectRead = reject;
+        reader.read().then(resolve, reject);
+      });
+      rejectRead = undefined;
+      if (done) return recognized ? { bytes: bytes.subarray(0, size) } : {};
+      const inspected = value.subarray(0, formLimit - size);
+      bytes.set(inspected, size);
+      size += inspected.byteLength;
+      buffer += decoder.decode(inspected, { stream: true });
+      for (;;) {
+        if (state === "body") {
+          const index = buffer.indexOf(marker);
+          if (index < 0) { buffer = buffer.slice(-marker.length); break; }
+          buffer = buffer.slice(index + marker.length);
+          state = "boundary";
+        } else if (state === "boundary") {
+          if (buffer.length < 2) break;
+          if (buffer.startsWith("--")) { buffer = ""; state = "end"; break; }
+          if (!buffer.startsWith("\\r\\n")) { state = "body"; continue; }
+          buffer = buffer.slice(2);
+          state = "headers";
+        } else if (state === "headers") {
+          const end = buffer.indexOf("\\r\\n\\r\\n");
+          if (end < 0) {
+            break;
+          }
+          if (!recognized && /(?:^|\\r\\n)content-disposition:\\s*form-data\\s*;[^\\r\\n]*\\bname=(?:"\\$ACTION_(?:ID_[^"\\r\\n]+|REF_[\\w-]{1,64})"|\\$ACTION_(?:ID_[^\\s;\\r\\n]+|REF_[\\w-]{1,64})(?=[\\s;\\r\\n]|$))/i.test(buffer.slice(0, end))) {
+            recognized = true;
+          }
+          buffer = buffer.slice(end + 4);
+          state = "body";
+        } else { buffer = ""; break; }
+      }
+      if (value.byteLength > inspected.byteLength) return recognized ? { status: 413 } : {};
+      if (size === formLimit && !recognized) return {};
+    }
+  } catch { return recognized ? { status: abort.aborted ? 408 : 400 } : {}; }
+  finally {
+    clearTimeout(timer);
+    abort.removeEventListener("abort", cancel);
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+export async function dispatchRegisteredNativeForm(request) {
+  const type = request.headers.get("content-type") ?? "";
+  const match = /^multipart\\/form-data\\s*;\\s*boundary=(?:"([\\w'+.()-]{1,70})"|([\\w'+.()-]{1,70}))$/i.exec(type);
+  if (request.method !== "POST" || !match || !request.body) return { handled: false };
+  const body = await inspectFlightForm(request, match[1] ?? match[2]);
+  if (body.status) return { handled: true, response: formError(body.status) };
+  if (!body.bytes) return { handled: false };
+  let submitted;
+  try { submitted = await new Response(body.bytes, { headers: { "content-type": type } }).formData(); }
+  catch { return { handled: true, response: formError(400) }; }
+  const metadata = new Map();
+  const fields = new FormData();
+  let reference;
+  let count = 0;
+  let invalid = false;
+  for (const [name, value] of submitted) {
+    if (++count > 128 || name.length > 256 || typeof value !== "string") invalid = true;
+    if (!name.startsWith("$ACTION_")) { fields.append(name, value); continue; }
+    if (metadata.has(name)) invalid = true;
+    metadata.set(name, value);
+    if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
+  }
+  if (!metadata.size) return { handled: false };
+  if (invalid) return { handled: true, response: formError(400) };
+  const fail = (status) => ({ handled: true, response: formError(status) });
+  const url = new URL(request.url);
+  if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return fail(403);
+  const length = request.headers.get("content-length");
+  if (length !== null && (!/^\\d+$/.test(length) || Number(length) !== body.bytes.byteLength)) return fail(400);
+  if (!sealed || globalThis.parcelRequire !== sharedOwners.hook) return fail(400);
+  const direct = [...metadata.keys()].find(name => name.startsWith("$ACTION_ID_"));
+  if (direct) {
+    if (metadata.size !== 1 || metadata.get(direct) !== "") return fail(400);
+    const id = direct.slice(11);
+    const entry = actions.get(id);
+    if (!entry || entry.captures || !ownsFlightAction(id)) return fail(404);
+    fields.set(direct, "");
+    let action;
+    try { action = await decodeAction(fields); }
+    catch { return fail(400); }
+    if (typeof action !== "function") return fail(400);
+    try {
+      request.signal.throwIfAborted();
+      await action();
+      return { handled: true, direct: true };
+    } catch { return fail(500); }
+  }
+  if (!reference || !/^\\$ACTION_REF_[\\w-]{1,64}$/.test(reference) || metadata.get(reference) !== "" || metadata.size !== 4) return fail(400);
+  const key = metadata.get("$ACTION_KEY");
+  if (!validFormKey(key)) return fail(400);
+  const prefix = "$ACTION_" + reference.slice(12) + ":";
+  let action;
+  let id;
+  try {
+    const model = JSON.parse(metadata.get(prefix + "0"));
+    const bound = metadata.get(prefix + "1");
+    if (!model || Object.keys(model).length !== 2 || typeof model.id !== "string" || model.bound !== "$@1") return fail(400);
+    await decodeFormBound(bound);
+    id = model.id;
+    const entry = actions.get(model.id);
+    if (!entry || entry.captures || !ownsFlightAction(id)) return fail(404);
+    fields.set(reference, "");
+    fields.set("$ACTION_KEY", key);
+    fields.set(prefix + "0", JSON.stringify(model));
+    fields.set(prefix + "1", bound);
+    action = await decodeAction(fields);
+    if (typeof action !== "function") return fail(400);
+  } catch { return fail(400); }
+  try {
+    request.signal.throwIfAborted();
+    const result = await action();
+    if (!scalar(result)) return fail(500);
+    const state = await decodeFormState(result, fields);
+    if (!state || state[2] !== id || state[3] !== 0) return fail(400);
+    return { handled: true, formState: state };
+  } catch { return fail(500); }
+}
 export async function dispatchNativeForm(request) {
   if (request.method !== "POST") return formError(405);
   const url = new URL(request.url);
   const id = forms.get(url.pathname);
   const entry = actions.get(id);
-  if (!entry || entry.captures) return formError(404);
+  if (!entry || entry.captures || !ownsFlightAction(id)) return formError(404);
   const { action } = entry;
   if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return formError(403);
   const type = request.headers.get("content-type") ?? "";
@@ -870,25 +1228,20 @@ export async function dispatchNativeForm(request) {
   }
   if (!reference || !/^\\$ACTION_REF_[\\w-]{1,64}$/.test(reference) || metadata.get(reference) !== "" || metadata.size !== 4) return formError(400);
   const key = metadata.get("$ACTION_KEY");
-  if (key !== "p" + url.pathname && !/^k\\d{1,10}$/.test(key ?? "")) return formError(400);
+  if (!validFormKey(key)) return formError(400);
   const prefix = "$ACTION_" + reference.slice(12) + ":";
   let previous;
   let state;
   try {
     const model = JSON.parse(metadata.get(prefix + "0"));
     if (!model || Object.keys(model).length !== 2 || model.id !== id || model.bound !== "$@1") return formError(400);
-    const bound = JSON.parse(metadata.get(prefix + "1"));
-    if (!Array.isArray(bound) || bound.length !== 1 || !scalar(bound[0])) return formError(400);
-    previous = bound[0];
-    if (typeof previous === "string" && previous.startsWith("$")) {
-      if (!previous.startsWith("$$")) return formError(400);
-      previous = previous.slice(1);
-    }
+    const bound = metadata.get(prefix + "1");
+    previous = await decodeFormBound(bound);
     const safeMetadata = new FormData();
     safeMetadata.set(reference, "");
     safeMetadata.set("$ACTION_KEY", key);
     safeMetadata.set(prefix + "0", JSON.stringify({ id, bound: "$@1" }));
-    safeMetadata.set(prefix + "1", JSON.stringify(bound));
+    safeMetadata.set(prefix + "1", bound);
     state = await decodeFormState(null, safeMetadata);
     if (!state || state[2] !== id || state[3] !== 0) return formError(400);
   } catch { return formError(400); }
@@ -900,33 +1253,49 @@ export async function dispatchNativeForm(request) {
     return state;
   } catch { return formError(500); }
 }
-`
-    : ""
-}
+`}
 export async function dispatchFlightServerFunction(request) {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   if (request.headers.get("origin") !== new URL(request.url).origin) return new Response(null, { status: 403 });
-  const entry = actions.get(request.headers.get("x-forge-flight-action"));
-  if (!entry) return new Response(null, { status: 404 });
+  const id = request.headers.get("x-forge-flight-action");
+  const entry = actions.get(id);
+  if (!entry || !ownsFlightAction(id)) return new Response(null, { status: 404 });
   const { action, captures } = entry;
-  if (request.headers.get("content-type") !== "text/plain" || !request.body) return new Response(null, { status: 415 });
+  const type = request.headers.get("content-type") ?? "";
+  const multipart = /^multipart\\/form-data\\s*;\\s*boundary=(?:"[\\w'+.()-]{1,70}"|[\\w'+.()-]{1,70})$/i.test(type);
+  if ((type !== "text/plain" && !multipart) || !request.body) return new Response(null, { status: 415 });
   let args;
   try {
-    const read = await readFlightBody(request, captures ? 32_767 : 16_384);
+    const read = await readFlightBody(request, multipart ? formLimit : captures ? 32_767 : 16_384);
     if (read.status) return new Response(null, { status: read.status });
-    const body = new TextDecoder("utf-8", { fatal: true }).decode(read.bytes);
-    const model = JSON.parse(body);
+    const body = multipart
+      ? await new Response(read.bytes, { headers: { "content-type": type } }).formData()
+      : new TextDecoder("utf-8", { fatal: true }).decode(read.bytes);
+    let model;
+    if (multipart) {
+      const root = body.get("0");
+      if (typeof root !== "string" || body.getAll("0").length !== 1) return new Response(null, { status: 400 });
+      model = JSON.parse(root);
+      if (!Array.isArray(model) || model.at(-1) !== "$K1") return new Response(null, { status: 400 });
+      let count = 0;
+      for (const [name] of body) {
+        if (++count > 128 || (name !== "0" && (!name.startsWith("_1_") || name.slice(3).startsWith("$ACTION_") || name.length > 259))) return new Response(null, { status: 400 });
+      }
+    } else model = JSON.parse(body);
+    const ordinaryModel = multipart ? model.slice(0, -1) : model;
     if (captures && Array.isArray(model)) {
       const encoder = new TextEncoder();
-      if (encoder.encode(JSON.stringify(model.slice(0, captures))).byteLength > 16_384 ||
-          encoder.encode(JSON.stringify(model.slice(captures))).byteLength > 16_384) {
+      if (encoder.encode(JSON.stringify(ordinaryModel.slice(0, captures))).byteLength > 16_384 ||
+          encoder.encode(JSON.stringify(ordinaryModel.slice(captures))).byteLength > 16_384) {
         return new Response(null, { status: 413 });
       }
     }
-    if (!compatibleModel(model, captures)) {
+    if (!compatibleModel(ordinaryModel, captures)) {
       return new Response(null, { status: 400 });
     }
     args = await decodeReply(body);
+    args = [...restoreFlightValues(args.slice(0, captures)), ...args.slice(captures)];
+    projectFlightValues(args.slice(0, captures));
   } catch { return new Response(null, { status: 400 }); }
   try {
     request.signal.throwIfAborted();
@@ -988,21 +1357,31 @@ export const hasPluginAdapters = true;`;
       name: `${namespace}-${graph}`,
       setup(builder) {
         if (graph !== "rsc" && loadServerReferences) {
+          const actionNamespace = `${namespace}-action`;
+          builder.onResolve({ filter: /^forge-flight-action:/ }, ({ path }) => ({
+            path: path.slice("forge-flight-action:".length),
+            namespace: actionNamespace,
+          }));
+          builder.onLoad({ filter: /.*/, namespace: actionNamespace }, ({ path }) => ({
+            contents: `import { createServerReference } from "${parcel}/client.${graph === "browser" ? "browser" : "node"}";
+${graph === "browser" ? `import "${browserId}";` : ""}
+${graph === "ssr" ? `${sharedParcelLoader}\nsharedFlightParcel();` : ""}
+export const reference = createServerReference(${literal(fileNamespace)}, ${literal(path)});`,
+            loader: "js",
+            resolveDir: root,
+          }));
           builder.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
             const exports = await loadServerReferences(path);
             if (!exports) return;
             const refs = new Map<string, string>();
-            const statements = [
-              `import { createServerReference } from "${parcel}/client.${graph === "browser" ? "browser" : "node"}";`,
-            ];
-            if (graph === "browser") statements.push(`import "${browserId}";`);
+            const statements: string[] = [];
             for (const [name, id] of exports) {
               let binding = refs.get(id);
               if (!binding) {
                 binding = `ref${refs.size}`;
                 refs.set(id, binding);
                 statements.push(
-                  `const ${binding} = createServerReference("forge:file", ${literal(id)});`,
+                  `import { reference as ${binding} } from ${literal(`forge-flight-action:${id}`)};`,
                 );
               }
               statements.push(`export { ${binding} as ${name} };`);

@@ -11,6 +11,588 @@ fn slice(source: &str, span: SourceSpan) -> &str {
 }
 
 #[test]
+fn projects_exported_middleware_without_server_callbacks() {
+    let source = r"
+        import { createMiddleware } from '@tanstack/react-start';
+        export const guard = createMiddleware({ type: 'function' })
+            .client(({ next }) => next({ context: 'public-client' }))
+            .server(({ next }) => next({ context: 'private-server' }));
+    ";
+    let browser = forge_start_compiler::project_exported_middleware(
+        source,
+        Syntax::Ts,
+        "guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(browser.contains("public-client"));
+    assert!(!browser.contains("private-server"));
+    assert!(browser.contains("export"));
+}
+
+#[test]
+fn plans_effectful_middleware_with_ordered_initialization() {
+    let source = r"
+        import { createMiddleware } from '@tanstack/react-start';
+        globalThis.events.push('before');
+        export const guard = createMiddleware({ type: 'function' })
+            .client(({ next }) => next({ context: 'public-client' }))
+            .server(({ next }) => next({ context: 'private-server' }));
+        globalThis.events.push('after');
+    ";
+    let plan = forge_start_compiler::plan_middleware_projection(
+        source,
+        Syntax::Ts,
+        "guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(plan.code.contains("public-client"));
+    assert!(!plan.code.contains("private-server"));
+    assert!(plan.code.find("'before'") < plan.code.find("public-client"));
+    assert!(plan.code.find("public-client") < plan.code.find("'after'"));
+    assert_eq!(plan.dependencies, []);
+}
+
+#[test]
+fn plans_effectful_reexport_with_binding_and_dependency_spans() {
+    let source = r"
+        import './initialize';
+        globalThis.events.push('barrel-before');
+        export { guard as layer } from './middleware';
+        globalThis.events.push('barrel-after');
+    ";
+    let plan = forge_start_compiler::plan_middleware_projection(
+        source,
+        Syntax::Ts,
+        "layer",
+        Framework::React,
+    )
+    .unwrap();
+    assert_eq!(plan.dependencies.len(), 2);
+    assert_eq!(plan.dependencies[0].specifier, "./initialize");
+    assert_eq!(plan.dependencies[0].imported_name, None);
+    assert_eq!(plan.dependencies[1].specifier, "./middleware");
+    assert_eq!(plan.dependencies[1].imported_name.as_deref(), Some("guard"));
+    for dependency in &plan.dependencies {
+        assert!(slice(&plan.code, dependency.specifier_span).contains(&dependency.specifier));
+    }
+    assert!(plan.code.find("barrel-before") < plan.code.find("export {"));
+    assert!(plan.code.find("export {") < plan.code.find("barrel-after"));
+}
+
+#[test]
+fn plans_canonical_middleware_graph_once_and_rejects_missing_edges() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "import './init'; export { guard as layer } from './guard';",
+            syntax: Syntax::Ts,
+            resolutions: &[
+                MiddlewareGraphResolution {
+                    specifier: "./init",
+                    target: "init",
+                },
+                MiddlewareGraphResolution {
+                    specifier: "./guard",
+                    target: "guard",
+                },
+            ],
+        },
+        MiddlewareGraphModule {
+            id: "init",
+            source: "import './shared'; globalThis.events.push('init');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./shared",
+                target: "shared",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import './shared'; import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'public').server(() => 'private');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./shared",
+                target: "shared",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "shared",
+            source: "globalThis.events.push('shared');",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    let plan =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    assert_eq!(plan.len(), 4);
+    assert_eq!(
+        plan.iter().filter(|module| module.id == "shared").count(),
+        1
+    );
+    assert!(
+        plan.iter()
+            .all(|module| !module.projection.code.contains("private"))
+    );
+    assert!(
+        forge_start_compiler::plan_middleware_graph(
+            &modules[..3],
+            "barrel",
+            "layer",
+            Framework::React
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn middleware_graph_rejects_untracked_runtime_imports_and_private_declarations() {
+    let prefix = "import { createMiddleware } from '@tanstack/react-start';";
+    let guard = "export const guard = createMiddleware({ type: 'function' }).client(() => 1).server(() => 'secret');";
+    for source in [
+        format!("{prefix} import('./private'); {guard}"),
+        format!("{prefix} import.meta; {guard}"),
+        format!("{prefix} (function () {{ return new.target; }})(); {guard}"),
+        format!("{prefix} require('./private'); {guard}"),
+        format!("{prefix} const secret = 'private'; {guard}"),
+        format!("{prefix} eval('secret'); {guard}"),
+    ] {
+        assert!(
+            forge_start_compiler::plan_middleware_projection(
+                &source,
+                Syntax::Ts,
+                "guard",
+                Framework::React
+            )
+            .is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn middleware_graph_preserves_cyclic_side_effect_edges() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "import './init'; export { guard as layer } from './guard'; globalThis.events.push('barrel');",
+            syntax: Syntax::Ts,
+            resolutions: &[
+                MiddlewareGraphResolution {
+                    specifier: "./init",
+                    target: "init",
+                },
+                MiddlewareGraphResolution {
+                    specifier: "./guard",
+                    target: "guard",
+                },
+            ],
+        },
+        MiddlewareGraphModule {
+            id: "init",
+            source: "import './barrel'; globalThis.events.push('init');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel",
+                target: "barrel",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'public').server(() => 'private');",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    let plan =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    assert_eq!(plan.len(), 3);
+    let init = plan.iter().find(|module| module.id == "init").unwrap();
+    assert_eq!(init.targets, ["barrel"]);
+    let barrel = plan.iter().find(|module| module.id == "barrel").unwrap();
+    assert_eq!(barrel.targets, ["init", "guard"]);
+    assert!(
+        plan.iter()
+            .all(|module| !module.projection.code.contains("private"))
+    );
+}
+
+#[test]
+fn middleware_graph_projects_a_side_effect_target_also_reexported() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "import './guard'; export { guard as layer } from './guard';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "guard",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import './barrel'; import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'public').server(() => 'private');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel",
+                target: "barrel",
+            }],
+        },
+    ];
+    let plan =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    assert_eq!(plan.len(), 2);
+    let barrel = plan.iter().find(|module| module.id == "barrel").unwrap();
+    assert_eq!(barrel.targets, ["guard", "guard"]);
+    assert!(
+        plan.iter()
+            .all(|module| !module.projection.code.contains("private"))
+    );
+}
+
+#[test]
+fn middleware_graph_accepts_side_effect_module_reexporting_into_cycle() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "export { guard as layer } from './guard';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "guard",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import './init'; import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'public').server(() => 'private');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./init",
+                target: "init",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "init",
+            source: "export { layer as duplicate } from './barrel'; globalThis.events.push('init');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel",
+                target: "barrel",
+            }],
+        },
+    ];
+    let plan =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    assert_eq!(plan.len(), 3);
+    assert_eq!(
+        plan.iter()
+            .find(|module| module.id == "init")
+            .unwrap()
+            .targets,
+        ["barrel"]
+    );
+    assert!(
+        plan.iter()
+            .all(|module| !module.projection.code.contains("private"))
+    );
+}
+
+#[test]
+fn middleware_graph_preserves_native_esm_order_and_identity() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+    use std::{fs, process::Command, time::SystemTime};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "import './guard.mjs'; export { guard as layer } from './guard.mjs'; globalThis.events.push('barrel');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./guard.mjs",
+                target: "guard",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "import './init.mjs'; import { createMiddleware } from '@tanstack/react-start'; globalThis.events.push('before'); export const guard = createMiddleware({ type: 'function' }).client(() => 'public').server(() => 'private-server'); globalThis.events.push('after');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./init.mjs",
+                target: "init",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "init",
+            source: "export { layer as duplicate } from './barrel.mjs'; globalThis.events.push('init');",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel.mjs",
+                target: "barrel",
+            }],
+        },
+    ];
+    let plan =
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "layer", Framework::React)
+            .unwrap();
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("forge-middleware-{}-{unique}", std::process::id()));
+    for target in ["browser", "server"] {
+        let directory = root.join(target);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("runtime.mjs"), "export function createMiddleware() { globalThis.events.push('factory'); return { client(callback) { this.clientHandler = callback; return this; }, server(callback) { this.serverHandler = callback; return this; } }; }").unwrap();
+        for module in &modules {
+            let source = if target == "browser" {
+                &plan
+                    .iter()
+                    .find(|projection| projection.id == module.id)
+                    .unwrap()
+                    .projection
+                    .code
+            } else {
+                module.source
+            };
+            if target == "browser" {
+                assert!(!source.contains("private-server"));
+            }
+            fs::write(
+                directory.join(format!("{}.mjs", module.id)),
+                source.replace("@tanstack/react-start", "./runtime.mjs"),
+            )
+            .unwrap();
+        }
+        let output = Command::new("node")
+            .current_dir(&directory)
+            .args(["--input-type=module", "--eval", r"
+                import assert from 'node:assert/strict';
+                globalThis.events = [];
+                const barrel = await import('./barrel.mjs');
+                const guard = await import('./guard.mjs');
+                const init = await import('./init.mjs');
+                assert.deepEqual(globalThis.events, ['init', 'before', 'factory', 'after', 'barrel']);
+                assert.strictEqual(barrel.layer, guard.guard);
+                assert.strictEqual(init.duplicate, guard.guard);
+                assert.equal(guard.guard.clientHandler(), 'public');
+                assert.equal(guard.guard.serverHandler?.(), process.argv[1] === 'server' ? 'private-server' : undefined);
+            ", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn middleware_graph_rejects_cycles_and_conflicting_resolutions() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let modules = [
+        MiddlewareGraphModule {
+            id: "barrel",
+            source: "export { guard } from './guard';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "guard",
+            }],
+        },
+        MiddlewareGraphModule {
+            id: "guard",
+            source: "export { guard } from './barrel';",
+            syntax: Syntax::Ts,
+            resolutions: &[MiddlewareGraphResolution {
+                specifier: "./barrel",
+                target: "barrel",
+            }],
+        },
+    ];
+    assert!(
+        forge_start_compiler::plan_middleware_graph(&modules, "barrel", "guard", Framework::React)
+            .is_err()
+    );
+    let ambiguous = [MiddlewareGraphModule {
+        id: "barrel",
+        source: "export { guard } from './guard';",
+        syntax: Syntax::Ts,
+        resolutions: &[
+            MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "barrel",
+            },
+            MiddlewareGraphResolution {
+                specifier: "./guard",
+                target: "barrel",
+            },
+        ],
+    }];
+    assert!(
+        forge_start_compiler::plan_middleware_graph(
+            &ambiguous,
+            "barrel",
+            "guard",
+            Framework::React
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn middleware_graph_rejects_excessive_depth() {
+    use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
+
+    let ids: Vec<_> = (0..129).map(|index| format!("module-{index}")).collect();
+    let sources: Vec<_> = (0..129)
+        .map(|index| {
+            if index == 128 {
+                "import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 1);".to_owned()
+            } else {
+                "export { guard } from './next';".to_owned()
+            }
+        })
+        .collect();
+    let resolutions: Vec<_> = (0..129)
+        .map(|index| {
+            ids.get(index + 1).map_or_else(Vec::new, |target| {
+                vec![MiddlewareGraphResolution {
+                    specifier: "./next",
+                    target,
+                }]
+            })
+        })
+        .collect();
+    let modules: Vec<_> = (0..129)
+        .map(|index| MiddlewareGraphModule {
+            id: &ids[index],
+            source: &sources[index],
+            syntax: Syntax::Ts,
+            resolutions: &resolutions[index],
+        })
+        .collect();
+    assert!(
+        forge_start_compiler::plan_middleware_graph(&modules, &ids[0], "guard", Framework::React)
+            .is_err()
+    );
+}
+
+#[test]
+fn exported_middleware_projection_rejects_opaque_and_cyclic_modules() {
+    let import = "import { createMiddleware } from '@tanstack/react-start';";
+    for source in [
+        format!("{import} export const guard = unknownMiddleware();"),
+        format!(
+            "{import} export const guard = createMiddleware({{ type: 'function' }}).middleware([guard]);"
+        ),
+        format!(
+            "{import} sideEffect(); export const guard = createMiddleware({{ type: 'function' }}).client(() => 1);"
+        ),
+    ] {
+        assert_eq!(
+            forge_start_compiler::project_exported_middleware(
+                &source,
+                Syntax::Ts,
+                "guard",
+                Framework::React,
+            ),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn imported_middleware_action_uses_projected_caller_and_original_provider() {
+    let source = r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { layer } from './layers';
+        export const action = createServerFn({ method: 'POST' }).middleware([layer])
+            .handler(({ context }) => context.trace + 'private-action');
+    ";
+    let lowered = forge_start_compiler::lower_imported_middleware_action(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(lowered.ssr.contains("import { layer } from './layers';"));
+    assert!(!lowered.browser.contains("private-action"));
+    assert!(lowered.providers[0].provider.code.contains("'./layers'"));
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-action")
+    );
+}
+
+#[test]
+fn imported_middleware_ssr_uses_original_module_identity() {
+    let source = r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { layer } from './layers';
+        export const action = createServerFn().middleware([layer]).handler(() => 'private');
+    ";
+    let lowered = forge_start_compiler::lower_imported_middleware_action(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(lowered.ssr.contains("import { layer } from './layers';"));
+    assert!(!lowered.ssr.contains("forge-start:middleware:guard"));
+}
+
+#[test]
+fn imported_package_middleware_preserves_original_server_import() {
+    let source = r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { guard as layer } from '@fixture/middleware/guard';
+        export const action = createServerFn().middleware([layer]).handler(() => 'private');
+    ";
+    let lowered = forge_start_compiler::lower_imported_middleware_action(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(lowered.ssr.contains("'@fixture/middleware/guard'"));
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("'@fixture/middleware/guard'")
+    );
+}
+
+#[test]
 fn framework_selection_matches_resolved_import_origins() {
     let source = r"
         import { createServerFn as react } from '@tanstack/react-start';

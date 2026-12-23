@@ -172,6 +172,9 @@ export async function flightStartReactUpdate(
   const from = before.flightDevPrefix;
   const to = after.flightDevPrefix;
   if (paths.length !== 1 || !from || !to || !original || !candidate) return;
+  const fromGeneration = /^\/_forge\/start\/dev-([a-f0-9]{32})\/$/.exec(from)?.[1];
+  const toGeneration = /^\/_forge\/start\/dev-([a-f0-9]{32})\/$/.exec(to)?.[1];
+  if (!fromGeneration || !toGeneration) return;
   if (original.provider !== candidate.provider) return;
   const leaf = original.leaves.get(paths[0]!);
   if (!leaf || leaf !== candidate.leaves.get(paths[0]!)) return;
@@ -215,6 +218,10 @@ export async function flightStartReactUpdate(
       if (imports.has(leaf)) return;
       const normalized = (await output.text())
         .replaceAll(from, to)
+        .replaceAll(`__forgeParcel_${fromGeneration}`, `__forgeParcel_${toGeneration}`)
+        .replaceAll(`__forgeRscSsr_${fromGeneration}`, `__forgeRscSsr_${toGeneration}`)
+        .replaceAll(`forge:file:${fromGeneration}`, `forge:file:${toGeneration}`)
+        .replaceAll(`forge:action:${fromGeneration}`, `forge:action:${toGeneration}`)
         .replace(/(["'])\.\/([\w-]+\.js)\1/g, (reference, quote, target) =>
           imports.has(target) && names.has(target)
             ? `${quote}./${names.get(target)}${quote}`

@@ -1,0 +1,1 @@
+import { createServerFn } from "@tanstack/react-start"; import { guard } from "./layers"; export const action = createServerFn().middleware([guard]).handler(({ context }) => context.value);

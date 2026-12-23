@@ -6,10 +6,12 @@ use std::{
 };
 
 use forge_start_compiler::{
-    EnvironmentTarget, Framework, Syntax, analyze_server_functions_for_framework,
-    lower_browser_caller_for_framework, lower_many_server_functions_for_file_for_framework,
+    EnvironmentTarget, Framework, MiddlewareGraphModule, MiddlewareGraphResolution, Syntax,
+    analyze_server_functions_for_framework, lower_browser_caller_for_framework,
+    lower_imported_middleware_action, lower_many_server_functions_for_file_for_framework,
     lower_route_handler_for_framework, lower_server_provider_for_framework,
-    lower_ssr_caller_for_framework, transform_environment_functions,
+    lower_ssr_caller_for_framework, plan_middleware_graph, project_exported_middleware,
+    transform_environment_functions,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
@@ -35,7 +37,10 @@ fn run() -> io::Result<ExitCode> {
     }
     let syntax_arg;
     let syntax = match first {
-        Some("lower-v1" | "lower-many-v1" | "route-v1" | "env-v1") => {
+        Some(
+            "lower-v1" | "lower-many-v1" | "lower-imported-v1" | "middleware-v1" | "graph-v1"
+            | "route-v1" | "env-v1",
+        ) => {
             syntax_arg = args.next();
             syntax_arg.as_deref().and_then(OsStr::to_str)
         }
@@ -77,37 +82,23 @@ fn run() -> io::Result<ExitCode> {
     } else {
         None
     };
-    let framework = match (args.next(), args.next(), args.next()) {
-        (None, None, None) => Framework::React,
-        (Some(flag), Some(value), None) if flag == "--framework" => match value.to_str() {
-            Some("react") => Framework::React,
-            Some("vue") => Framework::Vue,
-            Some("solid") => Framework::Solid,
-            _ => return Ok(fail(2, USAGE)),
-        },
-        _ => return Ok(fail(2, USAGE)),
+    let (imported_arguments, middleware_name) = match projection_arguments(first, &mut args) {
+        Ok(arguments) => arguments,
+        Err(code) => return Ok(code),
+    };
+    let Some(framework) = parse_framework(&mut args) else {
+        return Ok(fail(2, USAGE));
     };
 
-    let mut input = Vec::new();
-    if io::stdin()
-        .lock()
-        .take(MAX_SOURCE_BYTES + 1)
-        .read_to_end(&mut input)
-        .is_err()
-    {
-        return Ok(fail(4, "could not read stdin"));
-    }
-    if input.len() as u64 > MAX_SOURCE_BYTES {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "stdin exceeds {MAX_SOURCE_BYTES} bytes"
-        );
-        return Ok(ExitCode::from(3));
-    }
-    let Ok(source) = std::str::from_utf8(&input) else {
-        return Ok(fail(3, "stdin is not valid UTF-8"));
+    let input = match read_source() {
+        Ok(input) => input,
+        Err(code) => return Ok(code),
     };
+    let source = input.as_str();
 
+    if first == Some("graph-v1") {
+        return write_graph(source, framework);
+    }
     if let Some(target) = target {
         return write_environment(source, syntax, framework, target);
     }
@@ -120,7 +111,225 @@ fn run() -> io::Result<ExitCode> {
     if let Some(filename) = many_arguments {
         return write_many_lowering(source, syntax, &filename, framework);
     }
+    if let Some((filename, projected)) = imported_arguments {
+        let result =
+            lower_imported_middleware_action(source, syntax, &filename, &projected, framework);
+        return write_many_result(result);
+    }
+    if let Some(name) = middleware_name {
+        return write_middleware(source, syntax, &name, framework);
+    }
     write_analysis(source, syntax, framework)
+}
+
+fn parse_framework(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Option<Framework> {
+    match (args.next(), args.next(), args.next()) {
+        (None, None, None) => Some(Framework::React),
+        (Some(flag), Some(value), None) if flag == "--framework" => match value.to_str() {
+            Some("react") => Some(Framework::React),
+            Some("vue") => Some(Framework::Vue),
+            Some("solid") => Some(Framework::Solid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+type ProjectionArguments = (Option<(String, String)>, Option<String>);
+
+fn projection_arguments(
+    command: Option<&str>,
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<ProjectionArguments, ExitCode> {
+    if command == Some("lower-imported-v1") {
+        let (Some(filename), Some(projected)) = (args.next(), args.next()) else {
+            return Err(fail(
+                2,
+                "lower-imported-v1 requires a filename and projected import",
+            ));
+        };
+        let (Ok(filename), Ok(projected)) = (filename.into_string(), projected.into_string())
+        else {
+            return Err(fail(2, "lower-imported-v1 arguments must be UTF-8"));
+        };
+        Ok((Some((filename, projected)), None))
+    } else if command == Some("middleware-v1") {
+        let Some(name) = args.next().and_then(|name| name.into_string().ok()) else {
+            return Err(fail(2, "middleware-v1 requires an exported name"));
+        };
+        Ok((None, Some(name)))
+    } else {
+        Ok((None, None))
+    }
+}
+
+fn read_source() -> Result<String, ExitCode> {
+    let mut input = Vec::new();
+    if io::stdin()
+        .lock()
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut input)
+        .is_err()
+    {
+        return Err(fail(4, "could not read stdin"));
+    }
+    if input.len() as u64 > MAX_SOURCE_BYTES {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "stdin exceeds {MAX_SOURCE_BYTES} bytes"
+        );
+        return Err(ExitCode::from(3));
+    }
+    String::from_utf8(input).map_err(|_| fail(3, "stdin is not valid UTF-8"))
+}
+
+fn write_middleware(
+    source: &str,
+    syntax: Syntax,
+    name: &str,
+    framework: Framework,
+) -> io::Result<ExitCode> {
+    let Ok(code) = project_exported_middleware(source, syntax, name, framework) else {
+        return Ok(fail(1, "unsupported exported middleware module"));
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "FORGE_START_MIDDLEWARE 1\n{}", code.len())?;
+    stdout.write_all(code.as_bytes())?;
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+struct GraphInputModule<'input> {
+    id: &'input str,
+    source: &'input str,
+    syntax: Syntax,
+    resolutions: Vec<MiddlewareGraphResolution<'input>>,
+}
+
+struct GraphFrame<'input> {
+    remaining: &'input str,
+}
+
+impl<'input> GraphFrame<'input> {
+    fn lengths(&mut self, count: usize) -> Option<Vec<usize>> {
+        let (line, remaining) = self.remaining.split_once('\n')?;
+        if line.len() > 100 {
+            return None;
+        }
+        let values = line
+            .split(' ')
+            .map(|part| {
+                if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                part.parse().ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if values.len() != count {
+            return None;
+        }
+        self.remaining = remaining;
+        Some(values)
+    }
+
+    fn field(&mut self, length: usize) -> Option<&'input str> {
+        let field = self.remaining.get(..length)?;
+        self.remaining = self.remaining.get(length..)?;
+        Some(field)
+    }
+}
+
+fn write_graph(input: &str, framework: Framework) -> io::Result<ExitCode> {
+    let Some(input) = input.strip_prefix("FORGE_START_GRAPH_INPUT 1\n") else {
+        return Ok(fail(1, "invalid middleware graph frame"));
+    };
+    let Some((modules, entry, name)) = read_graph(input) else {
+        return Ok(fail(1, "invalid middleware graph frame"));
+    };
+    let borrowed: Vec<_> = modules
+        .iter()
+        .map(|module| MiddlewareGraphModule {
+            id: module.id,
+            source: module.source,
+            syntax: module.syntax,
+            resolutions: &module.resolutions,
+        })
+        .collect();
+    let Ok(projections) = plan_middleware_graph(&borrowed, entry, name, framework) else {
+        return Ok(fail(1, "unsupported middleware graph"));
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "FORGE_START_GRAPH 1\n{}", projections.len())?;
+    for module in projections {
+        writeln!(
+            stdout,
+            "{} {} {}",
+            module.id.len(),
+            module.projection.code.len(),
+            module.targets.len()
+        )?;
+        stdout.write_all(module.id.as_bytes())?;
+        stdout.write_all(module.projection.code.as_bytes())?;
+        for (dependency, target) in module.projection.dependencies.iter().zip(module.targets) {
+            writeln!(
+                stdout,
+                "{} {} {}",
+                dependency.specifier_span.start,
+                dependency.specifier_span.end,
+                target.len()
+            )?;
+            stdout.write_all(target.as_bytes())?;
+        }
+    }
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_graph(input: &str) -> Option<(Vec<GraphInputModule<'_>>, &str, &str)> {
+    let mut frame = GraphFrame { remaining: input };
+    let header = frame.lengths(3)?;
+    if header[0] == 0 || header[0] > 4096 || header[1] == 0 || header[2] == 0 {
+        return None;
+    }
+    let entry = frame.field(header[1])?;
+    let name = frame.field(header[2])?;
+    let mut modules = Vec::with_capacity(header[0]);
+    let mut edge_count = 0_usize;
+    for _ in 0..header[0] {
+        let lengths = frame.lengths(4)?;
+        if lengths[0] == 0 || lengths[1] > 4 * 1024 * 1024 {
+            return None;
+        }
+        let syntax = match lengths[2] {
+            0 => Syntax::Ts,
+            1 => Syntax::Tsx,
+            _ => return None,
+        };
+        edge_count = edge_count.checked_add(lengths[3])?;
+        if edge_count > 16384 {
+            return None;
+        }
+        let id = frame.field(lengths[0])?;
+        let source = frame.field(lengths[1])?;
+        let mut resolutions = Vec::with_capacity(lengths[3]);
+        for _ in 0..lengths[3] {
+            let lengths = frame.lengths(2)?;
+            if lengths[0] == 0 || lengths[1] == 0 {
+                return None;
+            }
+            resolutions.push(MiddlewareGraphResolution {
+                specifier: frame.field(lengths[0])?,
+                target: frame.field(lengths[1])?,
+            });
+        }
+        modules.push(GraphInputModule {
+            id,
+            source,
+            syntax,
+            resolutions,
+        });
+    }
+    frame.remaining.is_empty().then_some((modules, entry, name))
 }
 
 fn write_analysis(source: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {
@@ -244,9 +453,18 @@ fn write_many_lowering(
     filename: &str,
     framework: Framework,
 ) -> io::Result<ExitCode> {
-    let Ok(result) =
-        lower_many_server_functions_for_file_for_framework(source, syntax, filename, framework)
-    else {
+    write_many_result(lower_many_server_functions_for_file_for_framework(
+        source, syntax, filename, framework,
+    ))
+}
+
+fn write_many_result(
+    result: Result<
+        forge_start_compiler::ServerFunctionModule,
+        forge_start_compiler::ServerFunctionLoweringError,
+    >,
+) -> io::Result<ExitCode> {
+    let Ok(result) = result else {
         return Ok(fail(1, "unsupported isolated server function module"));
     };
     let mut stdout = io::stdout().lock();

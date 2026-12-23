@@ -139,6 +139,32 @@ Cross-action references, opaque middleware graphs, and other private declaration
 are rejected. App modules can import or re-export generated callers; arbitrary
 package graph lowering is not implemented.
 
+The [imported middleware fixture](../../examples/tanstack-start/native-imported-middleware.test.ts)
+also exercises isolated actions with named imported middleware, static
+re-exports, browser mappings, and conditional package exports across React,
+Vue, and Solid. Its React browser-mapping case includes an acyclic side-effect
+import graph through the middleware module and barrel, with target-specific
+effects in order and shared middleware identity. The Rust graph planner also
+accepts cyclic side-effect imports and single named re-exports when each
+re-export chain resolves to a supported middleware declaration. Initialization
+modules may themselves have one supported middleware export. Unresolved export
+cycles, ambiguous re-exports, mutable or opaque factories, duplicate references,
+and unproven private server import graphs remain unsupported.
+In dev, the fixture also checks resolved browser and server dependencies and
+package-manifest watches, last-good retention after failed builds, and recovery
+when a missing local candidate within the admitted app or package boundary is
+created. A successful graph change removes stale watches; unrelated siblings
+do not trigger rebuilds.
+
+`graph-v1` retains its existing `FORGE_START_GRAPH_INPUT 1` and
+`FORGE_START_GRAPH 1` byte framing. The host resolves each dependency under
+browser conditions, rewrites every returned UTF-8 byte span to its aligned
+canonical target, and loads one projected ESM module per identity. It must not
+concatenate or execute modules in the returned vector order; the ESM loader
+preserves cyclic binding identity and initialization order. SSR and providers
+continue to use original server-resolved modules. Rust tests verify the cyclic
+protocol and native ESM behavior; the Start build fixture above remains acyclic.
+
 `route-v1` handles statically proven server options on file routes from the
 selected Router package, including supported local aliases for route options,
 handlers, and middleware. `server.handlers` may be a ternary whose condition
@@ -149,6 +175,15 @@ declarations and imports. The guard projection keeps
 the original source with the recognized server key masked, for the downstream
 guard check; it is not the server bundle input. The server build retains the
 original route for Start to dispatch. Opaque options are rejected.
+
+Separately, Forge's opt-in ordinary React Start route splitting groups eligible
+local `component`, `errorComponent`, `pendingComponent`, and
+`notFoundComponent` closures into one lazy entry per route while keeping
+loaders and shared imports eager. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
+checks matched SSR entry preloads and stylesheets, and styled main, error,
+pending, and not-found views during Chrome navigation. Directly imported components and
+ambiguous or unsupported closures remain eager; arbitrary route properties are
+not split.
 
 ## Environment Projection
 

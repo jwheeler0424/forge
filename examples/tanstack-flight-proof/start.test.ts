@@ -868,6 +868,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
 
           const heading = await page.getByRole("heading", { name: "Start Flight" }).elementHandle();
+          const originalCounter = await counter.elementHandle();
           const runAction = async (result: number) => {
             const [response] = await Promise.all([
               page.waitForResponse((response) => response.request().method() === "POST"),
@@ -912,6 +913,37 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect((await fetch(exact, { method: "POST" })).status).toBe(405);
           expect((await fetch(`${exact}&forge-revision=missing`)).status).toBe(404);
 
+          const secondEdit = await change(
+            flight.entry,
+            provider.replace("Start Flight", "Second Flight"),
+            "update",
+          );
+          expect(secondEdit.flightRevision).toMatch(/\?forge-revision=[a-f0-9]{32}$/);
+          const secondHeading = page.getByRole("heading", { name: "Second Flight" });
+          await secondHeading.waitFor();
+          expect(await secondHeading.evaluate((node, before) => node === before, heading)).toBe(
+            true,
+          );
+          await page.getByRole("button", { name: "Count: 8", exact: true }).waitFor();
+          expect(documents).toBe(1);
+          expect(await runAction(43)).toEqual(pinnedAction);
+          expect(await (await fetch(exact)).text()).toContain("Edited Flight");
+
+          const revisionCss = await change(
+            "counter.css",
+            ".flight-counter { color: rgb(5, 15, 25); }",
+            "update",
+          );
+          expect(revisionCss.stylesheet).toBeDefined();
+          await expect
+            .poll(() => counter.evaluate((button) => getComputedStyle(button).color))
+            .toBe("rgb(5, 15, 25)");
+          expect(await counter.evaluate((node, before) => node === before, originalCounter)).toBe(
+            true,
+          );
+          expect(await counter.textContent()).toBe("Count: 8");
+          expect(documents).toBe(1);
+
           const oldAssets = await page
             .locator('link[rel="modulepreload"]')
             .evaluateAll((links) => links.map((link) => link.getAttribute("href")!));
@@ -954,7 +986,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           expect(new Set(newAssets)).toEqual(new Set(pinnedAssets));
           const previousCss = await fetch(new URL(css.stylesheet.from, url));
           expect(previousCss.status).toBe(200);
-          expect(await previousCss.text()).toContain("#7b2d43");
+          expect(await previousCss.text()).toContain("#050f19");
           for (const asset of oldAssets)
             expect((await fetch(new URL(asset, url))).status).toBe(200);
           const previousFlight = await fetch(firstWire.url());
@@ -983,7 +1015,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           await page.getByRole("button", { name: "Updated: 9", exact: true }).waitFor();
           expect(documents).toBe(beforeRejected);
           await page.reload();
-          await page.getByRole("heading", { name: "Edited Flight" }).waitFor();
+          await page.getByRole("heading", { name: "Second Flight" }).waitFor();
           expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
             "rgb(10, 20, 30)",
           );
@@ -997,7 +1029,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           await page.getByRole("heading", { name: "Start Flight" }).waitFor();
           expect(documents).toBeGreaterThan(beforeActionEdit);
           await counter.waitFor();
-          await runAction(100);
+          const currentAction = await runAction(100);
           await page.goto(new URL("/plain", url).href);
           const recoveredWire = page.waitForResponse(
             (response) => response.headers()["content-type"] === "text/x-component",
@@ -1006,6 +1038,28 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           const recovered = await recoveredWire;
           expect(recovered.status()).toBe(200);
           expect(recovered.url()).not.toBe(firstWire.url());
+          const currentActionUrl = `${recovered.url()}-action`;
+          expect(currentAction[1]).not.toBe(pinnedAction[1]);
+          const dispatch = (endpoint: string, id: string) =>
+            fetch(endpoint, {
+              method: "POST",
+              headers: {
+                origin: url.origin,
+                "content-type": "text/plain",
+                "x-forge-flight-action": id,
+              },
+              body: "[1]",
+            });
+          const [staleAction, oldAction, newAction] = await Promise.all([
+            dispatch(currentActionUrl, pinnedAction[1]!),
+            dispatch(pinnedAction[0]!, pinnedAction[1]!),
+            dispatch(currentActionUrl, currentAction[1]!),
+          ]);
+          expect(staleAction.status).toBe(404);
+          expect(oldAction.status).toBe(200);
+          expect(await oldAction.text()).toContain("42");
+          expect(newAction.status).toBe(200);
+          expect(await newAction.text()).toContain("100");
           expect(await counter.evaluate((button) => getComputedStyle(button).color)).toBe(
             "rgb(10, 20, 30)",
           );

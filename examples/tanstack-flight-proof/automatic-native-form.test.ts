@@ -1,0 +1,1271 @@
+import { expect, test } from "bun:test";
+import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright-core";
+import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-modules";
+import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import config from "./forge.config";
+
+test.each([false, true])(
+  "Flight streams a gated action-free route in an action-capable build (router re-export: %s)",
+  async (reexportRouter) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-route-stream-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let url: string | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      await Promise.all([
+        Bun.write(
+          routerPath,
+          `import "./stream.css";\nimport { getRouter as streamText } from "./stream-helper";\n${router}`
+            .replace("import { Suspense,", "import { use, Suspense,")
+            .replace(
+              "const plainRoute = createRoute({",
+              `function DeferredStream() {
+              use((globalThis.__flightStreamGate ??= { promise: Promise.resolve() }).promise);
+              const [count, setCount] = useState(0);
+              return <button className="stream-probe" onClick={() => setCount(count + 1)}>{streamText("stream resolved")} {count}</button>;
+            }
+            const streamRoute = createRoute({
+              getParentRoute: () => rootRoute,
+              path: "/stream",
+              component: () => <Suspense fallback={<p>stream pending</p>}><DeferredStream /></Suspense>,
+            });
+            const plainRoute = createRoute({`,
+            )
+            .replace("      plainRoute,", "      plainRoute,\n      streamRoute,"),
+        ),
+        Bun.write(join(root, "src/stream.css"), ".stream-probe { color: rgb(34, 56, 78); }"),
+        Bun.write(
+          join(root, "src/stream-helper.ts"),
+          "export function getRouter(routesById) { const loadFlight = routesById; return loadFlight; }",
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `import { renderServerComponent } from "@tanstack/react-start/rsc";
+        import { getStartContext } from "@tanstack/start-storage-context";
+        import { increment } from "./native-form-action";
+        import { Form } from "../counter";
+        export const renderFlight = async () => {
+          const context = getStartContext();
+          await Promise.resolve();
+          if (getStartContext() !== context || context.request.headers.get("x-flight-request") !== "action") throw new Error("Incorrect Flight request context");
+          globalThis.__flightProviderCalled.resolve();
+          return renderServerComponent(<Form action={increment} />);
+        };`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+        import { use } from "react";
+        export function Form({ action }) { use(globalThis.__flightStreamGate.promise); return <form action={action}><button>Submit</button></form>; }`,
+        ),
+      ]);
+      if (reexportRouter) {
+        await Bun.write(join(root, "src/router-core.tsx"), await Bun.file(routerPath).text());
+        await Bun.write(routerPath, 'export { getRouter } from "./router-core";');
+      }
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const serverProcess = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+        import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+        globalThis.__flightStreamGate = Promise.withResolvers();
+        globalThis.__flightProviderCalled = Promise.withResolvers();
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+          if (new URL(request.url).pathname === "/provider-called") return globalThis.__flightProviderCalled.promise.then(() => new Response("called"));
+          if (new URL(request.url).pathname === "/release") {
+            globalThis.__flightStreamGate.resolve();
+            return new Response("released");
+          }
+          if (new URL(request.url).pathname === "/shutdown") {
+            setTimeout(() => server.stop(true), 10);
+            return new Response("stopping");
+          }
+          return handler.fetch(request);
+        } });
+        console.log(server.url.href);
+      `,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      child = serverProcess;
+      const output = await serverProcess.stdout.getReader().read();
+      url = new TextDecoder().decode(output.value).trim();
+      let actionResponseReceived = false;
+      const actionResponse = fetch(url, { headers: { "x-flight-request": "action" } }).then(
+        (response) => {
+          actionResponseReceived = true;
+          return response;
+        },
+      );
+      await fetch(new URL("/provider-called", url), { signal: AbortSignal.timeout(5_000) });
+      const response = await Promise.race([
+        fetch(new URL("/stream", url)),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("shell did not stream")), 5_000),
+        ),
+      ]);
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain("stream pending");
+      expect(actionResponseReceived).toBe(false);
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const page = await browser.newPage();
+      page.setDefaultTimeout(8_000);
+      await page.goto(new URL("/stream", url).href, { waitUntil: "commit" });
+      await page.getByText("stream pending").waitFor();
+      await fetch(new URL("/release", url));
+      expect(await (await actionResponse).text()).toContain("<form");
+      expect(
+        await new Response(
+          new ReadableStream({
+            async pull(controller) {
+              const chunk = await reader.read();
+              if (chunk.done) controller.close();
+              else controller.enqueue(chunk.value);
+            },
+          }),
+        ).text(),
+      ).toContain("stream resolved");
+      const button = page.locator(".stream-probe");
+      await button.waitFor();
+      expect(await button.evaluate((element) => getComputedStyle(element).color)).toBe(
+        "rgb(34, 56, 78)",
+      );
+      await button.click();
+      expect(await button.textContent()).toBe("stream resolved 1");
+    } finally {
+      await browser?.close();
+      if (url && child) {
+        await fetch(new URL("/release", url));
+        await fetch(new URL("/shutdown", url));
+      }
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each([
+  "provider",
+  "loader",
+  "consumer action",
+  "dependency registration",
+  "invoked route loader",
+  "escaped route loader",
+  "router lookup loader",
+  "local router loader",
+  "imported router loader",
+  "imported nested router loader",
+  "virtual imported router loader",
+] as const)(
+  "Flight buffers when %s can run after the shell decision",
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-late-provider-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let url: string | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const packagePath = join(root, "package.json");
+      const packageJson = await Bun.file(packagePath).json();
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      await Promise.all([
+        Bun.write(
+          packagePath,
+          JSON.stringify({
+            ...packageJson,
+            imports: {
+              "#late-provider": {
+                browser: "./src/late-provider.browser.ts",
+                default: "./src/late-provider.server.ts",
+              },
+            },
+          }),
+        ),
+        Bun.write(
+          join(root, "src/late-provider.browser.ts"),
+          "export const renderFlight = () => Promise.reject(new Error('server only'));",
+        ),
+        Bun.write(
+          join(root, "src/late-provider.server.ts"),
+          'export { renderFlight } from "./flight-provider";',
+        ),
+        Bun.write(
+          join(root, "src/late-route.ts"),
+          `import { getRouter as createLocalRouter } from "${mode === "virtual imported router loader" ? "#tanstack-router-entry" : mode === "imported nested router loader" ? "./router-core" : "./router"}"; export const lateLoad = () => createLocalRouter().routesById["/"].options.loader({ abortController: new AbortController() });`,
+        ),
+        Bun.write(
+          join(root, "src/node_modules/late-actions/package.json"),
+          JSON.stringify({
+            name: "late-actions",
+            type: "module",
+            exports: "./index.js",
+            imports: { "#implementation": "./action.js" },
+          }),
+        ),
+        Bun.write(
+          join(root, "src/node_modules/late-actions/index.js"),
+          'export { increment } from "#implementation";',
+        ),
+        Bun.write(
+          join(root, "src/node_modules/late-actions/action.js"),
+          `
+        import { registerFlightServerFunction } from "forge-start:flight-functions";
+        export const increment = registerFlightServerFunction("late-increment", async () => 1);`,
+        ),
+        Bun.write(
+          routerPath,
+          `${mode === "provider" ? 'import { renderFlight } from "#late-provider";\n' : mode === "consumer action" ? 'import { increment } from "./native-form-action";\n' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? 'import { lateLoad } from "./late-route";\n' : ""}${router}`
+            .replace(
+              "  createRouter,",
+              mode === "router lookup loader"
+                ? "  createRouter,\n  useRouter,"
+                : mode === "local router loader"
+                  ? "  createRouter,\n  createRouter as assembleLocalRouter,"
+                  : "  createRouter,",
+            )
+            .replace("import { Suspense,", "import { use, Suspense,")
+            .replace(
+              "const plainRoute = createRoute({",
+              `
+              ${mode === "escaped route loader" ? "const escape = { addChildren(routes) { globalThis.__escapedRoute = routes[0]; } }; escape.addChildren([indexRoute]);" : ""}
+          function LateProvider() {
+                ${mode === "router lookup loader" ? "const router = useRouter();" : ""}
+              ${mode === "local router loader" ? "const localRouter = assembleLocalRouter({ routeTree: rootRoute.addChildren([indexRoute]) });" : ""}
+            globalThis.__lateStarted.resolve();
+            use(globalThis.__lateGate.promise);
+              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
+          }
+          const lateRoute = createRoute({
+            getParentRoute: () => rootRoute,
+            path: "/late",
+            component: () => <Suspense fallback={<p>late pending</p>}><LateProvider /></Suspense>,
+          });
+          const plainRoute = createRoute({`,
+            )
+            .replace("      plainRoute,", "      plainRoute,\n      lateRoute,"),
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+        import { renderServerComponent } from "@tanstack/react-start/rsc";
+        import { increment } from ${JSON.stringify(mode === "dependency registration" ? "late-actions" : "./native-form-action")};
+        import { Form } from "../counter";
+        export const renderFlight = () => renderServerComponent(<Form action={increment} />);`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+        export function Form({ action }) { return <form action={action}><button>Submit</button></form>; }`,
+        ),
+      ]);
+      if (mode === "imported nested router loader") {
+        await Bun.write(join(root, "src/router-core.tsx"), await Bun.file(routerPath).text());
+        await Bun.write(routerPath, 'export { getRouter } from "./router-core";');
+      }
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const serverProcess = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+      import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+      globalThis.__lateStarted = Promise.withResolvers();
+      globalThis.__lateGate = Promise.withResolvers();
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/started") return globalThis.__lateStarted.promise.then(() => new Response("started"));
+        if (path === "/release") { globalThis.__lateGate.resolve(); return new Response("released"); }
+        if (path === "/shutdown") { setTimeout(() => server.stop(true), 10); return new Response("stopping"); }
+        return handler.fetch(request);
+      } });
+      console.log(server.url.href);
+    `,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      child = serverProcess;
+      url = new TextDecoder().decode((await serverProcess.stdout.getReader().read()).value).trim();
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const devtools = await context.newCDPSession(page);
+      await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+      const navigation = page.goto(new URL("/late", url).href).then(
+        () => undefined,
+        (error) => error,
+      );
+      const response = fetch(new URL("/late", url));
+      await fetch(new URL("/started", url), { signal: AbortSignal.timeout(5_000) });
+      expect(
+        await Promise.race([
+          response.then(() => "responded"),
+          Bun.sleep(200).then(() => "waiting"),
+        ]),
+      ).toBe("waiting");
+      await fetch(new URL("/release", url));
+      expect(await (await response).text()).toContain("<form");
+      const navigationError = await navigation;
+      if (navigationError) throw navigationError;
+      expect(await page.locator("form").isVisible()).toBe(true);
+    } finally {
+      await browser?.close();
+      if (url && child) {
+        await fetch(new URL("/release", url)).catch(() => undefined);
+        await fetch(new URL("/shutdown", url)).catch(() => undefined);
+      }
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test("Flight registered form dispatch leaves ordinary multipart uploads untouched", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      `
+    ${generated}
+    sealFlightServerFunctions();
+    const body = new FormData();
+    body.set("$ACTION_KEY", "ordinary value");
+    body.set("upload", new File(["x".repeat(128 * 1024)], "hello.txt", { type: "text/plain" }));
+    const request = new Request("https://example.test/", { method: "POST", body });
+    const result = await dispatchRegisteredNativeForm(request);
+    const bodyUsed = request.bodyUsed;
+    const submitted = await request.formData();
+    const upload = submitted.get("upload");
+    console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, bodyUsed, key: submitted.get("$ACTION_KEY"), size: upload.size, contents: (await upload.text()) === "x".repeat(128 * 1024) }));
+  `,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    handled: false,
+    bodyUsed: false,
+    key: "ordinary value",
+    size: 128 * 1024,
+    contents: true,
+  });
+});
+
+test("Flight multipart inspection accepts a slow action with its context exactly once", async () => {
+  const generation = "0123456789abcdef0123456789abcdef";
+  const generated = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [],
+    generation,
+  }).source("rsc", "forge-start:flight-functions");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      String.raw`import { AsyncLocalStorage } from "node:async_hooks";
+      ${generated}
+      const context = new AsyncLocalStorage();
+      let calls = 0;
+      let received;
+      registerFlightServerFunction("submit", async (fields) => {
+        calls++;
+        received = { context: context.getStore(), message: fields.get("message") };
+      });
+      sealFlightServerFunctions();
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({ start(controller) {
+        controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="message"\r\n\r\nhello\r\n'));
+        setTimeout(() => {
+          controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="$ACTION_ID_forge:action:${generation}#submit"\r\n\r\n\r\n--example--\r\n'));
+          controller.close();
+        }, 1_200);
+      } });
+      const request = new Request("https://example.test/", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "multipart/form-data; boundary=example" }, body: stream, duplex: "half",
+      });
+      const result = await context.run("forwarded", () => dispatchRegisteredNativeForm(request));
+      console.log(JSON.stringify({ handled: result.handled, direct: result.direct, status: result.response?.status, calls, received }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    handled: true,
+    direct: true,
+    calls: 1,
+    received: { context: "forwarded", message: "hello" },
+  });
+});
+
+test("Flight multipart inspection accepts the exact recognized body limit", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      String.raw`${generated}
+      let calls = 0;
+      registerFlightServerFunction("submit", async () => { calls++; });
+      sealFlightServerFunctions();
+      const encoder = new TextEncoder();
+      const prefix = '--example\r\nContent-Disposition: form-data; name="$ACTION_ID_forge:action#submit"\r\n\r\n\r\n--example\r\nContent-Disposition: form-data; name="padding"\r\n\r\n';
+      const suffix = '\r\n--example--\r\n';
+      const results = [];
+      for (const [size, split] of [[65_535, 32_768], [65_536, 32_768], [65_536, 65_536], [65_537, 32_768], [65_537, 65_536]]) {
+        const bytes = encoder.encode(prefix + 'x'.repeat(size - prefix.length - suffix.length) + suffix);
+        const stream = new ReadableStream({ start(controller) {
+          controller.enqueue(bytes.subarray(0, split));
+          if (split < bytes.length) controller.enqueue(bytes.subarray(split));
+          controller.close();
+        } });
+        const request = new Request("https://example.test/", {
+          method: "POST", headers: { origin: "https://example.test", "content-type": "multipart/form-data; boundary=example" }, body: stream, duplex: "half",
+        });
+        const result = await dispatchRegisteredNativeForm(request);
+        results.push({ size: bytes.length, handled: result.handled, direct: result.direct, status: result.response?.status });
+      }
+      console.log(JSON.stringify({ results, calls }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    results: [
+      { size: 65_535, handled: true, direct: true },
+      { size: 65_536, handled: true, direct: true },
+      { size: 65_536, handled: true, direct: true },
+      { size: 65_537, handled: true, status: 413 },
+      { size: 65_537, handled: true, status: 413 },
+    ],
+    calls: 3,
+  });
+});
+
+test("Flight multipart inspection passes through an ordinary long header", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      `${generated}
+      const body = '--example\\r\\nX-Long: ' + 'x'.repeat(70_000) + '\\r\\nContent-Disposition: form-data; name="message"\\r\\n\\r\\nordinary\\r\\n--example--\\r\\n';
+      const encoded = new TextEncoder().encode(body);
+      const stream = new ReadableStream({ start(controller) { controller.enqueue(encoded.subarray(0, 69_000)); controller.enqueue(encoded.subarray(69_000)); controller.close(); } });
+      const request = new Request("https://example.test/", {
+        method: "POST", headers: { "content-type": "multipart/form-data; boundary=example" }, body: stream, duplex: "half",
+      });
+      const result = await dispatchRegisteredNativeForm(request);
+      console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, bodyUsed: request.bodyUsed, intact: await request.text() === body }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ handled: false, bodyUsed: false, intact: true });
+});
+
+test("Flight multipart inspection bounds chunked and stalled ordinary requests", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      String.raw`${generated}
+      let calls = 0;
+      registerFlightServerFunction("submit", async () => { calls++; });
+      sealFlightServerFunctions();
+      const encoder = new TextEncoder();
+      const headers = { origin: "https://example.test", "content-type": "multipart/form-data; boundary=example" };
+      const prefix = '--example\r\nContent-Disposition: form-data; name="upload"\r\n\r\n';
+      const suffix = '\r\n--example\r\nContent-Disposition: form-data; name="$ACTION_ID_forge:action#submit"\r\n\r\n\r\n--example--\r\n';
+      const body = prefix + 'x'.repeat(128 * 1024) + suffix;
+      const encoded = encoder.encode(body);
+      let pulls = 0;
+      let offset = 0;
+      const stream = new ReadableStream({ pull(controller) {
+        pulls++;
+        controller.enqueue(encoded.subarray(offset, offset + 4096));
+        offset += 4096;
+        if (offset >= encoded.length) controller.close();
+      } }, { highWaterMark: 0 });
+      const request = new Request("https://example.test/", { method: "POST", headers, body: stream, duplex: "half" });
+      const result = await dispatchRegisteredNativeForm(request);
+      const inspectedPulls = pulls;
+      const bodyUsed = request.bodyUsed;
+      const intact = await request.text() === body;
+
+      let stalledController;
+      const stalled = new ReadableStream({ start(controller) {
+        stalledController = controller;
+        controller.enqueue(encoder.encode(prefix));
+      } });
+      const stalledRequest = new Request("https://example.test/", { method: "POST", headers, body: stalled, duplex: "half" });
+      const started = Date.now();
+      const stalledResult = await dispatchRegisteredNativeForm(stalledRequest);
+      const elapsed = Date.now() - started;
+      const stalledUsed = stalledRequest.bodyUsed;
+      stalledController.enqueue(encoder.encode('ordinary\r\n--example--\r\n'));
+      stalledController.close();
+      const stalledIntact = await stalledRequest.text() === prefix + 'ordinary\r\n--example--\r\n';
+      console.log(JSON.stringify({ handled: result.handled, bodyUsed, intact, inspectedPulls, stalledHandled: stalledResult.handled, stalledUsed, stalledIntact, elapsed, calls }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  const result = JSON.parse(output);
+  expect(result).toMatchObject({
+    handled: false,
+    bodyUsed: false,
+    intact: true,
+    stalledHandled: false,
+    stalledUsed: false,
+    stalledIntact: true,
+    calls: 0,
+  });
+  expect(result.inspectedPulls).toBeLessThanOrEqual(20);
+  expect(result.elapsed).toBeGreaterThanOrEqual(9_000);
+  expect(result.elapsed).toBeLessThan(13_000);
+}, 15_000);
+
+test("Flight direct forms require the sealed generation and reject captured targets", async () => {
+  const generation = "0123456789abcdef0123456789abcdef";
+  const generated = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [],
+    generation,
+  }).source("rsc", "forge-start:flight-functions");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      `
+    ${generated}
+    let calls = 0;
+    registerFlightServerFunction("direct", async () => { calls++; });
+    registerFlightFileFunction("0123456789abcdef01234567", async () => { calls++; }, 1);
+    const submit = async (id) => {
+      const body = new FormData();
+      body.set("$ACTION_ID_" + id, "");
+      const result = await dispatchRegisteredNativeForm(new Request("https://example.test/", {
+        method: "POST", headers: { origin: "https://example.test" }, body,
+      }));
+      return result.response?.status ?? (result.direct ? 200 : 0);
+    };
+    const id = "forge:action:${generation}#direct";
+    const unsealed = await submit(id);
+    sealFlightServerFunctions();
+    const foreign = await submit("forge:action:foreign#direct");
+    const captured = await submit("forge:file:${generation}#0123456789abcdef01234567");
+    const loader = globalThis.parcelRequire;
+    globalThis.parcelRequire = () => ({});
+    const replaced = await submit(id);
+    globalThis.parcelRequire = loader;
+    const valid = await submit(id);
+    console.log(JSON.stringify({ unsealed, foreign, captured, replaced, valid, calls }));
+  `,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    unsealed: 400,
+    foreign: 404,
+    captured: 404,
+    replaced: 400,
+    valid: 200,
+    calls: 1,
+  });
+});
+
+test("Flight multipart inspection validates chunked recognized forms and bounds failures", async () => {
+  const generation = "0123456789abcdef0123456789abcdef";
+  const generated = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [],
+    generation,
+  }).source("rsc", "forge-start:flight-functions");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      String.raw`${generated}
+      let calls = 0;
+      registerFlightServerFunction("submit", async () => { calls++; });
+      sealFlightServerFunctions();
+      const encoder = new TextEncoder();
+      const id = "forge:action:${generation}#submit";
+      const form = (actionId, extra = "") => '--example\r\nContent-Disposition: form-data; name="$ACTION_ID_' + actionId + '"\r\n\r\n\r\n--example\r\nContent-Disposition: form-data; name="message"\r\n\r\n' + extra + '\r\n--example--\r\n';
+      const submit = async (body, extraHeaders = {}) => {
+        const encoded = encoder.encode(body);
+        let offset = 0;
+        const stream = new ReadableStream({ pull(controller) {
+          controller.enqueue(encoded.subarray(offset, offset + 7));
+          offset += 7;
+          if (offset >= encoded.length) controller.close();
+        } });
+        const result = await dispatchRegisteredNativeForm(new Request("https://example.test/", {
+          method: "POST", headers: { origin: "https://example.test", "content-type": "multipart/form-data; boundary=example", ...extraHeaders }, body: stream, duplex: "half",
+        }));
+        return result.response?.status ?? (result.direct ? 200 : 0);
+      };
+      const foreign = await submit(form("forge:action:foreign#submit"));
+      const crossOrigin = await submit(form(id), { origin: "https://example.invalid" });
+      const crossSite = await submit(form(id), { "sec-fetch-site": "cross-site" });
+      const badLength = await submit(form(id), { "content-length": "1" });
+      const oversized = await submit(form(id, "x".repeat(70_000)));
+      const stalledBody = new ReadableStream({ start(controller) {
+        controller.enqueue(encoder.encode('--example\r\nContent-Disposition: form-data; name="$ACTION_ID_' + id + '"\r\n\r\n'));
+      } });
+      const stalled = await dispatchRegisteredNativeForm(new Request("https://example.test/", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "multipart/form-data; boundary=example" }, body: stalledBody, duplex: "half",
+      }));
+      const valid = await submit(form(id));
+      const longValid = await submit(form(id).replace('Content-Disposition:', 'X-Padding: ' + 'x'.repeat(30_000) + '\r\nContent-Disposition:'));
+      console.log(JSON.stringify({ foreign, crossOrigin, crossSite, badLength, oversized, stalled: stalled.response?.status, valid, longValid, calls }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    foreign: 404,
+    crossOrigin: 403,
+    crossSite: 403,
+    badLength: 400,
+    oversized: 413,
+    stalled: 408,
+    valid: 200,
+    longValid: 200,
+    calls: 2,
+  });
+}, 15_000);
+
+test("Flight multipart inspection cancels its clone when the request aborts", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--conditions=react-server",
+      "--eval",
+      String.raw`${generated}
+      let canceled = 0;
+      const abortController = new AbortController();
+      const body = new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('--example\r\nContent-Disposition: form-data; name="$ACTION_ID_forge:action#submit"\r\n\r\n'));
+      }, cancel() { canceled++; } });
+      const request = new Request("https://example.test/", {
+        method: "POST", headers: { "content-type": "multipart/form-data; boundary=example" }, body, duplex: "half", signal: abortController.signal,
+      });
+      setTimeout(() => abortController.abort(), 20);
+      const result = await dispatchRegisteredNativeForm(request);
+      await Promise.race([request.body.cancel(), new Promise(resolve => setTimeout(resolve, 500))]);
+      console.log(JSON.stringify({ status: result.response?.status, canceled }));`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
+  );
+  const [output, error, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ status: 408, canceled: 1 });
+});
+
+test("a suspended form cannot be distinguished before the ordinary shell streams", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const { createElement, Suspense } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  const formGate = Promise.withResolvers<boolean>();
+  const ordinaryGate = Promise.withResolvers<boolean>();
+  async function Deferred({ result }: { result: Promise<boolean> }) {
+    const form = await result;
+    return form ? createElement("form", { action: "/" }) : createElement("p", null, "ordinary");
+  }
+  const render = (result: Promise<boolean>) =>
+    renderToReadableStream(
+      createElement(
+        "main",
+        null,
+        createElement("h1", null, "shell"),
+        createElement(
+          Suspense,
+          { fallback: createElement("p", null, "pending") },
+          createElement(Deferred, { result }),
+        ),
+      ),
+    );
+  const [formStream, ordinaryStream] = await Promise.all([
+    render(formGate.promise),
+    render(ordinaryGate.promise),
+  ]);
+  const formReader = formStream.getReader();
+  const ordinaryReader = ordinaryStream.getReader();
+  const [formShell, ordinaryShell] = await Promise.all([formReader.read(), ordinaryReader.read()]);
+  expect(new TextDecoder().decode(formShell.value)).toBe(
+    new TextDecoder().decode(ordinaryShell.value),
+  );
+  let ready = false;
+  void formStream.allReady.then(() => {
+    ready = true;
+  });
+  await Promise.resolve();
+  expect(ready).toBe(false);
+  formGate.resolve(true);
+  ordinaryGate.resolve(false);
+  const [formRest, ordinaryRest] = await Promise.all([
+    new Response(
+      new ReadableStream({
+        async pull(controller) {
+          const { value, done } = await formReader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+      }),
+    ).text(),
+    new Response(
+      new ReadableStream({
+        async pull(controller) {
+          const { value, done } = await ordinaryReader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+      }),
+    ).text(),
+  ]);
+  expect(formRest).toContain("<div hidden");
+  expect(formRest).toContain("<form");
+  expect(ordinaryRest).toContain("ordinary");
+});
+
+test("Chrome sends the same navigation headers with scripts disabled and hides a streamed form", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const { createElement, Suspense } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  const headers: Record<string, string | null>[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== "/") return new Response(null, { status: 404 });
+      headers.push(Object.fromEntries(request.headers));
+      async function DeferredForm() {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return createElement(
+          "form",
+          { action: "/", method: "post" },
+          createElement("button", null, "Submit"),
+        );
+      }
+      const document = createElement(
+        "html",
+        null,
+        createElement("head"),
+        createElement(
+          "body",
+          null,
+          createElement(
+            Suspense,
+            { fallback: createElement("p", null, "pending") },
+            createElement(DeferredForm),
+          ),
+        ),
+      );
+      return new Response(await renderToReadableStream(document), {
+        headers: { "content-type": "text/html" },
+      });
+    },
+  });
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const context = await browser.newContext();
+    const noJavaScript = await context.newPage();
+    const devtools = await context.newCDPSession(noJavaScript);
+    await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+    await noJavaScript.goto(server.url.href);
+    expect(await noJavaScript.locator("form").count()).toBe(1);
+    expect(await noJavaScript.locator("form").isVisible()).toBe(false);
+    const ordinary = await context.newPage();
+    await ordinary.goto(server.url.href);
+    await ordinary.locator("form").waitFor({ state: "visible", timeout: 5_000 });
+    expect(await ordinary.locator("form").isVisible()).toBe(true);
+    expect(headers).toHaveLength(2);
+    expect(headers[0]).toEqual(headers[1]);
+    await context.close();
+  } finally {
+    await browser?.close();
+    server.stop(true);
+  }
+});
+
+test.each([
+  ["POST", "file", "/", false, false],
+  ["ANY", "file", "/", false, false],
+  ["POST", "registered", "/", false, false],
+  ["POST", "file", undefined, false, false],
+  ["POST", "registered", "/?view=all#section", true, false],
+  ["POST", "file", "/?view=<tag>", false, true],
+] as const)(
+  "Flight automatically handles native and enhanced forms after %s handlers yield (%s action, permalink %s, negative zero input %s, negative zero output %s)",
+  async (method, kind, permalink, negativeZero, negativeZeroOutput) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-auto-form-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const packagePath = join(root, "package.json");
+      const packageJson = await Bun.file(packagePath).json();
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      await Promise.all([
+        Bun.write(
+          packagePath,
+          JSON.stringify({
+            ...packageJson,
+            imports: {
+              "#automatic-handler": {
+                browser: "./src/automatic-handler.browser.ts",
+                default: "./src/automatic-handler.server.ts",
+              },
+            },
+          }),
+        ),
+        Bun.write(
+          routerPath,
+          `import { options as automaticOptions } from "#automatic-handler";\n${router}`.replace(
+            '  path: "/",\n  staleTime: Infinity,',
+            '  path: "/",\n  ...automaticOptions,\n  staleTime: Infinity,',
+          ),
+        ),
+        Bun.write(join(root, "src/automatic-handler.browser.ts"), "export const options = {};"),
+        Bun.write(
+          join(root, "src/native-form-action.ts"),
+          `"use server";
+        let mutations = 0;
+        export async function increment(previous, data) {
+          if (!Number.isSafeInteger(previous) || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
+          return ${negativeZeroOutput ? "-0" : "++mutations"};
+        }
+        export async function direct(data) {
+          if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
+          return ++mutations;
+        }`,
+        ),
+        Bun.write(
+          join(root, "src/automatic-handler.server.ts"),
+          `
+        const handlers = { ${method}: async ({ request, next }) => {
+          if (request.headers.has("x-terminal")) return new Response("terminal", { status: 202 });
+          if (request.headers.has("x-consumed")) await request.formData();
+          const result = await next({ context: { marker: "forwarded" } });
+          if (request.headers.has("x-upload")) {
+            const data = await request.formData();
+            const file = data.get("upload");
+            return Response.json({ name: file.name, contents: await file.text(), ...(data.has("$ACTION_KEY") ? { key: data.get("$ACTION_KEY") } : {}) });
+          }
+          result.response.headers.set("x-handler-context", "forwarded");
+          return result;
+        } };
+        export const options = Object.fromEntries([["server", { handlers }]]);
+      `,
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+        import { renderServerComponent } from "@tanstack/react-start/rsc";
+        ${
+          kind === "file"
+            ? 'import { increment, direct } from "./native-form-action";'
+            : `
+        import { registerFlightServerFunction } from "forge-start:flight-functions";
+        let mutations = 0;
+        const increment = registerFlightServerFunction("increment", async (previous, data) => {
+          if (!Number.isSafeInteger(previous) || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
+          return ${negativeZeroOutput ? "-0" : "++mutations"};
+        });
+        const direct = registerFlightServerFunction("direct", async (data) => {
+          if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
+          return ++mutations;
+        });`
+        }
+        import { Form } from "../counter";
+        export const renderFlight = () => renderServerComponent(<Form action={increment} direct={direct} />);
+      `,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `
+        "use client";
+        import { useActionState, useEffect, useState } from "react";
+        export function Form({ action, direct }) {
+          const [state, submit] = useActionState(action, ${negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
+          const [hydrated, setHydrated] = useState(false);
+          useEffect(() => setHydrated(true), []);
+          return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly />
+            <output id="state">{${negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output><button data-hydrated={hydrated}>Increment</button></form>
+            <form id="direct-form" action={direct}><input name="intent" value="direct" readOnly /><button>Direct</button></form></>;
+        }
+      `,
+        ),
+      ]);
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const serverProcess = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+      import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+      console.log(server.url.href);
+    `,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      child = serverProcess;
+      const reader = serverProcess.stdout.getReader();
+      const output = await reader.read();
+      const url = new TextDecoder().decode(output.value).trim();
+      expect(url).toMatch(/^http:\/\//);
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        page.setDefaultTimeout(8_000);
+        const devtools = await context.newCDPSession(page);
+        await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+        await page.goto(url);
+        expect(await page.locator("#state").textContent()).toBe("0");
+        if (negativeZeroOutput) {
+          const submitted = page.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await page.locator("#state-form button").click();
+          const response = await submitted;
+          expect(response.status()).toBe(200);
+          expect(response.headers()["cache-control"]).toContain("no-store");
+          expect(response.headers()["x-handler-context"]).toBe("forwarded");
+          expect(await response.text()).toMatch(
+            /globalThis\.__forgeNativeFormState=\[-0,[^<]*\\u003c/,
+          );
+          expect(await page.locator("#state").textContent()).toBe("-0");
+
+          const hydrationPage = await context.newPage();
+          hydrationPage.setDefaultTimeout(8_000);
+          const errors: string[] = [];
+          hydrationPage.on("pageerror", (error) => errors.push(error.message));
+          hydrationPage.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          const hydrationDevtools = await context.newCDPSession(hydrationPage);
+          await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+          await hydrationPage.goto(url);
+          await hydrationPage.route("**/*", async (route) => {
+            if (route.request().method() === "POST") {
+              await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", {
+                value: false,
+              });
+            }
+            await route.continue();
+          });
+          const hydrationResponse = hydrationPage.waitForResponse(
+            (result) => result.request().method() === "POST",
+          );
+          await hydrationPage.locator("#state-form button").click();
+          expect((await hydrationResponse).status()).toBe(200);
+          await hydrationPage.locator('button[data-hydrated="true"]').waitFor();
+          expect(await hydrationPage.locator("#state").textContent()).toBe("-0");
+          expect(
+            await hydrationPage.evaluate(() =>
+              Object.is((globalThis as any).__forgeNativeFormState[0], -0),
+            ),
+          ).toBe(true);
+          expect(errors).toEqual([]);
+          await context.close();
+          return;
+        }
+        expect(await page.locator("#state-form").isVisible()).toBe(true);
+        expect(await page.locator("#state-form").getAttribute("action")).toBe(permalink ?? "");
+        expect(await page.locator("#state-form").getAttribute("method")).toBe("POST");
+        const fields = await page
+          .locator("#state-form")
+          .evaluate(
+            (form) =>
+              Array.from(new FormData(form as HTMLFormElement).entries()) as [string, string][],
+          );
+        const makeForm = () => {
+          const data = new FormData();
+          for (const [name, value] of fields) data.append(name, value);
+          return data;
+        };
+        const directFields = await page
+          .locator("#direct-form")
+          .evaluate(
+            (form) =>
+              Array.from(new FormData(form as HTMLFormElement).entries()) as [string, string][],
+          );
+        const directMetadata = directFields.filter(([name]) => name.startsWith("$ACTION_"));
+        expect(directMetadata).toHaveLength(1);
+        expect(directMetadata[0]).toEqual([expect.stringMatching(/^\$ACTION_ID_.+#.+$/), ""]);
+        const makeDirectForm = () => {
+          const data = new FormData();
+          for (const [name, value] of directFields) data.append(name, value);
+          return data;
+        };
+        const directOrigin = await fetch(url, {
+          method: "POST",
+          body: makeDirectForm(),
+          headers: { origin: "https://example.invalid" },
+        });
+        expect(directOrigin.status).toBe(403);
+        const duplicateDirect = makeDirectForm();
+        duplicateDirect.append(directMetadata[0]![0], "");
+        const mixedDirect = makeDirectForm();
+        mixedDirect.set("$ACTION_KEY", "p/");
+        const oversizedDirect = makeDirectForm();
+        oversizedDirect.set("extra", "x".repeat(128 * 1024));
+        const unknownDirect = new FormData();
+        unknownDirect.set("$ACTION_ID_forge:unknown#missing", "");
+        for (const [data, status] of [
+          [duplicateDirect, 400],
+          [mixedDirect, 400],
+          [oversizedDirect, 413],
+          [unknownDirect, 404],
+        ] as const) {
+          const response = await fetch(url, {
+            method: "POST",
+            body: data,
+            headers: { origin: new URL(url).origin },
+          });
+          expect(response.status).toBe(status);
+        }
+        const terminal = await fetch(url, {
+          method: "POST",
+          body: makeForm(),
+          headers: { origin: new URL(url).origin, "x-terminal": "yes" },
+        });
+        expect(terminal.status).toBe(202);
+        expect(await terminal.text()).toBe("terminal");
+        const crossOrigin = await fetch(url, {
+          method: "POST",
+          body: makeForm(),
+          headers: { origin: "https://example.invalid" },
+        });
+        expect(crossOrigin.status).toBe(403);
+        const reserved = new FormData();
+        reserved.set("$ACTION_KEY", "p/");
+        reserved.set("upload", new File(["ordinary"], "small.txt"));
+        const reservedResponse = await fetch(url, {
+          method: "POST",
+          body: reserved,
+          headers: { "x-upload": "yes" },
+        });
+        expect(await reservedResponse.json()).toEqual({
+          name: "small.txt",
+          contents: "ordinary",
+          key: "p/",
+        });
+        const lateReserved = new FormData();
+        lateReserved.set("upload", new File(["x".repeat(128 * 1024)], "large.txt"));
+        lateReserved.set("$ACTION_KEY", "p/");
+        const lateResponse = await fetch(url, {
+          method: "POST",
+          body: lateReserved,
+          headers: { origin: new URL(url).origin, "x-upload": "yes" },
+        });
+        expect(await lateResponse.json()).toEqual({
+          name: "large.txt",
+          contents: "x".repeat(128 * 1024),
+          key: "p/",
+        });
+        const upload = new FormData();
+        upload.set(
+          "upload",
+          new File(["x".repeat(128 * 1024)], "hello.txt", { type: "text/plain" }),
+        );
+        const passthrough = await fetch(url, {
+          method: "POST",
+          body: upload,
+          headers: { "x-upload": "yes" },
+        });
+        expect(await passthrough.json()).toEqual({
+          name: "hello.txt",
+          contents: "x".repeat(128 * 1024),
+        });
+        const consumed = new FormData();
+        consumed.set("message", "ordinary");
+        const continued = await fetch(url, {
+          method: "POST",
+          body: consumed,
+          headers: { accept: "text/html", "x-consumed": "yes" },
+        });
+        expect(continued.status).toBe(200);
+        expect(continued.headers.get("x-handler-context")).toBe("forwarded");
+        const submitted = page.waitForResponse(
+          (response) => response.request().method() === "POST",
+        );
+        await page.locator("#state-form button").click();
+        const nativeResponse = await submitted;
+        expect(nativeResponse.status()).toBe(200);
+        expect(nativeResponse.headers()["cache-control"]).toContain("no-store");
+        expect(nativeResponse.headers()["x-handler-context"]).toBe("forwarded");
+        expect(await page.locator("#state").textContent()).toBe("1");
+
+        const hydrationPage = await context.newPage();
+        hydrationPage.setDefaultTimeout(8_000);
+        const hydrationDevtools = await context.newCDPSession(hydrationPage);
+        await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+        await hydrationPage.goto(url);
+        await hydrationPage.route("**/*", async (route) => {
+          if (route.request().method() === "POST") {
+            await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+          }
+          await route.continue();
+        });
+        const hydrationResponse = hydrationPage.waitForResponse(
+          (response) => response.request().method() === "POST",
+        );
+        await hydrationPage.locator("#state-form button").click();
+        expect((await hydrationResponse).status()).toBe(200);
+        await hydrationPage.locator('button[data-hydrated="true"]').waitFor();
+        expect(await hydrationPage.locator("#state").textContent()).toBe("2");
+        const enhanced = hydrationPage.waitForResponse(
+          (response) => response.request().method() === "POST",
+        );
+        await hydrationPage.locator("#state-form button").click();
+        const enhancedResponse = await enhanced;
+        expect({
+          status: enhancedResponse.status(),
+          body: enhancedResponse.request().postData(),
+        }).toMatchObject({ status: 200 });
+        await hydrationPage.waitForFunction(
+          () => document.querySelector("#state")?.textContent === "3",
+        );
+        const direct = page.waitForResponse((response) => response.request().method() === "POST");
+        await page.locator("#direct-form button").click();
+        const directResponse = await direct;
+        expect(directResponse.status()).toBe(200);
+        expect(directResponse.headers()["cache-control"]).toContain("no-store");
+        const afterDirect = hydrationPage.waitForResponse(
+          (response) => response.request().method() === "POST",
+        );
+        await hydrationPage.locator("#state-form button").click();
+        expect((await afterDirect).status()).toBe(200);
+        await hydrationPage.waitForFunction(
+          () => document.querySelector("#state")?.textContent === "5",
+        );
+        await context.close();
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      child?.kill();
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
