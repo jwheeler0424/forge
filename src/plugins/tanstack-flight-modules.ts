@@ -1079,7 +1079,7 @@ function compatibleModel(model, captures) {
     if (typeof value === "string") {
       return !value.startsWith("$") || value.startsWith("$$") || completed.has(value) ||
         ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) ||
-        (value.startsWith("$n") && value.length <= 302 && /^-?(?:0|[1-9][0-9]*)$/.test(value.slice(2)));
+        (value.startsWith("$n") && value.length <= 302 && /^(?:0|-?[1-9][0-9]*)$/.test(value.slice(2)));
     }
     if (scalar(value)) return true;
     if (!value || typeof value !== "object" || depth > 260) return false;
@@ -1093,7 +1093,7 @@ function compatibleModel(model, captures) {
   return model.every((value, index) => index < captures
     ? visit(value, "$0:" + index, 0)
     : scalar(value) && (typeof value !== "string" || !value.startsWith("$") || value.startsWith("$$") ||
-      ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) || /^\\$n-?(?:0|[1-9][0-9]{0,299})$/.test(value)));
+      ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) || /^\\$n(?:0|-?[1-9][0-9]{0,299})$/.test(value)));
 }
 let sealed = false;
 let ownedNamespaces;
@@ -1563,11 +1563,7 @@ export async function dispatchFlightServerFunction(request) {
     let encoded;
     if (projectedForm) {
       try { encoded = await encodeFlightFormState(result); }
-      catch {
-        if (!(result === null || ["undefined", "string", "number", "boolean", "bigint"].includes(typeof result) ||
-          (result instanceof FormData && Object.getPrototypeOf(result) === FormData.prototype && Reflect.ownKeys(result).length === 0 &&
-            [...FormData.prototype.values.call(result)].every(value => typeof value === "string")))) throw new Error("Unsupported Flight form result");
-      }
+      catch {}
     }
     const stream = renderToReadableStream(encoded === undefined ? result : encoded, { signal: request.signal, onError: () => {} });
     return new Response(stream, { headers: { "content-type": "text/x-component", "cache-control": "no-store",

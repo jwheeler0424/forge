@@ -80,12 +80,13 @@ test("generated client returns ordinary File-containing FormData after one mutat
         const fields = new FormData(); fields.set("field", "value");
         const result = await ordinary({ label: "ordinary" }, fields);
         const file = result.get("upload");
-        return { form: result instanceof FormData, name: file.name, type: file.type, contents: await file.text() };
+        return { form: result instanceof FormData, name: file.name, type: file.type, modified: file.lastModified, contents: await file.text() };
       } catch (error) { return { error: error.message }; }
     };`;
   const build = await Bun.build({
     entrypoints: ["ordinary-file-entry"],
     target: "browser",
+    define: { "process.env.NODE_ENV": '"development"' },
     plugins: [
       {
         name: "ordinary-file-entry",
@@ -149,10 +150,12 @@ test("generated client returns ordinary File-containing FormData after one mutat
     expect(status).toBe(200);
     expect(result).toEqual({
       form: true,
-      name: "result.txt",
+      name: "blob",
       type: "text/plain",
+      modified: expect.any(Number),
       contents: "file contents",
     });
+    expect(result.modified).not.toBe(123);
   } finally {
     await browser?.close();
     child.kill();
@@ -460,7 +463,7 @@ test("rejects oversized marked captured forms before mutation on both routes", a
   });
 });
 
-test("marked results fail closed on unsupported File state without breaking text FormData", async () => {
+test("marked results use ordinary Flight for unsupported state without claiming projection", async () => {
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
     "rsc",
     "forge-start:flight-functions",
@@ -502,8 +505,8 @@ test("marked results fail closed on unsupported File state without breaking text
   );
   expect(result.calls).toBe(4);
   expect(result.results.map((entry: unknown[]) => entry.slice(0, 2))).toEqual([
-    [500, null],
-    [500, null],
+    [200, null],
+    [200, null],
     [500, null],
     [200, null],
   ]);
@@ -587,9 +590,9 @@ test("mapped projections use the configured target and retain origin checks", as
     registerFlightServerFunction("other", async () => { calls.other++; return "wrong"; });
     sealFlightServerFunctions();
     const statuses = [];
-    for (const kind of ["valid", "origin", "duplicate"]) {
+    for (const kind of ["valid", "origin", "duplicate", "negative-zero-bigint"]) {
       const body = new FormData();
-      body.set("0", '[{"value":1},"$K1"]');
+      body.set("0", kind === "negative-zero-bigint" ? '["$n-0","$K1"]' : '[{"value":1},"$K1"]');
       body.append("$ACTION_FORGE_PROJECTION", "1");
       if (kind === "duplicate") body.append("$ACTION_FORGE_PROJECTION", "1");
       const response = await dispatchNativeForm(new Request("https://example.test/form", {
@@ -598,10 +601,15 @@ test("mapped projections use the configured target and retain origin checks", as
       statuses.push(response.status);
       await response.text();
     }
+    const scalarResponse = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:action#submit" }, body: '["$n-0"]',
+    }));
+    statuses.push(scalarResponse.status);
+    await scalarResponse.text();
     console.log(JSON.stringify({ statuses, calls }));`,
     true,
   );
-  expect(result).toEqual({ statuses: [200, 403, 400], calls: { submit: 1, other: 0 } });
+  expect(result).toEqual({ statuses: [200, 403, 400, 400, 400], calls: { submit: 1, other: 0 } });
 });
 
 test("does not interpret ordinary user objects as projected values", async () => {

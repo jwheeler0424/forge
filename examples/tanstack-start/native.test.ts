@@ -86,7 +86,10 @@ test("Forge CLI crawls configured Start paths with bounded redirects and an opt-
           killSignal: "SIGKILL",
         },
       );
-      const [exitCode, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+      const [exitCode, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stderr).text(),
+      ]);
       return { exitCode, stderr };
     };
     const publicDir = join(root, "dist/public");
@@ -175,7 +178,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
         },
       );
     const child = run("build", AbortSignal.timeout(6000));
-    const [exitCode, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+    const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
     expect(exitCode, stderr).toBe(0);
 
     const publicDir = join(root, "dist/public");
@@ -193,7 +196,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
     const repeated = run("build", AbortSignal.timeout(6000));
     const [repeatedExit, repeatedError] = await Promise.all([
       repeated.exited,
-      repeated.stderr.text(),
+      new Response(repeated.stderr).text(),
     ]);
     expect(repeatedExit).toBe(1);
     expect(repeatedError).toContain("Start prerender output already exists");
@@ -207,7 +210,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
       if (typeof server.stdout === "number" || !server.stdout)
         throw new Error("Expected Start stdout");
       const reader = server.stdout.getReader();
-      const stderr = server.stderr.text();
+      const stderr = new Response(server.stderr).text();
       try {
         let output = "";
         let url: string | undefined;

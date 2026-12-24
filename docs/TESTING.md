@@ -72,6 +72,21 @@ An example qualifies only when a real app exercises the supported framework vers
 
 Start with Router and Start before promoting the remaining frameworks. The [Router app](../examples/tanstack-router/README.md) has an explicit `bun run test:conformance` command for browser bundle output and real Router memory-history scenarios. Missing dependencies fail the command rather than silently skipping coverage. It is not a browser E2E suite. Start remains a contract fixture until a real app can pass the required gates.
 
+### Selected Linux Gates
+
+On Linux x86_64, the Start compiler tests passed with Rust 1.98.1 (103 passed). The following selected Bun 1.5.0 tests passed; run the first three commands from their respective example directories and the last from the repository root:
+
+```bash
+bun test --no-env-file ./conformance.spec.ts -t '^(?!renders and typechecks a Vue SFC companion)'
+bun test --no-env-file ./runtime.test.ts -t '^(Forge rejects .* Vue SFC scripts|Forge supplies the Vue Start default entries|Forge CLI builds and starts the Vue fixture|builds and renders with the official Vue Start production server)'
+bun test --no-env-file ./runtime.test.ts -t '^(compiles Solid JSX separately|builds and renders with the official Solid Start production server|Forge links Solid file routes|Forge CLI builds and starts Solid Start)'
+bun test --no-env-file ./tests/tanstack-native.test.ts ./tests/tanstack-rust-transport.test.ts
+```
+
+The commands cover Router non-browser (5), Vue Start (7), Solid Start non-browser (4), and TanStack native/transport (32). These are selected gates, not unrestricted framework qualification or complete suite results.
+
+The earlier isolated [packed-package smoke](../tests/release-e2e.test.ts) passed on Linux and Windows for TanStack Router and Start build-and-serve paths. Linux Chrome and complete framework suites remain unverified; these results do not establish full parity.
+
 ## RSC Testing
 
 Test:

@@ -1264,30 +1264,39 @@ test.each(["ssr", "dynamic"])(
   "shared browser stylesheet loader recovers after %s failure",
   async (mode) => {
     let requests = 0;
+    let releaseSsrFailure = () => {};
+    const ssrFailureReleased = new Promise<void>((resolve) => {
+      releaseSsrFailure = resolve;
+    });
     const server = Bun.serve({
       port: 0,
-      fetch(request) {
+      async fetch(request) {
         switch (new URL(request.url).pathname) {
+          case "/release-ssr-failure":
+            releaseSsrFailure();
+            return new Response(null, { status: 204 });
           case "/styles.js":
             return new Response(`${browserStylesheetLoader}\nexport { forgeLoadStylesheet };`, {
               headers: { "content-type": "text/javascript" },
             });
           case "/route.css":
-            return ++requests === 1
-              ? new Response("missing", {
-                  status: 404,
-                  headers: {
-                    "cache-control": "no-store",
-                    "content-type": "text/plain",
-                    "x-content-type-options": "nosniff",
-                  },
-                })
-              : new Response(".cascade-proof { color: red }", {
-                  headers: { "cache-control": "no-store", "content-type": "text/css" },
-                });
+            if (++requests === 1) {
+              if (mode === "ssr") await ssrFailureReleased;
+              return new Response("missing", {
+                status: 404,
+                headers: {
+                  "cache-control": "no-store",
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                },
+              });
+            }
+            return new Response(".cascade-proof { color: red }", {
+              headers: { "cache-control": "no-store", "content-type": "text/css" },
+            });
           default:
             return new Response(
-              `${mode === "ssr" ? '<link rel="stylesheet" href="/route.css">' : ""}<p class="cascade-proof">Current</p>`,
+              `${mode === "ssr" ? '<script>window.__forgeSsrStylesheetFailure = new Promise(resolve => document.addEventListener("error", event => { if (event.target.id === "ssr-style") resolve(); }, true)); addEventListener("DOMContentLoaded", () => fetch("/release-ssr-failure"), { once: true });</script><link id="ssr-style" rel="stylesheet" href="/route.css">' : ""}<p class="cascade-proof">Current</p>`,
               { headers: { "content-type": "text/html" } },
             );
         }
@@ -1297,9 +1306,8 @@ test.each(["ssr", "dynamic"])(
       await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       if (mode === "ssr") {
-        await chrome.evaluate(
-          "new Promise(resolve => document.readyState === 'complete' ? resolve() : addEventListener('load', resolve, { once: true }))",
-        );
+        await chrome.evaluate("window.__forgeSsrStylesheetFailure");
+        expect(requests).toBe(1);
         expect(await chrome.evaluate("document.querySelector('link').sheet !== null")).toBe(true);
       } else {
         const failure = await chrome.evaluate(

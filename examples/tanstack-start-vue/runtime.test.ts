@@ -118,7 +118,7 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
     const { default: server } = await import(pathToFileURL(result.serverEntry).href);
     const response = await server.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
-    const html = await response.text();
+    const html: string = await response.text();
     expect(html).toContain('data-target="vue-ssr:server-only:blocked"');
     const scope = html.match(/<button[^>]+\b(data-v-[\da-f]+)\b/)?.[1];
     expect(scope).toBeDefined();
@@ -128,7 +128,7 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
     const stylesheets = Array.from(
       html.matchAll(/<link\b[^>]*\bhref="([^"\s]+\.css)"/g),
       (match) => match[1],
-    );
+    ).filter((url): url is string => url !== undefined);
     expect(stylesheets.length).toBeGreaterThan(0);
     const css = (
       await Promise.all(
