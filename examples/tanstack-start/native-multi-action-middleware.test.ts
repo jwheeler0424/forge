@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
 test("runs shared nested middleware in each Rust-compiled action's order during React SSR", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-multi-middleware-"));
@@ -161,6 +163,224 @@ test("rejects getter-based mixed middleware predicates before executing applicat
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
       else Reflect.deleteProperty(globalThis, name);
     });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("compares upstream shared selector initialization with Forge's rejection", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-upstream-selector-"));
+  const names = ["__forgeUpstreamFirst", "__forgeUpstreamSecond"] as const;
+  const descriptors = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  const reads: string[] = [];
+  const source = `
+    import { createServerFn, createMiddleware } from "@tanstack/react-start";
+    const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+    const server = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { secret: "private-upstream" } }));
+    const choice = globalThis.__forgeUpstreamFirst && globalThis.__forgeUpstreamSecond;
+    const group = createMiddleware({ type: "function" }).middleware(choice ? [client, server] : [server]);
+    export const first = createServerFn().middleware([group]).handler(() => "private-first");
+    export const second = createServerFn().middleware([group]).handler(() => "private-second");
+  `;
+  try {
+    for (const name of names) {
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get() {
+          reads.push(name);
+          return true;
+        },
+      });
+    }
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const exampleRequire = createRequire(join(import.meta.dir, "package.json"));
+    const runtimeManifestPath = exampleRequire.resolve("@tanstack/react-start/package.json");
+    const runtimeManifest = await Bun.file(runtimeManifestPath).json();
+    expect(runtimeManifest.version).toBe("1.170.1");
+    expect(runtimeManifest.dependencies["@tanstack/start-plugin-core"]).toBe("1.173.1");
+    const runtimeRequire = createRequire(runtimeManifestPath);
+    const compilerManifestPath = runtimeRequire.resolve("@tanstack/start-plugin-core/package.json");
+    const compilerManifest = await Bun.file(compilerManifestPath).json();
+    expect(compilerManifest.version).toBe(
+      runtimeManifest.dependencies["@tanstack/start-plugin-core"],
+    );
+    const compilerDir = join(
+      dirname(compilerManifestPath),
+      dirname(compilerManifest.exports["."].import.default),
+      "start-compiler",
+    );
+    const { StartCompiler, getLookupKindsForEnv } = await import(
+      pathToFileURL(join(compilerDir, "compiler.js")).href
+    );
+    const { getLookupConfigurationsForEnv } = await import(
+      pathToFileURL(join(compilerDir, "config.js")).href
+    );
+    const id = join(root, "actions.ts").replaceAll("\\", "/");
+    const compile = async (env: "client" | "server", split: boolean) => {
+      const compiler = new StartCompiler({
+        env,
+        envName: env === "client" ? "client" : "ssr",
+        root: root.replaceAll("\\", "/"),
+        lookupConfigurations: getLookupConfigurationsForEnv(env, "react"),
+        lookupKinds: getLookupKindsForEnv(env),
+        loadModule: async () => {},
+        resolveId: async () => null,
+        framework: "react",
+        providerEnvName: "server",
+        mode: "build",
+        getKnownServerFns: () => ({}),
+      });
+      const result = await compiler.compile({
+        code: source,
+        id: split ? `${id}?tss-serverfn-split` : id,
+      });
+      expect(result).not.toBeNull();
+      return result.code as string;
+    };
+    const client = await compile("client", false);
+    const ssr = await compile("server", false);
+    const provider = await compile("server", true);
+    expect(client).not.toMatch(/private-(upstream|first|second)/);
+    expect(provider).toContain("private-upstream");
+    expect(provider).toContain("first_createServerFn_handler");
+    expect(provider).toContain("second_createServerFn_handler");
+    expect(reads).toEqual([]);
+    const groups: object[] = [];
+    for (const [name, code] of [
+      ["ssr", ssr],
+      ["provider", provider],
+      ["client", client],
+    ]) {
+      const file = join(root, `${name}.mjs`);
+      await Bun.write(file, `${code}\nexport { group, client, server };`);
+      const loaded = await import(pathToFileURL(file).href);
+      expect(reads.splice(0)).toEqual([...names]);
+      expect(loaded.group.options.middleware[0]).toBe(loaded.client);
+      expect(loaded.group.options.middleware[1]).toBe(loaded.server);
+      if (name === "provider") {
+        expect(typeof loaded.first_createServerFn_handler).toBe("function");
+        expect(typeof loaded.second_createServerFn_handler).toBe("function");
+      } else {
+        const calls: string[] = [];
+        loaded.client.options.client = async () => {
+          calls.push("client");
+          return { result: "shared middleware" };
+        };
+        const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+        await storage.run({ startOptions: {} }, async () => {
+          expect(await loaded.first()).toBe("shared middleware");
+          expect(await loaded.second()).toBe("shared middleware");
+        });
+        expect(calls).toEqual(["client", "client"]);
+      }
+      expect(reads).toEqual([]);
+      groups.push(loaded.group);
+    }
+    expect(new Set(groups).size).toBe(3);
+    Object.defineProperty(globalThis, names[0], {
+      configurable: true,
+      get() {
+        reads.push(names[0]);
+        throw new Error("upstream selector failure");
+      },
+    });
+    const throwingFile = join(root, "throwing.mjs");
+    await Bun.write(throwingFile, provider);
+    await expect(import(pathToFileURL(throwingFile).href)).rejects.toThrow(
+      "upstream selector failure",
+    );
+    expect(reads.splice(0)).toEqual([names[0]]);
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    await expect(lowerRustStartFunctions(rustCompiler, "src/actions.ts", source)).rejects.toThrow(
+      "Unstable middleware predicate would be evaluated more than once",
+    );
+    expect(reads).toEqual([]);
+  } finally {
+    names.forEach((name, index) => {
+      const descriptor = descriptors[index];
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("rejects shared throwing middleware selectors before executing them", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-selector-"));
+  const sentinel = join(root, "executed");
+  const name = "__forgeSharedThrowingSelector";
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+  let reads = 0;
+  try {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        reads++;
+        throw new Error("selector must not run during compilation");
+      },
+    });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(join(root, "src/router.ts"), "export const getRouter = () => null;");
+    await Bun.write(join(root, "src/routes/__root.tsx"), "export const Route = null;");
+    await Bun.write(join(root, "src/routes/index.tsx"), "export const Route = null;");
+    await Bun.write(
+      join(root, "src/sentinel.server.ts"),
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(sentinel)}, "executed"); export function marker() { return true; }`,
+    );
+    const source = `
+      import { createServerFn, createMiddleware } from "@tanstack/react-start";
+      import { marker } from "./sentinel.server";
+      const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+      const server = createMiddleware({ type: "function" }).server(({ next }) => next());
+      const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeSharedThrowingSelector ? [client, server] : [server]);
+      export const first = createServerFn().middleware([group]).handler(() => marker() ? "private-first" : "private-other");
+      export const second = createServerFn().middleware([group]).handler(() => "private-second");
+    `;
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      source
+        .replace('import { marker } from "./sentinel.server";', "")
+        .replace('marker() ? "private-first" : "private-other"', '"private-first"'),
+    );
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    await lowerRustStartFunctions(
+      rustCompiler,
+      "src/actions.ts",
+      source.replace("globalThis.__forgeSharedThrowingSelector ?", "true ?"),
+    );
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+    await expect(lowerRustStartFunctions(rustCompiler, "src/actions.ts", source)).rejects.toThrow(
+      "Forge Rust compiler could not lower src/actions.ts (exit 5): Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks",
+    );
+    await expect(
+      buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      }),
+    ).rejects.toThrow(
+      "Forge Rust compiler could not lower src/actions.ts (exit 5): Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks",
+    );
+    expect(reads).toBe(0);
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+    const probe = join(root, "src/probe.ts");
+    await Bun.write(probe, source);
+    await expect(import(pathToFileURL(probe).href)).rejects.toThrow(
+      "selector must not run during compilation",
+    );
+    expect(await Bun.file(sentinel).text()).toBe("executed");
+    expect(reads).toBe(1);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);

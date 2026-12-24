@@ -2253,6 +2253,33 @@ export const Route = createFileRoute("/")({
   }
 });
 
+test("honors explicit pending groups and rejects unsafe default groups", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const transform = importedRouteComponent(import.meta.dir, { local: true });
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { return null; }
+function PendingView() { return null; }
+function ErrorView() { return null; }
+export const Route = createFileRoute("/")({ component: View, pendingComponent: PendingView, errorComponent: ErrorView });`;
+  expect(
+    transform(file, "/", source.replace("errorComponent: ErrorView", "errorComponent: () => null")),
+  ).toBeUndefined();
+  const explicit = source.replace(
+    "component: View, pendingComponent: PendingView, errorComponent: ErrorView",
+    'codeSplitGroupings: [["pendingComponent", "component"]], component: View, pendingComponent: PendingView, errorComponent: ErrorView',
+  );
+  const result = transform(file, "/", explicit);
+  expect(result?.groups.map(({ names }) => names)).toEqual([["component", "pendingComponent"]]);
+  expect(result!.contents).toContain("function ErrorView()");
+  expect(
+    transform(
+      file,
+      "/",
+      source.replace("component: View,", "codeSplitGroupings: [], component: View,"),
+    ),
+  ).toBeUndefined();
+});
+
 test.each([false, true])(
   "builds explicit split groups with route CSS (multiple: %s)",
   async (multiple) => {
@@ -2855,7 +2882,7 @@ export const Route = createFileRoute("/")({
   });
 });
 
-test("groups local route boundary components into one virtual entry", async () => {
+test("uses upstream default groups while keeping pending eager and shared identity intact", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-boundaries-"));
   try {
     const file = join(root, "route.tsx");
@@ -2874,22 +2901,21 @@ export const Route = createFileRoute("/")({
   notFoundComponent: NotFoundView,
 });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-    expect(result?.virtualContents).toBeDefined();
-    for (const name of ["View", "ErrorView", "PendingView", "NotFoundView"]) {
-      expect(result!.contents).not.toContain(`function ${name}()`);
-      expect(result!.virtualContents).toContain(`function ${name}()`);
-    }
+    expect(result?.groups.map(({ names }) => names)).toEqual([
+      ["component"],
+      ["errorComponent"],
+      ["notFoundComponent"],
+    ]);
+    expect(result!.contents).toContain("function PendingView()");
     await Bun.write(file, result!.contents);
-    await Bun.write(result!.target, result!.virtualContents!);
+    for (const group of result!.groups) await Bun.write(group.target, group.virtualContents);
     const route = await import(pathToFileURL(file).href);
-    const entry = await import(pathToFileURL(result!.target).href);
     const shared = route.Route.options.loader();
-    for (const property of [
-      "component",
-      "errorComponent",
-      "pendingComponent",
-      "notFoundComponent",
-    ]) {
+    expect(route.Route.options.pendingComponent()).toBe(shared);
+    expect(route.Route.options.pendingComponent.preload).toBeUndefined();
+    for (const group of result!.groups) {
+      const property = group.names[0]!;
+      const entry = await import(pathToFileURL(group.target).href);
       await route.Route.options[property].preload();
       expect(entry[property]()).toBe(shared);
     }
@@ -2958,7 +2984,7 @@ export const Route = createFileRoute("/")({ errorComponent: ErrorView });`;
   }
 });
 
-test("builds and renders grouped route boundaries with route CSS", async () => {
+test("styles default-group pending at first visibility while route CSS is delayed", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-boundaries-build-"));
   try {
     await cp(join(import.meta.dir, "src"), join(root, "src"), {
@@ -2972,7 +2998,7 @@ test("builds and renders grouped route boundaries with route CSS", async () => {
         .replace("createRootRoute,", "createRootRoute, Link,")
         .replace(
           "<body>",
-          '<body><Ready /><Link to="/cases/$case" params={{case: "error"}} preload={false}>Error</Link><Link to="/cases/$case" params={{case: "missing"}} preload={false}>Missing</Link><Link to="/cases/$case" params={{case: "pending"}} preload={false}>Pending</Link>',
+          '<body><Ready /><span id="boundary-probe" className="boundary">Probe</span><Link to="/" preload={false}>Home</Link><Link to="/cases/$case" params={{case: "error"}} preload={false}>Error</Link><Link to="/cases/$case" params={{case: "missing"}} preload={false}>Missing</Link><Link to="/cases/$case" params={{case: "pending"}} preload={false}>Pending</Link>',
         )}
 function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
     );
@@ -3016,34 +3042,56 @@ export const Route = createFileRoute("/cases/$case")({
           text: await Bun.file(join(assetDir, name)).text(),
         })),
     );
-    const entry = assets.find(
-      ({ text }) => text.includes("boundary-main") && text.includes("boundary-error"),
-    )!;
+    const entry = assets.find(({ text }) => text.includes("boundary-main"))!;
+    const errorEntry = assets.find(({ text }) => text.includes("boundary-error"))!;
+    const missingEntry = assets.find(({ text }) => text.includes("boundary-missing"))!;
+    const pendingEntry = assets.find(({ text }) => text.includes("boundary-pending"))!;
     const style = assets.find(({ text }) => text.includes(".boundary"))!;
     expect(entry).toBeDefined();
-    expect(entry.text).toContain("boundary-pending");
-    expect(entry.text).toContain("boundary-missing");
+    expect(errorEntry).toBeDefined();
+    expect(missingEntry).toBeDefined();
+    expect(pendingEntry).toBeDefined();
+    expect(new Set([entry.url, errorEntry.url, missingEntry.url, pendingEntry.url]).size).toBe(4);
     expect(style).toBeDefined();
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const requests: string[] = [];
+    const releaseStyle = Promise.withResolvers<void>();
+    let delayStyle = false;
     const server = Bun.serve({
       port: 0,
-      fetch(request) {
-        requests.push(new URL(request.url).pathname);
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        requests.push(path);
+        if (delayStyle && path === style.url) await releaseStyle.promise;
         return handler.fetch(request);
       },
     });
     try {
       const origin = `http://localhost:${server.port}`;
       const home = await (await fetch(origin)).text();
+      const main = await (await fetch(`${origin}/cases/ok`)).text();
       const error = await (await fetch(`${origin}/cases/error`)).text();
       const missing = await (await fetch(`${origin}/cases/missing`)).text();
       expect(home).not.toContain(entry.url);
-      expect(home).not.toContain(style.url);
-      for (const html of [error, missing]) {
-        expect(html).toContain(`rel="modulepreload" href="${entry.url}"`);
+      expect(home).not.toContain(errorEntry.url);
+      expect(home).not.toContain(missingEntry.url);
+      expect(home).toContain(pendingEntry.url);
+      expect(home).not.toContain(`rel="stylesheet" href="${style.url}"`);
+      const eagerStyle = assets.find(
+        (asset) =>
+          asset.url.endsWith(".css") &&
+          asset.text.includes(".boundary") &&
+          home.includes(`rel="stylesheet" href="${asset.url}"`),
+      );
+      expect(eagerStyle).toBeDefined();
+      expect(eagerStyle!.url).not.toBe(style.url);
+      for (const html of [main, error, missing]) {
+        for (const asset of [entry, errorEntry, missingEntry]) {
+          expect(html).toContain(`rel="modulepreload" href="${asset.url}"`);
+        }
         expect(html).toContain(`rel="stylesheet" href="${style.url}"`);
       }
+      expect(main).toContain("boundary-main:<!-- -->1");
       expect(error).toContain("boundary-error:");
       expect(missing).toContain("boundary-missing:");
       requests.length = 0;
@@ -3059,31 +3107,60 @@ export const Route = createFileRoute("/cases/$case")({
       })`);
       await waitFor("document.body.dataset.ready === 'true'");
       expect(requests).not.toContain(entry.url);
+      expect(requests).toContain(pendingEntry.url);
       expect(requests).not.toContain(style.url);
+      const initialColor = await chrome.evaluate(
+        "getComputedStyle(document.querySelector('#boundary-probe')).color",
+      );
+      expect(requests).toContain(eagerStyle!.url);
+      expect(initialColor).toBe("rgb(17, 83, 149)");
+      await chrome.evaluate(`(() => {
+        const observer = new MutationObserver(() => {
+          const element = [...document.querySelectorAll('.boundary')].find(item => item.textContent === 'boundary-pending:1');
+          if (element) {
+            globalThis.__firstPendingColor = getComputedStyle(element).color;
+            observer.disconnect();
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      })()`);
+      delayStyle = true;
       const timeOrigin = await chrome.evaluate("performance.timeOrigin");
       await chrome.click('a[href="/cases/pending"]');
       await waitFor(
-        `(() => { const element = document.querySelector('.boundary'); return element?.textContent === 'boundary-pending:1' && getComputedStyle(element).color === 'rgb(17, 83, 149)' && typeof globalThis.__releaseBoundaryPending === 'function'; })()`,
+        "typeof globalThis.__firstPendingColor === 'string' && typeof globalThis.__releaseBoundaryPending === 'function'",
       );
       expect(requests).toContain(entry.url);
       expect(requests).toContain(style.url);
+      expect(await chrome.evaluate("globalThis.__firstPendingColor")).toBe("rgb(17, 83, 149)");
+      releaseStyle.resolve();
       await chrome.evaluate("globalThis.__releaseBoundaryPending()");
       await waitFor(
-        `(() => { const element = document.querySelector('.boundary'); return element?.textContent === 'boundary-main:1' && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
+        `(() => { const element = [...document.querySelectorAll('.boundary')].find(item => item.textContent === 'boundary-main:1'); return element && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
       );
+      expect(
+        await chrome.evaluate(
+          `[...document.querySelectorAll('link[rel=stylesheet]')].some(link => new URL(link.href).pathname === ${JSON.stringify(style.url)} && link.media !== 'not all')`,
+        ),
+      ).toBe(true);
       for (const [path, text] of [
         ["error", "boundary-error:1:boundary-loader-error"],
         ["missing", "boundary-missing:1"],
       ]) {
         await chrome.click(`a[href="/cases/${path}"]`);
         await waitFor(
-          `(() => { const element = document.querySelector('.boundary'); return element?.textContent === ${JSON.stringify(text)} && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
+          `(() => { const element = [...document.querySelectorAll('.boundary')].find(item => item.textContent === ${JSON.stringify(text)}); return element && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
         );
       }
+      await chrome.click('a[href="/"]');
+      await waitFor(
+        `(() => { const links = [...document.querySelectorAll('link[rel=stylesheet]')].filter(link => new URL(link.href).pathname === ${JSON.stringify(style.url)}); return !document.querySelector('h1.boundary') && getComputedStyle(document.querySelector('#boundary-probe')).color === ${JSON.stringify(initialColor)} && links.length > 0 && links.every(link => link.media === 'not all'); })()`,
+      );
       expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
       expect(requests).toContain(entry.url);
       expect(requests).toContain(style.url);
     } finally {
+      releaseStyle.resolve();
       server.stop(true);
     }
   } finally {

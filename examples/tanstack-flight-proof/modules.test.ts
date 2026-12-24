@@ -1739,6 +1739,45 @@ test("lowers a default arrow without colliding with escaped identifiers", () => 
   expect(new Bun.Transpiler({ loader: "ts" }).scan(lowered!.contents).exports).toEqual(["default"]);
 });
 
+async function withIsolatedParcelRealm<T>(run: () => Promise<T>): Promise<T> {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", {
+    value: undefined,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    return await run();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+}
+
+test("isolates and restores a pre-existing Parcel loader", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  const loader = () => ({});
+  const descriptor = { value: loader, configurable: true, writable: false, enumerable: true };
+  Object.defineProperty(globalThis, "parcelRequire", descriptor);
+  try {
+    await withIsolatedParcelRealm(async () => {
+      expect(Reflect.get(globalThis, "parcelRequire")).toBeUndefined();
+      Object.defineProperty(globalThis, "parcelRequire", { value: () => ({}), configurable: true });
+    });
+    expect(Object.getOwnPropertyDescriptor(globalThis, "parcelRequire")).toEqual(descriptor);
+    await expect(
+      withIsolatedParcelRealm(async () => {
+        expect(Reflect.get(globalThis, "parcelRequire")).toBeUndefined();
+        throw new Error("realm failure");
+      }),
+    ).rejects.toThrow("realm failure");
+    expect(Object.getOwnPropertyDescriptor(globalThis, "parcelRequire")).toEqual(descriptor);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
 test.each(["browser", "ssr"] as const)(
   "shares forwarded Flight action reference identity in %s bundles",
   async (graph) => {
@@ -1788,8 +1827,7 @@ test.each(["browser", "ssr"] as const)(
     expect(build.success).toBe(true);
     let references: Array<(value: string) => Promise<string>> = [];
     const generated = modules.source("rsc", "forge-start:flight-functions");
-    const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
-    try {
+    await withIsolatedParcelRealm(async () => {
       new Function(
         "report",
         "require",
@@ -1828,10 +1866,7 @@ test.each(["browser", "ssr"] as const)(
       expect(references[0]).toBe(references[2]);
       expect(references[0]).not.toBe(references[3]);
       if (graph === "browser") expect(await references[2]!("forwarded")).toBe("called forwarded");
-    } finally {
-      if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
-      else Reflect.deleteProperty(globalThis, "parcelRequire");
-    }
+    });
   },
 );
 

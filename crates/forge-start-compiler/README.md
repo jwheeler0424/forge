@@ -186,10 +186,10 @@ guard check; it is not the server bundle input. The server build retains the
 original route for Start to dispatch. Opaque options are rejected.
 
 Separately, Forge's opt-in ordinary React Start route splitting groups eligible
-`component`, `errorComponent`, `pendingComponent`, and `notFoundComponent`
-closures into one lazy entry per route by default, keeping the loader eager.
-Static `codeSplitGroupings` can create multiple entries and include eligible named
-loaders. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
+`component`, `errorComponent`, and `notFoundComponent` closures into separate
+lazy entries by default, keeping `pendingComponent` and the loader eager. Static
+`codeSplitGroupings` can include `pendingComponent` and eligible named loaders
+in explicit groups. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
 checks matched SSR entry preloads and stylesheets, styled browser navigation,
 and explicit loader/component build groups. Transform and runtime cases cover a
 separate loader group with local component closures, as well as a private

@@ -203,8 +203,13 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               )
             )
               return;
-            let names = ["component", "errorComponent", "pendingComponent", "notFoundComponent"];
-            let groupIndices = [0];
+            const allowedNames = [
+              "component",
+              "errorComponent",
+              "pendingComponent",
+              "notFoundComponent",
+            ];
+            let groups = [["component"], ["errorComponent"], ["notFoundComponent"]];
             const groupingProperties = options.properties?.filter(
               ({ key }) => (key?.name ?? key?.value) === "codeSplitGroupings",
             );
@@ -212,7 +217,7 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               if (groupingProperties.length !== 1) return;
               const grouping = groupingProperties[0];
               const value = typeof grouping?.value === "object" ? grouping.value : undefined;
-              const allowed = ["loader", ...names];
+              const allowed = ["loader", ...allowedNames];
               if (
                 grouping?.type !== "ObjectProperty" ||
                 value?.type !== "ArrayExpression" ||
@@ -226,20 +231,18 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 )
               )
                 return;
-              const groups = value.elements.map((group) =>
+              groups = value.elements.map((group) =>
                 group.elements!.map((item) => String(item.value)),
               );
               const flattened = groups.flat();
               if (new Set(flattened).size !== flattened.length) return;
-              groupIndices = groups.flatMap((group, index) =>
-                options.properties?.some(({ key }) =>
-                  group.includes(String(key?.name ?? key?.value)),
-                )
-                  ? [index]
-                  : [],
-              );
-              names = groups[groupIndex ?? groupIndices[0] ?? -1] ?? [];
             }
+            const groupIndices = groups.flatMap((group, index) =>
+              options.properties?.some(({ key }) => group.includes(String(key?.name ?? key?.value)))
+                ? [index]
+                : [],
+            );
+            const names = groups[groupIndex ?? groupIndices[0] ?? -1] ?? [];
             const properties =
               options.properties?.filter(({ key }) =>
                 names.includes(String(key?.name ?? key?.value)),

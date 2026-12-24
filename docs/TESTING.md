@@ -85,7 +85,21 @@ bun test --no-env-file ./tests/tanstack-native.test.ts ./tests/tanstack-rust-tra
 
 The commands cover Router non-browser (5), Vue Start (7), Solid Start non-browser (4), and TanStack native/transport (32). These are selected gates, not unrestricted framework qualification or complete suite results.
 
-The earlier isolated [packed-package smoke](../tests/release-e2e.test.ts) passed on Linux and Windows for TanStack Router and Start build-and-serve paths. Linux Chrome and complete framework suites remain unverified; these results do not establish full parity.
+The [Router browser conformance suite](../examples/tanstack-router/browser-conformance.spec.ts) also passed three tests with Chromium 156.0.8078.159 in an isolated Linux container. Selected Start browser tests passed for React (4), Vue (5), and Solid (4), using Bun 1.5.0 and Rust 1.98.1. The temporary test snapshots configured `/usr/bin/chromium` with `--no-sandbox`; these were not runs of the unmodified browser configuration.
+
+Subsequent unfiltered runs in an isolated Linux x86_64 `oven/bun:1.5.0` container with Rust 1.98.1 and Chromium 156 passed these suites (commands shown from the repository root):
+
+```bash
+bun test --no-env-file ./examples/tanstack-router-non-react/conformance.spec.ts
+bun test --no-env-file ./examples/tanstack-start-vue/runtime.test.ts
+bun test --no-env-file ./examples/tanstack-start-solid/runtime.test.ts
+bun test --no-env-file ./examples/tanstack-start/browser-conformance.spec.ts
+bun test --no-env-file ./examples/tanstack-start/browser-chunks.spec.ts
+```
+
+Respectively, these passed 10 tests / 108 assertions, 12 / 97, 8 / 71, 3 / 11, and 1 / 26. The read-only container used a writable tmpfs snapshot and a temporary Chromium `--no-sandbox` launcher. Dependencies were reused, not freshly installed; root Bun types were initially missing and were copied into the temporary snapshot. These are suite-specific results, not qualification of all Linux frameworks, runtime versions, or edge cases, and not full parity.
+
+The earlier isolated [packed-package smoke](../tests/release-e2e.test.ts) passed on Linux and Windows for TanStack Router and Start build-and-serve paths. Other Linux browser gates and complete framework suites remain unverified; these results do not establish full parity.
 
 ## RSC Testing
 
