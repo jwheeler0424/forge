@@ -1758,8 +1758,8 @@ fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_mo
         export const second = createServerFn().middleware([group]).handler(() => 2);
     ";
     let runtime = source
-        .replace("const client =", "import { value } from './benign';\nconst client =")
-        .replace("handler(() => 1)", "handler(() => value)");
+        .replace("const client =", "import { value } from './benign.server';\nconst client =")
+        .replace("handler(() => 1)", "handler(() => value())");
     let error = lower_many_server_functions_for_file(&runtime, Syntax::Ts, "action.ts")
         .expect_err("shared provider with runtime import must be rejected");
     assert!(error.to_string().contains("shared dynamic middleware cannot use runtime imports"));

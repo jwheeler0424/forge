@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -411,6 +412,23 @@ test.each([false, true])(
         import.meta.dir,
         `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
       );
+      if (cyclic) {
+        const compiler = Bun.spawn([rustCompiler, "lower-many-v1", "ts", "src/actions.ts"], {
+          stdin: new Blob([await Bun.file(join(root, "src/actions.ts")).text()]),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [code, stdout, stderr] = await Promise.all([
+          compiler.exited,
+          new Response(compiler.stdout).text(),
+          new Response(compiler.stderr).text(),
+        ]);
+        expect(code).toBe(6);
+        expect(stdout).toBe("");
+        expect(stderr).toContain("shared dynamic middleware cannot use runtime imports");
+        expect(reads).toEqual([]);
+        expect(events).toEqual([]);
+      }
       const build = buildTanStackStart({
         root,
         outdir: "dist",
@@ -570,6 +588,7 @@ test("defers shared throwing middleware selectors until provider initialization"
       configurable: true,
       get() {
         reads++;
+        writeFileSync(sentinel, "executed");
         throw new Error("selector must not run during compilation");
       },
     });
@@ -607,7 +626,16 @@ test("defers shared throwing middleware selectors until provider initialization"
       source.replace("globalThis.__forgeSharedThrowingSelector ?", "true ?"),
     );
     expect(await Bun.file(sentinel).exists()).toBe(false);
-    const lowered = await lowerRustStartFunctions(rustCompiler, "src/actions.ts", source);
+    await expect(lowerRustStartFunctions(rustCompiler, "src/actions.ts", source)).rejects.toThrow(
+      "shared dynamic middleware cannot use runtime imports",
+    );
+    const lowered = await lowerRustStartFunctions(
+      rustCompiler,
+      "src/actions.ts",
+      source
+        .replace('import { marker } from "./sentinel.server";', "")
+        .replace('marker() ? "private-first" : "private-other"', '"private-first"'),
+    );
     expect(reads).toBe(0);
     expect(await Bun.file(sentinel).exists()).toBe(false);
     const provider = join(root, "src/provider.ts");

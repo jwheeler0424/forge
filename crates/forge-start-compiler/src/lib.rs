@@ -954,9 +954,6 @@ fn lower_many_with_middleware(
         ..ManyModuleProgress::default()
     };
     let share_provider = parts.shares_provider(semantic)?;
-    if share_provider && parts.imports.iter().any(|(_, symbol)| symbol.is_some()) {
-        return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
-    }
     let rpc_factory = fresh_module_name(scoping, "__forgeSharedServerRpc");
     for (export_span, binding, _) in &parts.exports {
         let id = ids
@@ -1047,6 +1044,9 @@ fn finish_many_module(
     share_provider: bool,
     mut progress: ManyModuleProgress,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    if share_provider && parts.imports.iter().any(|(_, symbol)| symbol.is_some()) {
+        return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
+    }
     validate_many_module(
         parts,
         &progress.used_imports,
