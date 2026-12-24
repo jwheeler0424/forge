@@ -275,9 +275,11 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               const program = scope.getProgramParent();
               if (
                 program.path.node.body?.some((node) =>
-                  ["TSEnumDeclaration", "TSModuleDeclaration"].includes(
-                    node.declaration?.type ?? node.type,
-                  ),
+                  [
+                    "TSEnumDeclaration",
+                    "TSModuleDeclaration",
+                    "TSImportEqualsDeclaration",
+                  ].includes(node.declaration?.type ?? node.type),
                 ) ||
                 (targetIndex === 0 &&
                   program.bindings.Route?.referencePaths.some((reference) => {
@@ -418,6 +420,66 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 )
               )
                 return;
+              let unsafeIdentity = false;
+              const identityVisitors = {
+                MemberExpression({ node }: Path) {
+                  if (
+                    (node.computed &&
+                      node.property?.type !== "StringLiteral" &&
+                      node.property?.type !== "NumericLiteral") ||
+                    (node.computed ? node.property?.value : node.property?.name) === "constructor"
+                  )
+                    unsafeIdentity = true;
+                },
+                OptionalMemberExpression({ node }: Path) {
+                  if (
+                    (node.computed &&
+                      node.property?.type !== "StringLiteral" &&
+                      node.property?.type !== "NumericLiteral") ||
+                    (node.computed ? node.property?.value : node.property?.name) === "constructor"
+                  )
+                    unsafeIdentity = true;
+                },
+                ObjectProperty({ node, parentPath }: Path) {
+                  if (
+                    parentPath?.node.type === "ObjectPattern" &&
+                    ((node.computed &&
+                      node.key?.type !== "StringLiteral" &&
+                      node.key?.type !== "NumericLiteral") ||
+                      (node.computed ? node.key?.value : (node.key?.name ?? node.key?.value)) ===
+                        "constructor")
+                  )
+                    unsafeIdentity = true;
+                },
+              };
+              const safeGlobals = new Set([
+                "undefined",
+                "NaN",
+                "Infinity",
+                "String",
+                "Number",
+                "Boolean",
+                "BigInt",
+                "Symbol",
+                "Array",
+                "Math",
+                "JSON",
+                "Promise",
+                "Error",
+                "TypeError",
+              ]);
+              const checkLocalIdentity = (binding: Binding) => {
+                binding.path.traverse({
+                  ...identityVisitors,
+                  ReferencedIdentifier(path) {
+                    const name = path.node.name;
+                    if (name && !safeGlobals.has(name) && !path.scope.getBinding(name))
+                      unsafeIdentity = true;
+                  },
+                });
+              };
+              for (const name of candidates.keys()) checkLocalIdentity(program.bindings[name]!);
+              if (unsafeIdentity) return;
               const visited = new Set<string>();
               const independent = (dependency: string, importer: string): boolean => {
                 if (!dependency.startsWith("./") && !dependency.startsWith("../")) return false;
@@ -446,6 +508,7 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 });
                 let safe = true;
                 traverse(ast, {
+                  ...identityVisitors,
                   TSImportEqualsDeclaration() {
                     safe = false;
                   },
@@ -491,7 +554,7 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                       safe = false;
                   },
                 });
-                return safe;
+                return safe && !unsafeIdentity;
               };
               const dependencies = new Set(
                 bindings
@@ -518,6 +581,8 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                     return;
                   continue;
                 }
+                checkLocalIdentity(binding);
+                if (unsafeIdentity) return;
                 binding.path.traverse({
                   ReferencedIdentifier(path) {
                     const identifier = path.node.name;

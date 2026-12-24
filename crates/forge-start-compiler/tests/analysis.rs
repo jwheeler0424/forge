@@ -1749,6 +1749,38 @@ fn shares_dynamic_middleware_provider_across_actions() {
 }
 
 #[test]
+fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(async () => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    for expression in [
+        "(await import('./action')).first === first",
+        "(await import(globalThis.path)).first === first",
+        "require('./action').first === first",
+        "require(globalThis.path).first === first",
+        "({ nested: () => import('./other') })",
+        "(() => ({ nested: () => require(globalThis.path) }))()",
+    ] {
+        let input = source.replace("HANDLER", expression);
+        assert_eq!(
+            lower_many_server_functions_for_file(&input, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+            "{expression}",
+        );
+    }
+    assert!(lower_many_server_functions_for_file(
+        &source.replace("HANDLER", "1"),
+        Syntax::Ts,
+        "action.ts",
+    )
+    .is_ok());
+}
+
+#[test]
 fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_modules() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

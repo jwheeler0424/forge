@@ -2803,6 +2803,78 @@ export const Route = createFileRoute("/")({ component: View });`;
   }
 });
 
+test.each([
+  ["route-local global", "", 'globalThis.router.routesById["/"].options.component.name'],
+  [
+    "route-local global alias",
+    "const env = globalThis;",
+    'env.router.routesById["/"].options.component.name',
+  ],
+  [
+    "route-level import equals",
+    'import route = require("./index");',
+    "route.Route.options.component.name",
+  ],
+  [
+    "route-local function constructor",
+    "",
+    '(() => {}).constructor("return globalThis")().router.routesById["/"].options.component.name',
+  ],
+  ["computed constructor", "", '(() => {})["con" + "structor"]("return globalThis")().router'],
+  [
+    "destructured constructor",
+    "const { constructor: getFunction } = () => {};",
+    'getFunction("return globalThis")().router',
+  ],
+  [
+    "reflected constructor",
+    "",
+    'Reflect.get(() => {}, "constructor")("return globalThis")().router',
+  ],
+  [
+    "dynamic self import",
+    "",
+    'import("./index").then(route => route.Route.options.component.name)',
+  ],
+] as const)("keeps %s identity observation eager", (_, declaration, expression) => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+function View() { return ${expression}; }
+export const Route = createFileRoute("/")({ component: View });`;
+  expect(
+    importedRouteComponent(import.meta.dir, { local: true })(file, "/", source),
+  ).toBeUndefined();
+});
+
+test("splits a route closure with shadowed global names", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { const globalThis = { router: "local" }; const Reflect = { get: () => globalThis.router }; return Reflect.get(); }
+export const Route = createFileRoute("/")({ component: View });`;
+  expect(importedRouteComponent(import.meta.dir, { local: true })(file, "/", source)).toBeDefined();
+});
+
+test("keeps a helper using a function constructor to observe identity eager", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-constructor-identity-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(
+      join(root, "helper.ts"),
+      'export function getLabel() { return (() => {}).constructor("return globalThis")().router.routesById["/"].options.component.name; }',
+    );
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { getLabel } from "./helper";
+function View() { return getLabel(); }
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(
+      importedRouteComponent(import.meta.dir, { local: true })(file, "/", source),
+    ).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("keeps route-observing dependencies eager while splitting independent imports", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-dependency-identity-"));
   try {

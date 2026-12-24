@@ -954,6 +954,19 @@ fn lower_many_with_middleware(
         ..ManyModuleProgress::default()
     };
     let share_provider = parts.shares_provider(semantic)?;
+    if share_provider
+        && semantic.nodes().iter().any(|node| match node.kind() {
+            AstKind::ImportExpression(_) => true,
+            AstKind::IdentifierReference(reference) => reference.name == "require",
+            AstKind::StaticMemberExpression(member) => member.property.name == "require",
+            AstKind::ComputedMemberExpression(member) => {
+                matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "require")
+            }
+            _ => false,
+        })
+    {
+        return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
+    }
     let rpc_factory = fresh_module_name(scoping, "__forgeSharedServerRpc");
     for (export_span, binding, _) in &parts.exports {
         let id = ids
