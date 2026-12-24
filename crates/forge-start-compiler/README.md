@@ -139,6 +139,18 @@ Cross-action references, opaque middleware graphs, and other private declaration
 are rejected. App modules can import or re-export generated callers; arbitrary
 package graph lowering is not implemented.
 
+For multiple actions in the same module, a statically known nested mixed
+middleware graph with a runtime global selector can share a canonical provider.
+The [multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
+compares upstream and Forge selector evaluation order, middleware identity, and
+calls across SSR, browser, and provider projections. It also checks SSR and
+browser RPC, including an action named `options`. A global-loader case matches
+upstream SSR and provider identity, not arbitrary opaque loader behavior.
+Shared dynamic providers conservatively reject additional unproven static runtime
+imports, dynamic imports, and `require` with `SharedDynamicMiddlewareRuntimeImport`
+until the module graph can be proved safe. Explicit `import type` is allowed,
+but inline type specifiers in an import are conservatively rejected.
+
 The [compiler tests](./tests/analysis.rs) cover stable conditional selectors,
 including `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`
 when the dynamic operand cannot execute. An eagerly evaluated dynamic alias
@@ -201,6 +213,12 @@ their identity and preload behavior. TypeScript enums or namespaces, and `Route`
 uses other than supported hook calls, force conservative fallback for local
 splitting. Ambiguous or unsupported closures remain eager, and a failed explicit
 group keeps all groups eager. Arbitrary route properties are not split.
+
+An eligible lazy local route closure can read an eager mutable binding as a live
+binding, including updates made by an eager loader; writes moved into the lazy
+closure prevent the split. The route split fixture also checks a shared imported
+binding across routes. Cross-module dependencies and globals remain subject to
+conservative identity and safety proofs.
 
 ## Environment Projection
 

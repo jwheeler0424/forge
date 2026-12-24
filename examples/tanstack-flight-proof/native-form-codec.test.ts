@@ -954,6 +954,85 @@ test("React gives the form encoder indistinguishable stateful and ordinary bound
   ]);
 });
 
+test("React recreates unbound encoder promises and does not fall back on undefined", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] })
+    .source("rsc", "forge-start:flight-functions")
+    .replace(/^import .*?;\n/, "")
+    .replaceAll("export ", "");
+  const result = await run(`
+    import React from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    ${generated}
+    console.error = () => {};
+    const action = registerServerReference(async () => {}, "forge:action#submit", createFlightFormActionEncoder());
+    let first;
+    let second;
+    try { action.$$FORM_ACTION("first"); } catch (value) { first = value; }
+    await first;
+    try { action.$$FORM_ACTION("second"); } catch (value) { second = value; }
+    const calls = [];
+    const noFallback = registerServerReference(async () => {}, "forge:action#other", (id, bound) => {
+      calls.push(bound);
+      return undefined;
+    });
+    let renderError = false;
+    try { await new Response(await renderToReadableStream(React.createElement("form", { action: noFallback }))).text(); }
+    catch { renderError = true; }
+    console.log(JSON.stringify({ firstPending: first instanceof Promise, secondPending: second instanceof Promise,
+      different: first !== second, calls: calls.length, renderError }));
+  `);
+  expect(result).toEqual({
+    firstPending: true,
+    secondPending: true,
+    different: true,
+    calls: 1,
+    renderError: true,
+  });
+});
+
+test("the sealed automatic dispatcher rejects React's ordinary bound form metadata", async () => {
+  const html = await run(`
+    import React from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    const action = registerServerReference(async () => {}, "forge:action#submit");
+    const form = React.createElement("form", { action: action.bind(null, "first", "second") },
+      React.createElement("input", { name: "value", value: "ordinary", readOnly: true }));
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(form)).text()));
+  `);
+  const entries: [string, string][] = [];
+  await new HTMLRewriter()
+    .on("input", {
+      element(element) {
+        const name = element.getAttribute("name");
+        if (name) entries.push([name, element.getAttribute("value") ?? ""]);
+      },
+    })
+    .transform(new Response(html))
+    .text();
+  expect(entries.some(([name]) => name.startsWith("$ACTION_REF_"))).toBe(true);
+  expect(entries.some(([name]) => name === "$ACTION_KEY")).toBe(false);
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; });
+    sealFlightServerFunctions();
+    const fields = new FormData();
+    for (const [name, value] of ${JSON.stringify(entries)}) fields.append(name, value);
+    const result = await dispatchRegisteredNativeForm(new Request("https://example.test/", {
+      method: "POST", headers: { origin: "https://example.test" }, body: fields,
+    }));
+    console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ handled: true, status: 400, calls: 0 });
+});
+
 test("Flight decoding cannot selectively encode stateful references or recover File metadata", async () => {
   const flight = await run(
     `import { registerServerReference, renderToReadableStream } from "react-server-dom-parcel/server.node";

@@ -394,6 +394,180 @@ test("compares upstream and Forge shared selector initialization", async () => {
   }
 }, 15_000);
 
+test("matches upstream shared-provider identity through a global loader", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-upstream-identity-"));
+  const names = [
+    "__forgeIdentityChoice",
+    "__forgeIdentityEvents",
+    "__forgeIdentityId",
+    "loadAction",
+  ] as const;
+  const descriptors = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+  const events: string[] = [];
+  const source = `
+    import { createServerFn, createMiddleware } from "@tanstack/react-start";
+    const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+    const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeIdentityChoice ? [client] : []);
+    export const first = createServerFn().middleware([group]).handler(async () => (await globalThis.loadAction()).first === first);
+    export const second = createServerFn().middleware([group]).handler(() => 2);
+  `;
+  try {
+    Object.defineProperty(globalThis, names[0], {
+      configurable: true,
+      get() {
+        events.push("selector");
+        return true;
+      },
+    });
+    Object.defineProperty(globalThis, names[1], { configurable: true, value: events });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const exampleRequire = createRequire(join(import.meta.dir, "package.json"));
+    const runtimeManifestPath = exampleRequire.resolve("@tanstack/react-start/package.json");
+    const runtimeManifest = await Bun.file(runtimeManifestPath).json();
+    expect(runtimeManifest.version).toBe("1.170.1");
+    expect(runtimeManifest.dependencies["@tanstack/start-plugin-core"]).toBe("1.173.1");
+    const compilerManifestPath = createRequire(runtimeManifestPath).resolve(
+      "@tanstack/start-plugin-core/package.json",
+    );
+    const compilerManifest = await Bun.file(compilerManifestPath).json();
+    expect(compilerManifest.version).toBe("1.173.1");
+    const compilerDir = join(
+      dirname(compilerManifestPath),
+      dirname(compilerManifest.exports["."].import.default),
+      "start-compiler",
+    );
+    const { StartCompiler, getLookupKindsForEnv } = await import(
+      pathToFileURL(join(compilerDir, "compiler.js")).href
+    );
+    const { getLookupConfigurationsForEnv } = await import(
+      pathToFileURL(join(compilerDir, "config.js")).href
+    );
+    const compiler = new StartCompiler({
+      env: "server",
+      envName: "ssr",
+      root: root.replaceAll("\\", "/"),
+      lookupConfigurations: getLookupConfigurationsForEnv("server", "react"),
+      lookupKinds: getLookupKindsForEnv("server"),
+      loadModule: async () => {},
+      resolveId: async () => null,
+      framework: "react",
+      providerEnvName: "server",
+      mode: "build",
+      getKnownServerFns: () => ({}),
+    });
+    const id = join(root, "actions.ts").replaceAll("\\", "/");
+    const ssr = await compiler.compile({ code: source, id });
+    const provider = await compiler.compile({ code: source, id: `${id}?tss-serverfn-split` });
+    expect(ssr).not.toBeNull();
+    expect(provider).not.toBeNull();
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    const lowered = await lowerRustStartFunctions(rustCompiler, "src/actions.ts", source);
+    expect(lowered.providers).toHaveLength(2);
+    expect(events).toEqual([]);
+
+    const observations = [];
+    for (const [label, callerCode, providerCode] of [
+      ["upstream", ssr.code, provider.code],
+      ["forge", lowered.ssr, lowered.providers[0]!.code],
+    ] as const) {
+      const directory = join(root, label);
+      const callerFile = join(directory, "caller.mjs");
+      const providerFile = join(directory, "provider.mjs");
+      const resolverFile = join(directory, "resolver.mjs");
+      await Bun.write(callerFile, callerCode);
+      await Bun.write(providerFile, providerCode);
+      await Bun.write(
+        resolverFile,
+        `export async function getServerFnById(id, access) {
+          if (id !== globalThis.__forgeIdentityId || access.origin !== "server") throw new Error("unexpected server function resolution");
+          globalThis.__forgeIdentityEvents.push("resolve");
+          return (await import("./provider.mjs")).first_createServerFn_handler;
+        }`,
+      );
+      const outdir = join(directory, "out");
+      const build = await Bun.build({
+        entrypoints: [callerFile],
+        outdir,
+        target: "bun",
+        splitting: true,
+        plugins: [
+          {
+            name: "identity-resolver",
+            setup(builder) {
+              builder.onResolve({ filter: /^#tanstack-start-server-fn-resolver$/ }, () => ({
+                path: resolverFile,
+              }));
+            },
+          },
+        ],
+      });
+      expect(build.success).toBe(true);
+      const caller = await import(pathToFileURL(join(outdir, "caller.js")).href);
+      Object.defineProperty(globalThis, names[2], {
+        configurable: true,
+        value: caller.first.serverFnMeta.id,
+      });
+      Object.defineProperty(globalThis, names[3], {
+        configurable: true,
+        value: async () => {
+          events.push("loadAction");
+          return caller;
+        },
+      });
+      events.push("call");
+      const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+      const result = await storage.run(
+        {
+          startOptions: {},
+          contextAfterGlobalMiddlewares: {},
+          request: new Request("http://localhost/"),
+        },
+        () => caller.first(),
+      );
+      observations.push({ result, events: events.splice(0) });
+    }
+    expect(observations[0]).toEqual({
+      result: false,
+      events: ["selector", "call", "resolve", "selector", "loadAction"],
+    });
+    expect(observations[1]).toEqual(observations[0]);
+
+    const unsplitFile = join(root, "unsplit.mjs");
+    await Bun.write(unsplitFile, `${provider.code}\nexport { first };`);
+    const unsplit = await import(pathToFileURL(unsplitFile).href);
+    Object.defineProperty(globalThis, names[3], {
+      configurable: true,
+      value: async () => {
+        events.push("loadAction");
+        return unsplit;
+      },
+    });
+    events.push("call");
+    const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+    const response = await storage.run(
+      {
+        startOptions: {},
+        contextAfterGlobalMiddlewares: {},
+        request: new Request("http://localhost/"),
+      },
+      () => unsplit.first.__executeServer({ method: "GET", context: {} }),
+    );
+    expect(response).toEqual({ result: true });
+    expect(events).toEqual(["selector", "call", "loadAction"]);
+  } finally {
+    names.forEach((name, index) => {
+      const descriptor = descriptors[index];
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test.each([false, true])(
   "shares dynamic middleware across provider calls in SSR and the browser (cyclic: %s)",
   async (cyclic) => {
