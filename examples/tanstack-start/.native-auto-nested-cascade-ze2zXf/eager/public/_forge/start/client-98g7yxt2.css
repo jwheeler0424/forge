@@ -1,0 +1,18 @@
+/* examples/tanstack-start/.native-auto-nested-cascade-ze2zXf/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-auto-nested-cascade-ze2zXf/src/parent.css */
+.nested-cascade {
+  color: red;
+}
+
+/* examples/tanstack-start/.native-auto-nested-cascade-ze2zXf/src/child.css */
+.nested-cascade {
+  color: #00f;
+}

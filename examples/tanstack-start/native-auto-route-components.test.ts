@@ -2804,6 +2804,32 @@ export const Route = createFileRoute("/")({ component: View });`;
 });
 
 test.each([
+  ["generic parameters", "const View = <Value,>(value: Value) => value;"],
+  [
+    "local interface",
+    "function View() { interface Shape { value: string }; return null as Shape | null; }",
+  ],
+  [
+    "type query",
+    "function View() { type Environment = typeof globalThis; return null as Environment | null; }",
+  ],
+  [
+    "type assertions",
+    'function View() { type Shape = { value: string }; return ({ value: "ok" } as Shape) satisfies Shape; }',
+  ],
+] as const)("splits type-only %s without treating types as globals", (_, declaration) => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+export const Route = createFileRoute("/")({ component: View });`;
+  const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+  expect(result).toBeDefined();
+  expect(() =>
+    new Bun.Transpiler({ loader: "tsx" }).transformSync(result!.virtualContents),
+  ).not.toThrow();
+});
+
+test.each([
   ["route-local global", "", 'globalThis.router.routesById["/"].options.component.name'],
   [
     "route-local global alias",
@@ -2815,6 +2841,10 @@ test.each([
     'import route = require("./index");',
     "route.Route.options.component.name",
   ],
+  ["global in as expression", "", "(globalThis as any).router"],
+  ["global in satisfies expression", "", "(globalThis satisfies unknown).router"],
+  ["global alias in as expression", "const env = globalThis as any;", "env.router"],
+  ["import equals in as expression", 'import route = require("./index");', "(route as any).Route"],
   [
     "route-local function constructor",
     "",
@@ -2852,6 +2882,18 @@ test("splits a route closure with shadowed global names", () => {
   const source = `import { createFileRoute } from "@tanstack/react-router";
 function View() { const globalThis = { router: "local" }; const Reflect = { get: () => globalThis.router }; return Reflect.get(); }
 export const Route = createFileRoute("/")({ component: View });`;
+  expect(importedRouteComponent(import.meta.dir, { local: true })(file, "/", source)).toBeDefined();
+});
+
+test("splits a grouped loader with existing global counter and typeof checks", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+async function load() {
+  globalThis.calls = (globalThis.calls ?? 0) + 1;
+  if (typeof document !== "undefined") await new Promise(resolve => { globalThis.release = resolve; });
+}
+function View() { return null; }
+export const Route = createFileRoute("/")({ codeSplitGroupings: [["loader", "component"]], loader: load, component: View });`;
   expect(importedRouteComponent(import.meta.dir, { local: true })(file, "/", source)).toBeDefined();
 });
 
@@ -2952,6 +2994,19 @@ export const Route = createFileRoute("/")({ component: View });`;
 });
 
 const indirectIdentityCases = [
+  ["route-local global", "", "", 'globalThis.router.routesById["/reports"].options.component.name'],
+  [
+    "route-level TypeScript import equals",
+    "",
+    'import route = require("./reports");',
+    "route.Route.options.component.name",
+  ],
+  [
+    "helper function constructor",
+    'export function componentName() { return (() => {}).constructor("return globalThis")().router.routesById["/reports"].options.component.name; }',
+    'import { componentName } from "../identity";',
+    "componentName()",
+  ],
   [
     "TypeScript import equals",
     'import route = require("./routes/reports"); export function componentName() { return route.Route.options.component.name; }',

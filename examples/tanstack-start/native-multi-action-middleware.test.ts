@@ -168,6 +168,75 @@ test("rejects getter-based mixed middleware predicates before executing applicat
   }
 }, 15_000);
 
+test("rejects shared provider dynamic module loads during build before executing app code", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-dynamic-import-"));
+  const name = "__forgeDynamicImportExecuted";
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+  const reads: string[] = [];
+  try {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        reads.push(name);
+        return true;
+      },
+    });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `import { createRouter } from "@tanstack/react-router";
+       import { routeTree } from "virtual:tanstack-route-tree";
+       export const getRouter = () => createRouter({ routeTree });`,
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      `import { createRootRoute, Outlet } from "@tanstack/react-router";
+       globalThis.__forgeDynamicImportExecuted;
+       export const Route = createRootRoute({ component: () => <Outlet/> });`,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      `import { createFileRoute } from "@tanstack/react-router";
+       export const Route = createFileRoute("/")({ component: () => null });`,
+    );
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    for (const expression of [
+      `(await import("./actions")).first === first`,
+      `(await import(globalThis.__forgeDynamicPath)).first === first`,
+      `require("./actions").first === first`,
+      `require(globalThis.__forgeDynamicPath).first === first`,
+      `({ nested: () => import("./actions") })`,
+    ]) {
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+         const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+         const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeDynamicImportExecuted ? [client] : []);
+         export const first = createServerFn().middleware([group]).handler(async () => ${expression});
+         export const second = createServerFn().middleware([group]).handler(() => 2);`,
+      );
+      await expect(
+        buildTanStackStart({
+          root,
+          outdir: "dist",
+          rustCompiler,
+          serverFunctionModules: ["src/actions.ts"],
+        }),
+      ).rejects.toThrow(
+        "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports",
+      );
+      expect(reads).toEqual([]);
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  }
+}, 30_000);
+
 test("compares upstream and Forge shared selector initialization", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-upstream-selector-"));
   const names = ["__forgeUpstreamFirst", "__forgeUpstreamSecond"] as const;

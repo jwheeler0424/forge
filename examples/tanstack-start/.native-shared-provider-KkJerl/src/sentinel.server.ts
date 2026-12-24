@@ -1,0 +1,1 @@
+globalThis.__forgeSharedEvents.push("import"); export const marker = () => "";

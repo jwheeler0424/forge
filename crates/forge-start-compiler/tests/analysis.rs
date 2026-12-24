@@ -1762,6 +1762,10 @@ fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
         "(await import(globalThis.path)).first === first",
         "require('./action').first === first",
         "require(globalThis.path).first === first",
+        "module.require('./action').first === first",
+        "globalThis['require'](globalThis.path).first === first",
+        "((loader) => loader('./action'))(require)",
+        "(({ require: loader }) => loader('./action'))(module)",
         "({ nested: () => import('./other') })",
         "(() => ({ nested: () => require(globalThis.path) }))()",
     ] {
@@ -1772,12 +1776,80 @@ fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
             "{expression}",
         );
     }
+    let second_handler = source
+        .replace("HANDLER", "1")
+        .replace("handler(() => 2)", "handler(() => require('./action'))");
+    assert_eq!(
+        lower_many_server_functions_for_file(&second_handler, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+    );
     assert!(lower_many_server_functions_for_file(
         &source.replace("HANDLER", "1"),
         Syntax::Ts,
         "action.ts",
     )
     .is_ok());
+    assert!(lower_many_server_functions_for_file(
+        &source.replace("HANDLER", "((module) => module.value)({ value: 1 })"),
+        Syntax::Ts,
+        "action.ts",
+    )
+    .is_ok());
+}
+
+#[test]
+fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut missed = Vec::new();
+    for expression in [
+        "(() => { const { require: loader } = globalThis; return loader('./action'); })()",
+        "globalThis.module.createRequire('/tmp/action')('./action')",
+        "eval(\"require('./action')\")",
+        "Function(\"return require('./action')\")()",
+        "new Function(\"return require('./action')\")()",
+        "globalThis[globalThis.loaderName]('./action')",
+    ] {
+        let result = lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        );
+        if result != Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport) {
+            missed.push((expression, result));
+        }
+    }
+    assert!(missed.is_empty(), "missed direct runtime loaders: {missed:?}");
+}
+
+#[test]
+fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        type Require = typeof require;
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    for expression in [
+        "((require) => require(1))((value: number) => value)",
+        "((module) => module.value)({ value: 1 })",
+        "((eval) => eval(1))((value: number) => value)",
+        "((Function) => Function(1))((value: number) => value)",
+    ] {
+        let result = lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        );
+        assert!(result.is_ok(), "{expression}: {result:?}");
+    }
 }
 
 #[test]

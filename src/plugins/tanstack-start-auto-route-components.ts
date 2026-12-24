@@ -14,6 +14,7 @@ interface Node {
   id?: Node;
   init?: Node;
   callee?: Node;
+  expression?: Node;
   arguments?: Node[];
   elements?: Node[];
   properties?: Node[];
@@ -33,6 +34,9 @@ interface Node {
   declaration?: Node;
   kind?: string;
   body?: Node[];
+  left?: Node;
+  right?: Node;
+  operator?: string;
 }
 
 interface Binding {
@@ -422,6 +426,12 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 return;
               let unsafeIdentity = false;
               const identityVisitors = {
+                CallExpression({ node }: Path) {
+                  if (node.callee?.type === "Import") unsafeIdentity = true;
+                },
+                ImportExpression() {
+                  unsafeIdentity = true;
+                },
                 MemberExpression({ node }: Path) {
                   if (
                     (node.computed &&
@@ -472,9 +482,67 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 binding.path.traverse({
                   ...identityVisitors,
                   ReferencedIdentifier(path) {
+                    let child = path;
+                    for (let parent = path.parentPath; parent; parent = parent.parentPath) {
+                      if (
+                        [
+                          "TSTypeAnnotation",
+                          "TSTypeParameterDeclaration",
+                          "TSTypeParameterInstantiation",
+                          "TSInterfaceDeclaration",
+                          "TSTypeAliasDeclaration",
+                        ].includes(parent.node.type)
+                      )
+                        return;
+                      if (
+                        ["TSAsExpression", "TSSatisfiesExpression", "TSTypeAssertion"].includes(
+                          parent.node.type,
+                        ) &&
+                        parent.node.expression !== child.node
+                      )
+                        return;
+                      child = parent;
+                    }
                     const name = path.node.name;
-                    if (name && !safeGlobals.has(name) && !path.scope.getBinding(name))
-                      unsafeIdentity = true;
+                    if (!name || safeGlobals.has(name) || path.scope.getBinding(name)) return;
+                    const member = path.parentPath?.node;
+                    const use = path.parentPath?.parentPath?.node;
+                    if (
+                      name === "document" &&
+                      member?.type === "UnaryExpression" &&
+                      member.operator === "typeof"
+                    )
+                      return;
+                    if (
+                      name === "globalThis" &&
+                      member?.type === "MemberExpression" &&
+                      member.object === path.node &&
+                      !member.computed &&
+                      member.property?.type === "Identifier"
+                    ) {
+                      if (use?.type === "AssignmentExpression" && use.left === member) return;
+                      const addition = path.parentPath?.parentPath?.parentPath?.node;
+                      const assignment = path.parentPath?.parentPath?.parentPath?.parentPath?.node;
+                      if (
+                        use?.type === "LogicalExpression" &&
+                        use.operator === "??" &&
+                        use.left === member &&
+                        use.right?.type === "NumericLiteral" &&
+                        addition?.type === "BinaryExpression" &&
+                        addition.operator === "+" &&
+                        addition.left === use &&
+                        addition.right?.type === "NumericLiteral" &&
+                        assignment?.type === "AssignmentExpression" &&
+                        assignment.operator === "=" &&
+                        assignment.right === addition &&
+                        assignment.left?.type === "MemberExpression" &&
+                        assignment.left.object?.name === "globalThis" &&
+                        !assignment.left.computed &&
+                        assignment.left.property?.name === member.property.name
+                      )
+                        return;
+                    }
+                    unsafeIdentity = true;
                   },
                 });
               };
