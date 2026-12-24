@@ -77,10 +77,13 @@ export function orderedAutoRouteStyles(groups: readonly (readonly string[])[]) {
   }
   const order: string[] = [];
   while (order.length < incoming.size) {
-    const next = [...incoming].find(([href, count]) => count === 0 && !order.includes(href));
+    const next = [...incoming]
+      .filter(([href, count]) => count === 0 && !order.includes(href))
+      .map(([href]) => href)
+      .sort()[0];
     if (!next) return;
-    order.push(next[0]);
-    for (const href of edges.get(next[0])!) incoming.set(href, incoming.get(href)! - 1);
+    order.push(next);
+    for (const href of edges.get(next)!) incoming.set(href, incoming.get(href)! - 1);
   }
   return order;
 }

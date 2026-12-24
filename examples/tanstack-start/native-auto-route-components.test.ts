@@ -782,10 +782,17 @@ export const Route = createFileRoute("/")({ ${options} });`;
 const shared = "eager", helper = () => shared;
 function View() { return helper(); }
 export const Route = createFileRoute("/")({ loader: () => shared, component: View });`;
-    const sharedResult = transform(file, "/", sharedSource);
+    const sharedFile = join(root, "shared-route.tsx");
+    const sharedResult = transform(sharedFile, "/", sharedSource);
     expect(sharedResult).toBeDefined();
     expect(sharedResult!.contents).toContain('const shared = "eager", helper = () => shared;');
     expect(sharedResult!.virtualContents).toContain("function View()");
+    await Bun.write(sharedFile, sharedResult!.contents);
+    await Bun.write(sharedResult!.target, sharedResult!.virtualContents);
+    const sharedRoute = await import(pathToFileURL(sharedFile).href);
+    const sharedEntry = await import(pathToFileURL(sharedResult!.target).href);
+    expect(sharedRoute.Route.options.loader()).toBe("eager");
+    expect(sharedEntry.component()).toBe("eager");
     await Bun.write(file, result!.contents);
     await Bun.write(result!.target, result!.virtualContents);
     const route = await import(pathToFileURL(file).href);
@@ -950,6 +957,12 @@ test("preserves every group stylesheet order or rejects conflicting orders", () 
     orderedAutoRouteStyles([
       ["/first.css", "/shared.css"],
       ["/second.css", "/shared.css"],
+    ]),
+  ).toEqual(["/first.css", "/second.css", "/shared.css"]);
+  expect(
+    orderedAutoRouteStyles([
+      ["/second.css", "/shared.css"],
+      ["/first.css", "/shared.css"],
     ]),
   ).toEqual(["/first.css", "/second.css", "/shared.css"]);
   expect(

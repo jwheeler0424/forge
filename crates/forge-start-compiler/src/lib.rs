@@ -834,7 +834,7 @@ impl ManyModuleParts<'_, '_> {
         used: &HashSet<u32>,
     ) -> bool {
         self.predicates.iter().any(|alias| {
-            !alias.stable
+            alias.value.is_none()
                 && used.contains(&alias.declaration.start)
                 && declarations.contains(&alias.declaration)
         }) || self.middleware.iter().any(|binding| {
@@ -2137,7 +2137,9 @@ struct ClientMiddleware {
 
 impl ClientMiddleware {
     fn validate_predicates(&self) -> Result<(), ServerFunctionLoweringError> {
-        if middleware_arrays(&self.roots, &self.bindings).any(|array| array.unstable_selector) {
+        if self.predicates.iter().any(|alias| alias.value.is_none())
+            || middleware_arrays(&self.roots, &self.bindings).any(|array| array.unstable_selector)
+        {
             return Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate);
         }
         Ok(())
@@ -2207,7 +2209,7 @@ struct MiddlewareBinding {
 struct PredicateAlias {
     symbol: SymbolId,
     declaration: SourceSpan,
-    stable: bool,
+    value: Option<bool>,
 }
 
 fn predicate_dependencies(
@@ -2264,28 +2266,33 @@ impl PredicateScope<'_> {
         has_value_use.then_some(PredicateAlias {
             symbol,
             declaration: SourceSpan::from_oxc(statement.span()),
-            stable: self.stable(declarator.init.as_ref()?),
+            value: self.value(declarator.init.as_ref()?),
         })
     }
 
-    fn stable(self, test: &Expression<'_>) -> bool {
+    fn value(self, test: &Expression<'_>) -> Option<bool> {
         match test.without_parentheses() {
-            Expression::BooleanLiteral(_) => true,
+            Expression::BooleanLiteral(literal) => Some(literal.value),
             Expression::Identifier(reference) => resolved_symbol(self.scoping, reference)
-                .is_some_and(|symbol| {
+                .and_then(|symbol| {
                     self.aliases
                         .iter()
-                        .any(|alias| alias.symbol == symbol && alias.stable)
+                        .find(|alias| alias.symbol == symbol)
+                        .and_then(|alias| alias.value)
                 }),
             Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
-                self.stable(&unary.argument)
+                self.value(&unary.argument).map(|value| !value)
             }
-            Expression::LogicalExpression(logical)
-                if matches!(logical.operator.as_str(), "&&" | "||" | "??") =>
-            {
-                self.stable(&logical.left) && self.stable(&logical.right)
+            Expression::LogicalExpression(logical) => {
+                let left = self.value(&logical.left)?;
+                match logical.operator.as_str() {
+                    "&&" if left => self.value(&logical.right),
+                    "||" if !left => self.value(&logical.right),
+                    "&&" | "||" | "??" => Some(left),
+                    _ => None,
+                }
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -2326,7 +2333,7 @@ impl MiddlewareArray {
 
     fn record_selector(&mut self, test: &Expression<'_>, scope: PredicateScope<'_>) {
         self.selectors += 1;
-        self.unstable_selector |= !scope.stable(test);
+        self.unstable_selector |= scope.value(test).is_none();
         if !scope.projectable(test) {
             self.opaque_selectors
                 .push(SourceSpan::from_oxc(test.span()));

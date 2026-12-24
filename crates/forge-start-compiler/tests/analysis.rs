@@ -1618,6 +1618,29 @@ fn projects_shared_short_circuited_dynamic_predicates() {
 }
 
 #[test]
+fn rejects_eager_dynamic_aliases_in_short_circuited_predicates() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const flag = globalThis.getter;
+        const choice = true || flag;
+        export const first = createServerFn().middleware(choice ? [client] : []).handler(() => 1);
+    ";
+    assert_eq!(
+        lower_browser_caller(source, Syntax::Ts, "first-id".into()),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+    assert_eq!(
+        lower_ssr_caller(source, Syntax::Ts, "first-id"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+    assert_eq!(
+        lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+}
+
+#[test]
 fn rejects_dynamic_predicate_aliases_shared_by_action_providers() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
