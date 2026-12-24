@@ -126,8 +126,8 @@ actions without `nativeForms` or route configuration. The
 [automatic form test](./automatic-native-form.test.ts) covers direct form
 actions and `useActionState(action, initialState, permalink)`, with JavaScript
 disabled and after hydration, using file-level and provider-registered actions.
-Stateful forms require scalar previous and returned state (`null`, boolean,
-string, or finite number); captured action targets are not supported.
+Stateful forms support bounded rich state as described below; captured action
+targets are not supported.
 
 On unmapped paths, a route `POST` or `ANY` handler runs first. Its terminal
 response wins; after `next()`, Forge inspects a multipart POST before the
@@ -136,7 +136,7 @@ and unlocked. A replacement request or consumed or locked body is not
 automatically dispatched. Forwarded context is preserved. Ordinary
 multipart requests pass through, including when inspection reaches its 64 KiB
 or 10-second limit before recognizing an action. Recognized forms require a
-same-origin request, text-only fields, at most 64 KiB (65,536 bytes) total, at most 128
+same-origin request, text and file fields, at most 64 KiB (65,536 bytes) total, at most 128
 fields, and field names at most 256 characters. Oversized recognized forms
 return 413; stalled or aborted recognized reads return 408. The read timeout
 does not limit action execution.
@@ -150,11 +150,60 @@ fields are also untrusted. Authenticate and authorize each action and validate
 its inputs and prior state on the server; returned state is embedded in HTML
 for hydration and must not contain secrets.
 
+Uploaded files are ordinary form fields, distinct from binary form state.
+Actions receive the parsed multipart files, not necessarily the original
+client-side `File` metadata: for example, the original `lastModified` is not
+preserved by multipart normalization.
+
 The [codec tests](./modules.test.ts) use actual React-generated state keys with
 and without permalinks, including queries and fragments, and check malformed
 keys. The [automatic form test](./automatic-native-form.test.ts) covers
-query-bearing permalinks and preserves numeric `-0` in previous and returned
-state through SSR and hydration. A key is opaque and does not authorize a route.
+query-bearing permalinks, numeric `-0`, and a state containing a Date, Map,
+Set, bigint, and `NaN` through SSR and hydration. Its separate hydrated binary
+case checks a File and shared reference, Blob, and typed array across two
+submissions. A key is opaque and does not authorize a route.
+
+The form-state codec supports `undefined`, scalars including bigint and
+non-finite numbers, nested plain objects and dense arrays, valid Dates, Maps,
+Sets, standard typed arrays, and bounded Blobs and Files, including shared
+references. It rejects cycles, functions, symbols, accessors, custom class
+instances, sparse arrays, custom rich-value properties, partial or shared
+typed-array buffers, and object keys containing `:` or named `__proto__`,
+`constructor`, or `prototype`. Object and array properties must be enumerable
+data properties, except array `length`. The graph limit is depth 64 and 16,384
+visited values, with at most 131,072 encoded bytes and 300 characters per
+bigint decimal representation. Typed arrays and individual Blobs or Files are
+limited to 16,384 bytes; Blobs and Files total at most 65,536 bytes, with MIME
+type and file name at most 256 characters. Serialization overhead and the
+separate multipart request limit also apply.
+
+Progressive native submissions reject typed arrays, Blobs, and Files in previous
+or returned state, although uploaded file fields are supported. React renders
+a JavaScript-only fallback for the tested binary initial states; the browser
+fixture verifies that no POST occurs without JavaScript. Root `undefined` previous
+state is accepted in React's native metadata; the automatic form fixture checks
+the no-JavaScript submission, hydration, and a subsequent enhanced submission.
+Nested `undefined` in progressive native metadata remains rejected, even though
+the structured form-state codec supports it. Native validation applies graph
+limits to React's form-state tuple, including its metadata, not just the
+application value.
+
+For hydrated Flight calls with two arguments ending in `FormData`, Forge marks
+the request for bounded form-state projection, even when previous state is
+scalar. Unmapped calls use the Flight action endpoint; a matching explicitly
+mapped form uses its mapped path. Unmarked multipart calls use ordinary Flight,
+including unmarked calls with scalar arguments. The marker selects a transport
+path, not authorization or proof that a call came from a form. If the bounded
+codec cannot encode a marked call's result, Forge falls back to ordinary Flight;
+this can lose rich-value fidelity or metadata, such as a File's `lastModified`,
+and ordinary Flight serialization can also fail. The [form codec tests](./native-form-codec.test.ts)
+exercise rich values and Bun/Chrome codec interoperability; the browser fixture
+covers the narrower state listed above, not every codec type end to end.
+
+Previous state is validated before the action runs, but returned state is
+validated or serialized afterward. An invalid or unserializable result can fail the
+response after the action has already mutated data; failure does not imply
+rollback. Design mutations and retries accordingly.
 
 For compatibility, opt in to an explicit map with
 `tanstackStart.flight.nativeForms` from exact document paths to app-local
@@ -168,9 +217,11 @@ path as the permalink. Attach the route's `POST` with
 still return its own responses for other POSTs. Automatic dispatch applies to
 unmapped paths as described above.
 
-The delegated request must be same-origin, with React's text-only multipart
-form metadata (at most 64 KiB, or 65,536 bytes, and 128 fields). The previous state and return value
-are JSON scalars; validate and authorize the submitted fields in the action.
+Native delegated requests must be same-origin, with multipart text and file
+fields and React metadata (at most 64 KiB, or 65,536 bytes, 128 fields, and 256
+characters per field name). Their previous and returned state follow the
+progressive restrictions above; validate and authorize submitted fields and
+previous state in the action.
 Forge admits only the declared action, dispatches it before the loader, and
 supplies React's `formState` to SSR and hydration without repeating the mutation.
 The [native form test](./start.test.ts) submits with JavaScript disabled, verifies
@@ -180,13 +231,19 @@ app code.
 
 Provider action capability is classified per build. When a request invokes an
 action-capable provider before HTML rendering, Forge waits for the full React
-render so suspended forms remain visible without JavaScript. Other requests can
-stream their shell. Mapped paths and restored form state always wait. Direct
+render to improve visibility of suspended forms without JavaScript. Other requests can
+stream their shell. Action-capable early shell streaming is unsupported. Mapped
+paths and restored form state always wait. Direct
 consumer action references, direct provider imports, and `loadFlight` uses that
 are not provably direct route loader calls retain build-wide buffering. In
 particular, a provider can be invoked during a suspended render, after the
 streaming decision; a late request marker cannot retract an emitted shell. The
-separate Flight stream still streams.
+selected action-capable builds, restored form state, and mapped paths also use
+React's `progressiveChunkSize: Infinity` for large boundaries. This does not
+guarantee no-JavaScript visibility for every response: React resource and
+`ViewTransition` counterexamples remain. Nor does it establish full HTML
+streaming for all response shapes.
+The separate Flight stream still streams.
 
 ## Generated modules
 
@@ -216,10 +273,14 @@ negative payloads and checks that the unknown URL is never requested.
 
 [The Start integration tests](./start.test.ts) check real SSR and Chrome
 hydration, client navigation without a document reload, request-scoped assets,
-shell streaming in builds without actions, cancellation, and
+shell streaming in an action-free case, cancellation, and
 dev rebuilds that retain the last good generation on failure. They also check
 ordinary RPC, coexisting renderable and composite RPC results with a named slot
 and a stateful client child, and the separate hydrated React Server Function call.
+These fixtures do not prove full HTML streaming in every case. The isolated
+[packed-package smoke test](../../tests/release-e2e.test.ts) has passed on Linux
+and Windows for Router and Start build-and-serve paths; it does not establish
+complete platform or framework parity or full Linux framework and browser gates.
 
 Verified CSS-only dev updates can replace one or more emitted stylesheets
 without losing client state. Forge parses the candidate sheets with Bun before
@@ -255,6 +316,16 @@ when a missing candidate within the admitted app or package boundary appears.
 After a successful graph change, stale files and unrelated siblings no longer
 trigger rebuilds. The [route split fixture](../tanstack-start/native-auto-route-components.test.ts)
 separately verifies grouped local main, error, pending, and not-found components
-with matched SSR preloads and stylesheets and styled browser navigation.
-Imported components and ambiguous or unsupported closures remain eager;
-arbitrary route-property splitting is not supported.
+with matched SSR preloads and stylesheets and styled browser navigation. It
+also exercises inactive stylesheet prefetch and activation for verified route
+assets, as well as targeted retry, cascade, and nonce-only CSP cases. An unknown
+or ambiguous style nonce cannot be inferred from a script nonce, and stylesheet
+loading can fail under CSP. Unprovable asset graphs or stylesheet order fall
+back to eager output.
+Eligible pure imported components have separate transform and runtime coverage;
+ambiguous or unsupported closures remain eager. Arbitrary route-property
+splitting is not supported. The [compiler tests](../../crates/forge-start-compiler/tests/analysis.rs)
+cover supported stable middleware selectors and reject unstable predicates or
+opaque shapes with diagnostics. The mixed middleware fixture checks that a
+getter-based unstable predicate is rejected before it or application code runs;
+arbitrary dynamic middleware is not supported.

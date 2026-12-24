@@ -1,0 +1,11 @@
+import { createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { createRootRoute, createRouter, Link, Outlet, RouterProvider } from "@tanstack/react-router";
+import { Route } from "./route";
+import { forgePrefetchStylesheet } from "./styles";
+const rootRoute = createRootRoute({ component: () => createElement("main", null, createElement("p", { className: "cascade-proof", id: "current" }, "Current"), createElement(Link, { to: "/", preload: false }, "Home"), createElement(Link, { to: "/reports", preload: false }, "Reports"), createElement(Outlet)) });
+Route.update({ id: "/reports", path: "/reports", getParentRoute: () => rootRoute });
+const router = createRouter({ routeTree: rootRoute.addChildren([Route]), defaultPreload: false });
+globalThis.testRouter = router;
+globalThis.prefetchStyle = forgePrefetchStylesheet;
+createRoot(document.getElementById("root")).render(createElement(RouterProvider, { router }));

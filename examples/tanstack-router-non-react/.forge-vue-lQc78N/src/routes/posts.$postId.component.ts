@@ -1,0 +1,1 @@
+Reflect.set(globalThis, "componentLoaded", true); export const component = () => null;

@@ -1,0 +1,18 @@
+/* examples/tanstack-start/.native-auto-group-build-CYebf5/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-auto-group-build-CYebf5/src/group.css */
+.group-report {
+  color: #5b172d;
+}
+
+/* examples/tanstack-start/.native-auto-group-build-CYebf5/src/group-override.css */
+.group-report {
+  color: #115395;
+}

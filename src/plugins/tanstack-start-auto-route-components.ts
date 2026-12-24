@@ -51,6 +51,40 @@ interface Path {
   traverse(visitors: Record<string, (path: Path) => void>): void;
 }
 
+interface AutoRouteGroup {
+  target: string;
+  virtualContents: string;
+  names: string[];
+  css: string[];
+  dependencies: string[];
+}
+
+export function orderedAutoRouteStyles(groups: readonly (readonly string[])[]) {
+  const edges = new Map<string, Set<string>>();
+  const incoming = new Map<string, number>();
+  for (const group of groups) {
+    for (const href of group) {
+      if (!edges.has(href)) edges.set(href, new Set());
+      if (!incoming.has(href)) incoming.set(href, 0);
+    }
+    for (let index = 1; index < group.length; index++) {
+      const previous = group[index - 1]!;
+      const next = group[index]!;
+      if (previous === next || edges.get(previous)!.has(next)) continue;
+      edges.get(previous)!.add(next);
+      incoming.set(next, incoming.get(next)! + 1);
+    }
+  }
+  const order: string[] = [];
+  while (order.length < incoming.size) {
+    const next = [...incoming].find(([href, count]) => count === 0 && !order.includes(href));
+    if (!next) return;
+    order.push(next[0]);
+    for (const href of edges.get(next[0])!) incoming.set(href, incoming.get(href)! - 1);
+  }
+  return order;
+}
+
 function containsMetaProperty(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
   if (Array.isArray(value)) return value.some(containsMetaProperty);
@@ -80,6 +114,15 @@ export function ordinaryGeneratedRoutes(tree: string) {
   return routes;
 }
 
+/**
+ * Start build handoff: register every group's target and virtualContents in
+ * autoRouteModules. Analyze each target separately in browserArtifacts; verify
+ * every group is non-eager, then pass their ordered CSS lists back in group order
+ * for the final build and reverify each group. Union the groups' preloads and CSS
+ * in order for the route manifest. dependencies lists direct virtual-module import
+ * specifiers, not transitive assets. The top-level target and virtualContents alias
+ * the first group for existing single-group consumers.
+ */
 export function importedRouteComponent(root: string, capabilities?: { local?: boolean }) {
   const app = createRequire(resolve(root, "package.json"));
   const start = createRequire(app.resolve("@tanstack/react-start/package.json"));
@@ -91,10 +134,18 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
   const { default: traverse } = dce("@babel/traverse") as {
     default(ast: unknown, visitors: Record<string, (path: Path) => void>): void;
   };
-  return (file: string, id: string, source: string, css: readonly string[] = []) => {
+  const transformGroup = (
+    file: string,
+    id: string,
+    source: string,
+    css: readonly string[],
+    groupIndex?: number,
+    targetIndex = 0,
+    orderedCss = false,
+  ) => {
     if (!/\.[jt]sx?$/.test(file) || !source.includes("createFileRoute") || /\beval\b/.test(source))
       return;
-    let result: { contents: string; target: string; virtualContents?: string } | undefined;
+    let result: { contents: string; group: AutoRouteGroup; groupIndices: number[] } | undefined;
     try {
       traverse(
         parse(source, {
@@ -148,6 +199,7 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
             )
               return;
             let names = ["component", "errorComponent", "pendingComponent", "notFoundComponent"];
+            let groupIndices = [0];
             const groupingProperties = options.properties?.filter(
               ({ key }) => (key?.name ?? key?.value) === "codeSplitGroupings",
             );
@@ -174,12 +226,14 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               );
               const flattened = groups.flat();
               if (new Set(flattened).size !== flattened.length) return;
-              names =
-                groups.find((group) =>
-                  options.properties?.some(({ key }) =>
-                    group.includes(String(key?.name ?? key?.value)),
-                  ),
-                ) ?? [];
+              groupIndices = groups.flatMap((group, index) =>
+                options.properties?.some(({ key }) =>
+                  group.includes(String(key?.name ?? key?.value)),
+                )
+                  ? [index]
+                  : [],
+              );
+              names = groups[groupIndex ?? groupIndices[0] ?? -1] ?? [];
             }
             const properties =
               options.properties?.filter(({ key }) =>
@@ -224,17 +278,20 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   path.node.id?.type === "Identifier" &&
                   parent?.node.type === "VariableDeclaration" &&
                   parent.node.kind === "const" &&
-                  parent.node.declarations?.length === 1 &&
                   parent.parentPath?.node.type === "Program" &&
-                  [
-                    "ArrowFunctionExpression",
-                    "FunctionExpression",
-                    "StringLiteral",
-                    "NumericLiteral",
-                    "BooleanLiteral",
-                    "NullLiteral",
-                    "BigIntLiteral",
-                  ].includes(path.node.init?.type ?? "")
+                  parent.node.declarations?.every(
+                    (declaration) =>
+                      declaration.id?.type === "Identifier" &&
+                      [
+                        "ArrowFunctionExpression",
+                        "FunctionExpression",
+                        "StringLiteral",
+                        "NumericLiteral",
+                        "BooleanLiteral",
+                        "NullLiteral",
+                        "BigIntLiteral",
+                      ].includes(declaration.init?.type ?? ""),
+                  )
                 )
                   return parent.node;
               };
@@ -290,6 +347,11 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                 for (const [name, node] of candidates) {
                   const candidate = program.bindings[name]!;
                   if (
+                    (node.type === "VariableDeclaration" &&
+                      node.declarations?.some(
+                        (declaration) =>
+                          !declaration.id?.name || candidates.get(declaration.id.name) !== node,
+                      )) ||
                     candidate.referencePaths.some(
                       (reference) =>
                         !views.some(({ view }) => reference.node === view) &&
@@ -304,7 +366,7 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   }
                 }
               }
-              const moved = [...candidates.values()];
+              const moved = [...new Set(candidates.values())];
               if (moved.some(containsMetaProperty)) return;
               if (
                 program.path.node.body?.some(
@@ -378,15 +440,28 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   !importedAst.program.body.every(
                     (node) =>
                       ["ExportNamedDeclaration", "ExportDefaultDeclaration"].includes(node.type) &&
-                      node.declaration?.type === "FunctionDeclaration",
+                      (node.declaration?.type === "FunctionDeclaration" ||
+                        (node.type === "ExportNamedDeclaration" &&
+                          node.declaration?.type === "VariableDeclaration" &&
+                          node.declaration.kind === "const" &&
+                          node.declaration.declarations?.length &&
+                          node.declaration.declarations.every(
+                            (item) =>
+                              item.id?.type === "Identifier" &&
+                              ["ArrowFunctionExpression", "FunctionExpression"].includes(
+                                item.init?.type ?? "",
+                              ),
+                          ))),
                   )
                 )
                   continue;
                 const exported = new Set(
-                  importedAst.program.body.map((node) =>
+                  importedAst.program.body.flatMap((node) =>
                     node.type === "ExportDefaultDeclaration"
-                      ? "default"
-                      : node.declaration?.id?.name,
+                      ? ["default"]
+                      : node.declaration?.type === "VariableDeclaration"
+                        ? node.declaration.declarations!.map((item) => item.id?.name)
+                        : [node.declaration?.id?.name],
                   ),
                 );
                 if (
@@ -402,6 +477,9 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   continue;
                 deferredImports.add(declaration);
               }
+              const orderedDeferredImports = [...deferredImports].sort(
+                (left, right) => left.start - right.start,
+              );
               const shared: string[] = [];
               for (const [name, candidate] of bindings) {
                 if (
@@ -421,19 +499,27 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               }
               const aliases = shared.map((name) => ({
                 name,
-                alias: scope.generateUid(`forgeShared_${name}`),
+                alias: scope.generateUid(
+                  `forgeShared_${targetIndex ? `${targetIndex}_` : ""}${name}`,
+                ),
               }));
-              const target = `${file}.forge-auto-route${extname(file)}`;
+              const target = resolve(
+                dirname(file),
+                `.${basename(file)}.forge-auto-route${targetIndex ? `-${targetIndex}` : ""}${extname(file)}`,
+              );
               if (lstatSync(target, { throwIfNoEntry: false })) return;
               const from = `./${basename(target)}`;
               const lazy = scope.generateUid("forgeLazyRouteComponent");
               const lazyFn = scope.generateUid("forgeLazyFn");
               const loadCss = scope.generateUid("forgeLoadRouteStylesheet");
+              const wrap = scope.generateUid("forgeWrapRouteComponent");
+              const createElement = scope.generateUid("forgeCreateElement");
+              const insertionEffect = scope.generateUid("forgeUseInsertionEffect");
               const loadView = `import(${JSON.stringify(from)})`;
               const hasComponents = views.some(({ name }) => name !== "loader");
               const load =
                 css.length && hasComponents
-                  ? `Promise.all([${loadView}, ${css.map((href) => `${loadCss}(${JSON.stringify(href)})`).join(", ")}]).then(([module]) => module)`
+                  ? `Promise.all([${loadView}, ${css.map((href) => `${loadCss}(${JSON.stringify(href)}${orderedCss ? `, ${JSON.stringify(id)}` : ""})`).join(", ")}]).then(([module]) => module)`
                   : loadView;
               const imports =
                 `import { ${[
@@ -441,14 +527,20 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   ...(views.some(({ name }) => name === "loader") ? [`lazyFn as ${lazyFn}`] : []),
                 ].join(", ")} } from "${routerPackage}";` +
                 (css.length && hasComponents
-                  ? `\nimport { forgeLoadStylesheet as ${loadCss} } from "${autoRouteStylesId}";`
+                  ? `\nimport { ${orderedCss ? "forgePrefetchStylesheet" : "forgeLoadStylesheet"} as ${loadCss}${orderedCss ? `, forgeWrapRouteComponent as ${wrap}` : ""} } from "${autoRouteStylesId}";`
+                  : "") +
+                (orderedCss && css.length && hasComponents
+                  ? `\nimport { createElement as ${createElement}, useInsertionEffect as ${insertionEffect} } from "react";`
                   : "");
               const edits = [
                 ...moved.map((node) => ({ ...node, text: "" })),
-                ...[...deferredImports].map((node) => ({ ...node, text: "" })),
+                ...orderedDeferredImports.map((node) => ({
+                  ...node,
+                  text: "",
+                })),
                 ...views.map(({ property, view, name }) => ({
                   ...view,
-                  text: `${property.shorthand ? `${name}: ` : ""}${name === "loader" ? lazyFn : lazy}(() => ${name === "loader" ? loadView : load}, ${JSON.stringify(name)})`,
+                  text: `${property.shorthand ? `${name}: ` : ""}${orderedCss && css.length && name !== "loader" ? `${wrap}(` : ""}${name === "loader" ? lazyFn : lazy}(() => ${name === "loader" ? loadView : load}, ${JSON.stringify(name)})${orderedCss && css.length && name !== "loader" ? `, ${JSON.stringify(css)}, ${createElement}, ${insertionEffect})` : ""}`,
                 })),
               ].sort((left, right) => right.start - left.start);
               const contents =
@@ -467,13 +559,26 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               const componentView = views.find(({ name }) => name === "component");
               const virtualContents = [
                 sharedImport,
-                ...[...deferredImports].map((node) => source.slice(node.start, node.end)),
+                ...orderedDeferredImports.map((node) => source.slice(node.start, node.end)),
                 ...moved
                   .sort((left, right) => left.start - right.start)
                   .map((node) => source.slice(node.start, node.end)),
                 `export { ${views.map(({ view, name }) => `${view.name} as ${name}`).join(", ")}${componentView ? `, ${componentView.view.name} as default` : ""} };`,
               ].join("\n");
-              result = { contents, target, virtualContents };
+              result = {
+                contents,
+                group: {
+                  target,
+                  virtualContents,
+                  names: views.map(({ name }) => name),
+                  css: hasComponents ? [...css] : [],
+                  dependencies: [
+                    ...(aliases.length ? [`./${basename(file)}`] : []),
+                    ...orderedDeferredImports.map((node) => String(node.source!.value)),
+                  ],
+                },
+                groupIndices,
+              };
               return;
             }
           },
@@ -483,5 +588,41 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
       return;
     }
     return result;
+  };
+  return (
+    file: string,
+    id: string,
+    source: string,
+    css: readonly string[] | readonly (readonly string[])[] = [],
+  ) => {
+    const groupCss = (index: number): readonly string[] =>
+      Array.isArray(css[0])
+        ? ((css as readonly (readonly string[])[])[index] ?? [])
+        : (css as readonly string[]);
+    const orderedCss = Array.isArray(css[0]);
+    const first = transformGroup(file, id, source, groupCss(0), undefined, 0, orderedCss);
+    if (!first) return;
+    const groups = [first.group];
+    let contents = first.contents;
+    for (const index of first.groupIndices.slice(1)) {
+      const next = transformGroup(
+        file,
+        id,
+        contents,
+        groupCss(groups.length),
+        index,
+        groups.length,
+        orderedCss,
+      );
+      if (!next) return;
+      contents = next.contents;
+      groups.push(next.group);
+    }
+    return {
+      contents,
+      target: first.group.target,
+      virtualContents: first.group.virtualContents,
+      groups,
+    };
   };
 }

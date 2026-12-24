@@ -10,6 +10,19 @@ import {
 } from "../../src/plugins/tanstack-flight-modules";
 
 const root = import.meta.dir;
+
+function spawnFlightScript(script: string, env?: NodeJS.ProcessEnv) {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(script);
+  child.stdin.end();
+  return child;
+}
 const source = join(root, "counter.tsx");
 const boundary = {
   id: "counter",
@@ -145,11 +158,7 @@ test("round-trips rich captures through the official Parcel reply codec", async 
       method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(encoded)}
     }));
     console.log(JSON.stringify({ status: response.status, body: await response.text() }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -217,12 +226,7 @@ test("round-trips a rich captured server reference in Chrome", async () => {
       const script = `${setup}
         const response = ${path === "/flight" ? "new Response(renderToReadableStream(bound, { onError: () => {} }))" : `await dispatchFlightServerFunction(new Request("https://example.test/action", { method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(body)} }))`};
         console.log(JSON.stringify({ status: response.status, body: Buffer.from(await response.arrayBuffer()).toString("base64") }));`;
-      const child = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-        cwd: root,
-        env: { ...process.env, NODE_ENV: "production" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const child = spawnFlightScript(script, { ...process.env, NODE_ENV: "production" });
       const [output, error, exitCode] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -284,11 +288,7 @@ test("dispatches shared object captures through the pinned Parcel decoder", asyn
       body: ${JSON.stringify(encoded)}
     }));
     console.log(JSON.stringify({ status: response.status, body: await response.text() }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -319,11 +319,7 @@ test("dispatches the maximum capture count alongside bounded ordinary arguments"
       results.push({ status: response.status, body: await response.text() });
     }
     console.log(JSON.stringify(results));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -365,11 +361,7 @@ test("round-trips Parcel numeric capture markers and ordinary negative zero with
       body: ${JSON.stringify(encoded)}
     }));
     console.log(JSON.stringify({ status: response.status, body: await response.text() }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -417,11 +409,7 @@ test("real Flight runtime rejects cyclic captures and oversized encoded argument
       await response.body?.cancel();
     }
     console.log(JSON.stringify({ cyclicRejected, statuses, calls }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -454,11 +442,7 @@ test("bounds encoded captures before binding and leaves room for call arguments"
       results.push({ status: response.status, body: await response.text() });
     }
     console.log(JSON.stringify({ oversizedRejected, results }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -533,24 +517,11 @@ test("round-trips an ordinary $forge capture through a rendered action reference
         !(value.nested instanceof Date) ? "preserved" : "lost";
     }
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);`;
-  const render = Bun.spawn(
-    [
-      "bun",
-      "--no-env-file",
-      "--conditions=react-server",
-      "-e",
-      `${setup}
+  const render = spawnFlightScript(`${setup}
     const nested = { $forge: ["Date", "2024-01-02T03:04:05.000Z"] };
     const bound = bindFlightFileFunction(action, { $forge: "ordinary", other: 1, nested, again: nested });
     const stream = renderToReadableStream(bound, { onError: () => {} });
-    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`,
-    ],
-    {
-      cwd: root,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`);
   const [output, error, exitCode] = await Promise.all([
     new Response(render.stdout).text(),
     new Response(render.stderr).text(),
@@ -596,24 +567,11 @@ test("round-trips an ordinary $forge capture through a rendered action reference
     else Reflect.deleteProperty(globalThis, "parcelRequire");
   }
   expect(typeof encoded).toBe("string");
-  const dispatch = Bun.spawn(
-    [
-      "bun",
-      "--no-env-file",
-      "--conditions=react-server",
-      "-e",
-      `${setup}
+  const dispatch = spawnFlightScript(`${setup}
     const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
       method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#0123456789abcdef01234567" }, body: ${JSON.stringify(encoded)}
     }));
-    console.log(JSON.stringify({ status: response.status, body: await response.text() }));`,
-    ],
-    {
-      cwd: root,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+    console.log(JSON.stringify({ status: response.status, body: await response.text() }));`);
   const [dispatchOutput, dispatchError, dispatchExit] = await Promise.all([
     new Response(dispatch.stdout).text(),
     new Response(dispatch.stderr).text(),
@@ -635,13 +593,7 @@ test("round-trips Date captures at the logical depth limit", async () => {
       return value instanceof Date && value.toISOString() === "2024-01-02T03:04:05.000Z" ? depth : -1;
     }
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);`;
-  const render = Bun.spawn(
-    [
-      "bun",
-      "--no-env-file",
-      "--conditions=react-server",
-      "-e",
-      `${setup}
+  const render = spawnFlightScript(`${setup}
     const references = [], rejected = [];
     for (const depth of [62, 63, 64, 65]) {
       let value = new Date("2024-01-02T03:04:05.000Z");
@@ -649,14 +601,7 @@ test("round-trips Date captures at the logical depth limit", async () => {
       try { references.push(bindFlightFileFunction(action, value)); } catch { rejected.push(depth); }
     }
     const stream = renderToReadableStream(references, { onError: () => {} });
-    console.log(JSON.stringify({ rejected, flight: Buffer.from(await new Response(stream).arrayBuffer()).toString("base64") }));`,
-    ],
-    {
-      cwd: root,
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+    console.log(JSON.stringify({ rejected, flight: Buffer.from(await new Response(stream).arrayBuffer()).toString("base64") }));`);
   const [output, error, exitCode] = await Promise.all([
     new Response(render.stdout).text(),
     new Response(render.stderr).text(),
@@ -760,11 +705,7 @@ test("renders and calls a captured reference through the pinned Parcel codecs", 
     const bound = bindFlightFileFunction(action, shared, shared);
     const stream = renderToReadableStream(bound, { onError: () => {} });
     console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -1151,11 +1092,7 @@ test("captured references remain unavailable to native form dispatch", async () 
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);
     const response = await dispatchNativeForm(new Request("https://example.test/form", { method: "POST" }));
     console.log(response.status);`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -1190,11 +1127,7 @@ test("dispatches ordinary actions and native forms from the same registry", asyn
       method: "POST", headers: { origin: "https://example.test" }, body: fields
     }));
     console.log(JSON.stringify({ status: action.status, body: await action.text(), form }));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -1207,7 +1140,56 @@ test("dispatches ordinary actions and native forms from the same registry", asyn
   expect(result.form).toEqual([5, "p/form", id, 0]);
 });
 
-test("validates native form scalars and opaque keys before invoking either dispatcher", async () => {
+test("rejects malformed or unauthorized native form graphs before action invocation", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const script = `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; return "called"; });
+    sealFlightServerFunctions();
+    const graph = await encodeFlightFormState(new Uint8Array([1, 2]));
+    const results = {};
+    for (const kind of ["registered", "configured"]) {
+      const statuses = [];
+      for (const variant of ["json", "shape", "unreachable", "cycle", "tag", "typed", "base64", "oversize", "binary", "duplicate", "extra", "origin", "id", "key"]) {
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", variant === "key" ? "invalid" : "p/form");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: variant === "id" ? "forge:action#missing" : "forge:action#submit", bound: "$@1" }));
+        const values = { json: "{", shape: "[]", unreachable: '[[0],[[0,[]]]]', cycle: '[[5,0],[[0,[[5,0]]]]]', tag: '[[5,0],[[1,[["$forge",[2,"bad"]]]]]]',
+          typed: encodeProjectedFlightFormState({ $forge: ["Uint16Array", [1]] }),
+          base64: encodeProjectedFlightFormState({ $forge: ["Blob", ["!", "text/plain"]] }),
+          oversize: await encodeFlightFormState("x".repeat(33_000)) };
+        fields.set("$ACTION_forge:forge-state-v1", variant === "binary" ? new File(["x"], "state") : values[variant] ?? graph);
+        if (variant === "duplicate") fields.append("$ACTION_forge:forge-state-v1", graph);
+        if (variant === "extra") fields.set("$ACTION_forge:1", "[0]");
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: variant === "origin" ? "https://other.test" : "https://example.test" }, body: fields });
+        const result = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        statuses.push((result.response ?? result).status ?? 200);
+      }
+      results[kind] = statuses;
+    }
+    console.log(JSON.stringify({ results, calls }));`;
+  const process = spawnFlightScript(script);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({
+    results: {
+      registered: [400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 403, 404, 400],
+      configured: [400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 403, 400, 400],
+    },
+    calls: 0,
+  });
+});
+
+test("validates native form state and opaque keys before invoking either dispatcher", async () => {
   const id = "forge:action#submit";
   const generated = createTanStackFlightModules({
     root,
@@ -1218,7 +1200,9 @@ test("validates native form scalars and opaque keys before invoking either dispa
     let calls = 0;
     registerFlightServerFunction("submit", async (previous) => {
       calls++;
-      return Object.is(previous, -0) ? "negative-zero" : JSON.stringify(previous);
+      if (Object.is(previous, -0)) return "negative-zero";
+      if (typeof previous === "bigint" || (typeof previous === "number" && !Number.isFinite(previous))) return String(previous);
+      return JSON.stringify(previous);
     });
     sealFlightServerFunctions();
     async function submit(kind, bound, key = "p/other?query=1#fragment", origin = "https://example.test", actionId = ${JSON.stringify(id)}) {
@@ -1235,9 +1219,9 @@ test("validates native form scalars and opaque keys before invoking either dispa
     const results = {};
     for (const kind of ["registered", "configured"]) {
       const valid = [];
-      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]']) valid.push(await submit(kind, bound));
+      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
       const invalid = [];
-      for (const bound of ['[1e400]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$@1"]', '["$n42"]', '[{}]', '[[]]', '[]', '[1,2]']) invalid.push(await submit(kind, bound));
+      for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,2]']) invalid.push(await submit(kind, bound));
       const keys = [];
       for (const key of ["", "ordinary", "k" + "1".repeat(33), "p" + "x".repeat(2048)]) keys.push(await submit(kind, '[0]', key));
       results[kind] = { valid, invalid, keys, crossOrigin: await submit(kind, '[0]', 'k1234567890123456789', 'https://other.test'), unknown: await submit(kind, '[0]', 'k1234567890123456789', 'https://example.test', 'forge:action#missing') };
@@ -1258,8 +1242,21 @@ test("validates native form scalars and opaque keys before invoking either dispa
   ]);
   expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
   const expected = {
-    valid: ["0", "negative-zero", "negative-zero", '"$-0"', "true", "null"],
-    invalid: Array(10).fill(400),
+    valid: [
+      "0",
+      "negative-zero",
+      "negative-zero",
+      '"$-0"',
+      "true",
+      "null",
+      "Infinity",
+      "-Infinity",
+      "NaN",
+      "42",
+      "{}",
+      "[]",
+    ],
+    invalid: Array(4).fill(400),
     keys: Array(4).fill(400),
     crossOrigin: 403,
   };
@@ -1268,7 +1265,7 @@ test("validates native form scalars and opaque keys before invoking either dispa
       registered: { ...expected, unknown: 404 },
       configured: { ...expected, unknown: 400 },
     },
-    calls: 12,
+    calls: 24,
   });
 });
 
@@ -1599,11 +1596,7 @@ test("rejects untrusted Parcel tokens and non-capture object arguments", async (
       await response.body?.cancel();
     }
     console.log(JSON.stringify(statuses));`;
-  const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-e", script], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -1798,10 +1791,7 @@ test.each(["browser", "ssr"] as const)(
             method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#${id}" }, body: ${JSON.stringify(init.body)}
           }));
           console.log(JSON.stringify({ status: response.status, body: Buffer.from(await response.arrayBuffer()).toString("base64") }));`;
-          const child = Bun.spawn(
-            ["bun", "--no-env-file", "--conditions=react-server", "-e", script],
-            { cwd: root, stdout: "pipe", stderr: "pipe" },
-          );
+          const child = spawnFlightScript(script);
           const [output, error, exitCode] = await Promise.all([
             new Response(child.stdout).text(),
             new Response(child.stderr).text(),

@@ -428,8 +428,9 @@ fn write_lowering(
         let browser = lower_browser_caller_for_framework(source, syntax, id, framework)?;
         Ok((browser, ssr, provider))
     });
-    let Ok((browser, ssr, provider)) = result else {
-        return Ok(fail(1, "unsupported isolated server function module"));
+    let (browser, ssr, provider) = match result {
+        Ok(result) => result,
+        Err(error) => return Ok(lowering_failure(&error)),
     };
     let mut stdout = io::stdout().lock();
     writeln!(
@@ -464,8 +465,9 @@ fn write_many_result(
         forge_start_compiler::ServerFunctionLoweringError,
     >,
 ) -> io::Result<ExitCode> {
-    let Ok(result) = result else {
-        return Ok(fail(1, "unsupported isolated server function module"));
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return Ok(lowering_failure(&error)),
     };
     let mut stdout = io::stdout().lock();
     writeln!(
@@ -497,6 +499,18 @@ fn write_many_result(
     }
     stdout.flush()?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn lowering_failure(error: &forge_start_compiler::ServerFunctionLoweringError) -> ExitCode {
+    let code = if matches!(
+        error,
+        forge_start_compiler::ServerFunctionLoweringError::UnstableMiddlewarePredicate
+    ) {
+        5
+    } else {
+        1
+    };
+    fail(code, &error.to_string())
 }
 
 fn fail(code: u8, message: &str) -> ExitCode {

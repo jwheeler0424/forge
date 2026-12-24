@@ -689,7 +689,8 @@ export const handlers = {
           const action = await enhanced;
           expect(action.request().isNavigationRequest()).toBe(false);
           expect(action.status()).toBe(200);
-          expect(await action.json()).toBe(2);
+          expect(action.headers()["content-type"]).toBe("text/x-component");
+          expect(action.headers()["x-forge-flight-form-state"]).toBe("1");
           await page.locator("#native-form-state").filter({ hasText: /^2$/ }).waitFor();
           expect(posts).toEqual(["/native-form", "/native-form"]);
           expect(errors).toEqual([]);
@@ -1161,6 +1162,17 @@ test.each(["component", "renderServerComponent"])(
         return new Response(completion);
       },
     });
+    const parcelGlobals = [
+      "parcelRequire",
+      ...(generation ? [`__forgeParcel_${generation}`] : []),
+    ].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+    for (const [name] of parcelGlobals) {
+      Object.defineProperty(globalThis, name, {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+    }
     try {
       await Promise.all([
         cp(join(import.meta.dir, "src"), join(root, "src"), {
@@ -1299,9 +1311,16 @@ test.each(["component", "renderServerComponent"])(
         await server.stop(true);
       }
     } finally {
-      gate.resolve();
-      await gateServer.stop(true);
-      await rm(root, { recursive: true, force: true });
+      try {
+        gate.resolve();
+        await gateServer.stop(true);
+        await rm(root, { recursive: true, force: true });
+      } finally {
+        for (const [name, previous] of parcelGlobals) {
+          if (previous) Object.defineProperty(globalThis, name, previous);
+          else Reflect.deleteProperty(globalThis, name);
+        }
+      }
     }
   },
   35_000,

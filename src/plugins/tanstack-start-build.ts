@@ -46,13 +46,77 @@ import {
   autoRouteStylesId,
   importedRouteComponent,
   ordinaryGeneratedRoutes,
+  orderedAutoRouteStyles,
 } from "./tanstack-start-auto-route-components.ts";
+
+type VerifiedAutoRoute = { targets: readonly string[]; css: readonly string[][] };
 
 type AutoRouteComponents = {
   transform: ReturnType<typeof importedRouteComponent>;
-  targets: Map<string, string>;
-  verified?: ReadonlyMap<string, readonly string[]>;
+  targets: Map<string, readonly string[]>;
+  routes?: Set<string>;
+  verified?: ReadonlyMap<string, VerifiedAutoRoute>;
+  styles?: string;
 };
+
+function autoRouteStyles(verified: ReadonlyMap<string, VerifiedAutoRoute>) {
+  const order = orderedAutoRouteStyles([...verified.values()].flatMap(({ css }) => css));
+  if (!order) return;
+  return `const forgeRouteStyleOrder = ${JSON.stringify(order)};
+const forgeRouteStyles = new Map();
+function forgeActivateRouteStylesheet(record) {
+  record.link.media = record.media;
+  if (record.existing && record.existing !== record.link) record.existing.remove();
+  record.existing = undefined;
+}
+function forgeLoadStylesheet(href) {
+  return forgePrefetchStylesheet(href).then(() => forgeActivateRouteStylesheet(forgeRouteStyles.get(href)));
+}
+function forgePrefetchStylesheet(href) {
+  const previous = forgeRouteStyles.get(href);
+  if (previous?.link.isConnected) return previous.ready;
+  const url = new URL(href, location.href).href;
+  const existing = [...document.querySelectorAll('link[rel="stylesheet"]')].find(link => link.href === url && !link.disabled);
+  const link = existing ? existing.cloneNode(false) : document.createElement("link");
+  const record = { link, existing, media: existing?.media ?? "", count: 0, ready: undefined };
+  const ready = new Promise((resolve, reject) => {
+    link.addEventListener("load", resolve, { once: true });
+    link.addEventListener("error", () => {
+      if (forgeRouteStyles.get(href) === record) forgeRouteStyles.delete(href);
+      link.remove();
+      reject(new Error("Start stylesheet failed: " + href));
+    }, { once: true });
+  });
+  record.ready = ready;
+  forgeRouteStyles.set(href, record);
+  link.rel = "stylesheet";
+  link.media = "not all";
+  const styleNonces = new Set([...document.querySelectorAll('style[nonce], link[rel="stylesheet"][nonce]')].map(style => style.nonce).filter(Boolean));
+  const nonce = existing ? existing.nonce : (styleNonces.size === 1 ? [...styleNonces][0] : undefined);
+  if (nonce) link.nonce = nonce;
+  link.href = href;
+  const index = forgeRouteStyleOrder.indexOf(href);
+  const next = [...document.querySelectorAll('link[rel="stylesheet"]')].find(item => {
+    const position = forgeRouteStyleOrder.findIndex(candidate => new URL(candidate, location.href).href === item.href);
+    return position > index && index >= 0;
+  });
+  if (existing) existing.after(link); else if (next) next.before(link); else document.head.append(link);
+  return ready;
+}
+function forgeWrapRouteComponent(component, css, createElement, useInsertionEffect) {
+  function RouteComponent(props) {
+    useInsertionEffect(() => {
+      const records = css.map(href => forgeRouteStyles.get(href)).filter(Boolean);
+      for (const record of records) { record.count++; forgeActivateRouteStylesheet(record); }
+      return () => { for (const record of records) { if (--record.count === 0) record.link.media = "not all"; } };
+    }, []);
+    return createElement(component, props);
+  }
+  RouteComponent.preload = () => component.preload?.();
+  return RouteComponent;
+}
+export { forgeLoadStylesheet, forgePrefetchStylesheet, forgeWrapRouteComponent };`;
+}
 
 type MiddlewareSyntax = {
   type: string;
@@ -160,6 +224,10 @@ function hasUnprovenFlightUse(
     init?: Node;
     object?: Node;
     property?: Node;
+    argument?: Node;
+    expression?: Node;
+    consequent?: Node;
+    alternate?: Node;
     computed?: boolean;
     specifiers?: Node[];
     importKind?: string;
@@ -318,7 +386,86 @@ function hasUnprovenFlightUse(
               factoryBinding.referencePaths.every(
                 (reference) => reference === routerFactory.parentPath,
               );
-            if (!useLoaderData && !children) unsafe = true;
+            if (!useLoaderData && !children) {
+              unsafe = true;
+              continue;
+            }
+            if (!children || !rootBinding || !parent || !addChildren) continue;
+            const isTreeElement = (reference: Path) => {
+              let current = reference;
+              while (current.parentPath && current.parentPath.node !== parent.node) {
+                const container = current.parentPath;
+                if (
+                  container.node.type !== "ArrayExpression" &&
+                  !(
+                    container.node.type === "SpreadElement" &&
+                    container.node.argument === current.node
+                  ) &&
+                  !(
+                    container.node.type === "ParenthesizedExpression" &&
+                    container.node.expression === current.node
+                  ) &&
+                  !(
+                    container.node.type === "ConditionalExpression" &&
+                    (container.node.consequent === current.node ||
+                      container.node.alternate === current.node)
+                  )
+                )
+                  return false;
+                current = container;
+              }
+              return current.parentPath?.node === parent.node;
+            };
+            for (const rootReference of rootBinding.referencePaths) {
+              const rootParent = rootReference.parentPath;
+              if (
+                rootParent &&
+                rootParent.node === addChildren.node.callee &&
+                rootParent.node.object === rootReference.node
+              )
+                continue;
+              const parentProperty = rootParent?.parentPath;
+              const routeOptions = parentProperty?.parentPath;
+              const childCall = routeOptions?.parentPath;
+              const childFactoryName = childCall?.node.callee?.name;
+              const childFactoryBinding = childFactoryName
+                ? childCall?.scope.getBinding(childFactoryName)
+                : undefined;
+              const childDeclaration = childCall?.parentPath;
+              const childName = childDeclaration?.node.id?.name;
+              const childBinding = childName && childDeclaration?.scope.getBinding(childName);
+              if (
+                rootParent?.node.type !== "ArrowFunctionExpression" ||
+                rootParent.node.body !== rootReference.node ||
+                parentProperty?.node.type !== "ObjectProperty" ||
+                parentProperty.node.computed ||
+                parentProperty.node.key?.name !== "getParentRoute" ||
+                routeOptions?.node.type !== "ObjectExpression" ||
+                childCall?.node.type !== "CallExpression" ||
+                childFactoryBinding?.path.node.type !== "ImportSpecifier" ||
+                childFactoryBinding.path.node.imported?.name !== "createRoute" ||
+                childFactoryBinding.path.parentPath?.node.source?.value !==
+                  "@tanstack/react-router" ||
+                childDeclaration?.node.type !== "VariableDeclarator" ||
+                !childBinding ||
+                !childBinding.constant ||
+                childBinding.path.node !== childDeclaration.node ||
+                childDeclaration.parentPath?.parentPath?.node.type === "ExportNamedDeclaration" ||
+                !childBinding.referencePaths.every((reference) => {
+                  const member = reference.parentPath;
+                  return (
+                    isTreeElement(reference) ||
+                    (member?.node.type === "MemberExpression" &&
+                      member.node.object === reference.node &&
+                      !member.node.computed &&
+                      member.node.property?.name === "useLoaderData" &&
+                      member.parentPath?.node.type === "CallExpression" &&
+                      member.parentPath.node.callee === member.node)
+                  );
+                })
+              )
+                unsafe = true;
+            }
           }
         }
       }
@@ -635,12 +782,15 @@ function nativePlugin(
           if (resolved) return { path: resolved };
         });
       }
-      builder.onResolve({ filter: /\.forge-auto-route\.[jt]sx?$/ }, ({ path, resolveDir }) => {
-        const target = resolve(resolveDir, path);
-        if (autoRouteModules.has(target)) return { path: target };
-      });
-      builder.onLoad({ filter: /\.forge-auto-route\.[jt]sx?$/ }, ({ path }) => {
-        const contents = autoRouteModules.get(path);
+      builder.onResolve(
+        { filter: /\.forge-auto-route(?:-\d+)?\.[jt]sx?$/ },
+        ({ path, resolveDir }) => {
+          const target = resolve(resolveDir, path);
+          if (autoRouteModules.has(target)) return { path: target };
+        },
+      );
+      builder.onLoad({ filter: /\.forge-auto-route(?:-\d+)?\.[jt]sx?$/ }, ({ path }) => {
+        const contents = autoRouteModules.get(resolve(path));
         if (contents !== undefined) return loadLowered(path, contents);
       });
       if (runtime === "vue" && browser) {
@@ -689,7 +839,11 @@ function nativePlugin(
                 )
               : tree;
           const linked = lazyRoutes ? linkLazyRoutes(contents, lazyRoutes, ownedStyles) : contents;
-          if (autoComponents) ordinaryRoutes = ordinaryGeneratedRoutes(contents);
+          if (autoComponents) {
+            ordinaryRoutes = ordinaryGeneratedRoutes(contents);
+            const ids = /^export const forgeRoutes = (\[.*\]);$/m.exec(contents)?.[1];
+            if (ids) for (const id of JSON.parse(ids) as string[]) autoComponents.routes?.add(id);
+          }
           return { contents: linked, loader: "js", resolveDir: root };
         }
         const module = modules.get(path)!;
@@ -745,14 +899,14 @@ function nativePlugin(
               throw new Error("Forge TanStack Start: unsupported Flight route dispatcher");
             return {
               contents:
-                `import { dispatchRegisteredNativeForm } from "forge-start:flight-stream";\n` +
+                `import { dispatchRegisteredNativeForm, nativeFormJsonResponse } from "forge-start:flight-stream";\n` +
                 source.slice(0, terminal.start) +
                 `(async (ctx) => {
                   if (!ctx.response && ctx.request === request && request.method === "POST" && !request.bodyUsed && !request.body?.locked && request.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data;") && !new Map(${JSON.stringify([...flightSource.nativeForms])}).has(pathname)) {
                     const form = await dispatchRegisteredNativeForm(request);
                     if (form.handled) {
                       if (form.response) return form.response;
-                      if (request.headers.get("accept") === "application/json") return Response.json(form.direct ? null : form.formState[0], { headers: { "cache-control": "no-store" } });
+                      if (request.headers.get("accept") === "application/json") return nativeFormJsonResponse(form.direct ? null : form.formState[0]);
                       ctx.context = safeObjectMerge(ctx.context, form.direct ? { __forgeNativeFormExecuted: true } : { __forgeNativeFormState: form.formState });
                     }
                   }
@@ -972,12 +1126,15 @@ function nativePlugin(
               path,
               routeId,
               source,
-              autoComponents.verified?.get(routeId),
+              autoComponents.verified?.get(routeId)?.css,
             );
             if (split) {
-              if (split.virtualContents !== undefined)
-                autoRouteModules.set(resolve(split.target), split.virtualContents);
-              autoComponents.targets.set(routeId, split.target);
+              for (const { target, virtualContents } of split.groups)
+                autoRouteModules.set(resolve(target), virtualContents);
+              autoComponents.targets.set(
+                routeId,
+                split.groups.map(({ target }) => target),
+              );
               return loadLowered(path, split.contents);
             }
           }
@@ -1181,11 +1338,16 @@ function linkLazyRoutes(
   return `${browserStylesheetLoader}\n${linked}`;
 }
 
+function normalizedBuildPath(path: string) {
+  return resolve(path).replace(/^[A-Z]:/, (drive) => drive.toLowerCase());
+}
+
 function browserArtifacts(
   client: BuildOutput,
   lazyRoutes: ReadonlyMap<string, string>,
   clientPrefix: string,
   boundaries: readonly string[] = [],
+  autoRoutes?: ReadonlyMap<string, readonly string[]>,
 ) {
   const entries = client.outputs.filter(
     (output) => output.kind === "entry-point" && output.path.endsWith(".js"),
@@ -1272,13 +1434,12 @@ function browserArtifacts(
   const chunksByEntry = new Map<string, string>();
   for (const [name, metadata] of graph) {
     if (metadata.entryPoint && name.endsWith(".js") && assets.get(name)?.output.kind === "chunk") {
-      chunksByEntry.set(resolve(metadata.entryPoint), name);
+      chunksByEntry.set(normalizedBuildPath(metadata.entryPoint), name);
     }
   }
-  const routePreloads = new Map<string, { preloads: string[]; css: string[] }>();
-  for (const [id, file] of lazyRoutes) {
-    const chunk = chunksByEntry.get(resolve(file));
-    if (!chunk || preloadNames.has(chunk)) continue;
+  const lazyAssets = (file: string) => {
+    const chunk = chunksByEntry.get(normalizedBuildPath(file));
+    if (!chunk || preloadNames.has(chunk)) return;
     const scripts = staticScripts(chunk);
     const preloads = [...scripts]
       .filter((name) => !preloadNames.has(name))
@@ -1286,19 +1447,75 @@ function browserArtifacts(
     const css = [...stylesForScripts(scripts)]
       .filter((name) => !rootStyles.has(name))
       .map((name) => `${clientPrefix}${name}`);
-    routePreloads.set(id, { preloads, css });
+    return { preloads, css };
+  };
+  const routePreloads = new Map<string, NonNullable<ReturnType<typeof lazyAssets>>>();
+  for (const [id, file] of lazyRoutes) {
+    const assets = lazyAssets(file);
+    if (assets) routePreloads.set(id, assets);
+  }
+  const autoRouteCss = new Map<string, string[][]>();
+  for (const [id, files] of autoRoutes ?? []) {
+    const groups = files.map(lazyAssets);
+    if (!groups.every((group) => group?.preloads.length)) continue;
+    const preloads = new Set<string>();
+    const groupCss: string[][] = [];
+    for (const group of groups) {
+      if (!group) continue;
+      for (const preload of group.preloads) preloads.add(preload);
+      groupCss.push(group.css);
+    }
+    const nonempty = groupCss.filter((css) => css.length);
+    if (
+      nonempty.length &&
+      nonempty.every((css) => JSON.stringify(css) === JSON.stringify(nonempty[0]))
+    ) {
+      const inputs = client.metafile.inputs;
+      const owners = Object.values(inputs).filter((input) =>
+        input.imports.some(
+          (edge) =>
+            edge.kind === "dynamic-import" &&
+            edge.entryPoint &&
+            normalizedBuildPath(edge.entryPoint) === normalizedBuildPath(files[0]!),
+        ),
+      );
+      const direct = owners[0]?.imports.filter((edge) => inputs[edge.path]?.format === "css") ?? [];
+      const sheets = nonempty[0]!.map((href) => graph.get(posix.basename(href)));
+      if (
+        owners.length === 1 &&
+        direct.length &&
+        direct.every(
+          (edge) =>
+            edge.kind === "import-statement" &&
+            !edge.external &&
+            !inputs[edge.path]!.imports.length,
+        ) &&
+        sheets.length === 1 &&
+        sheets[0] &&
+        !sheets[0].imports.length &&
+        JSON.stringify(Object.keys(sheets[0].inputs)) ===
+          JSON.stringify(direct.map((edge) => edge.path))
+      ) {
+        for (let index = 0; index < groupCss.length; index++) groupCss[index] = [...nonempty[0]!];
+      }
+    }
+    const css = orderedAutoRouteStyles(groupCss);
+    if (!css) continue;
+    routePreloads.set(id, { preloads: [...preloads], css });
+    autoRouteCss.set(id, groupCss);
   }
   return {
     assets: [...assets.values()],
     eagerInputs: new Set(
       [...preloadNames].flatMap((name) =>
-        Object.keys(graph.get(name)?.inputs ?? {}).map((file) => resolve(file)),
+        Object.keys(graph.get(name)?.inputs ?? {}).map(normalizedBuildPath),
       ),
     ),
     clientUrl: `${clientPrefix}${entryName}`,
     preloads: [...preloadNames].map((name) => `${clientPrefix}${name}`),
     css: [...rootStyles].map((name) => `${clientPrefix}${name}`),
     routePreloads,
+    autoRouteCss,
     flightDeps: new Map(
       boundaries.map((boundary) => {
         const scripts = staticScripts(boundary);
@@ -1684,7 +1901,7 @@ async function prepareFlight(
   const functionDispatch = () => `
     ${[...new Set([...formSources, ...[...consumerActions].sort()])].map((source) => `import ${JSON.stringify(source)};`).join("\n")}
     import { sealFlightServerFunctions } from "forge-start:flight-functions";
-    export { dispatchFlightServerFunction, dispatchRegisteredNativeForm } from "forge-start:flight-functions";
+    export { dispatchFlightServerFunction, dispatchRegisteredNativeForm, encodeFlightFormState } from "forge-start:flight-functions";
     ${nativeForms.size ? 'export { dispatchNativeForm } from "forge-start:flight-functions";' : ""}
     sealFlightServerFunctions();
   `;
@@ -2553,13 +2770,11 @@ export async function buildTanStackStart({
             : new Map([
                 ...browserModules,
                 ...(autoComponents?.verified &&
-                [...autoComponents.verified.values()].some((css) => css.length)
-                  ? [
-                      [
-                        autoRouteStylesId,
-                        `${browserStylesheetLoader}\nexport { forgeLoadStylesheet };`,
-                      ] as const,
-                    ]
+                autoComponents.styles &&
+                [...autoComponents.verified.values()].some(({ css }) =>
+                  css.some((group) => group.length),
+                )
+                  ? [[autoRouteStylesId, autoComponents.styles] as const]
                   : []),
                 [
                   browserEntryId,
@@ -2585,6 +2800,7 @@ export async function buildTanStackStart({
                         : `
       import { StartClient } from "@tanstack/react-start/client";
       import { hydrateRoot } from "react-dom/client";
+      ${rsc ? 'import { decodeFlightFormState } from "virtual:tanstack-rsc-browser-decode";\n      if (globalThis.__forgeNativeFormState !== undefined) globalThis.__forgeNativeFormState = decodeFlightFormState(globalThis.__forgeNativeFormState);' : ""}
       hydrateRoot(document, <StartClient />${rsc ? ", { formState: globalThis.__forgeNativeFormState }" : ""});
     `,
                 ],
@@ -2729,6 +2945,13 @@ export async function buildTanStackStart({
             export async function dispatchRegisteredNativeForm(request) {
               return (await renderProvider()).dispatchRegisteredNativeForm(request);
             }
+            export async function encodeFlightFormState(state) {
+              return (await renderProvider()).encodeFlightFormState(state);
+            }
+            export async function nativeFormJsonResponse(state) {
+              const scalar = state === null || typeof state === "string" || typeof state === "boolean" || (typeof state === "number" && Number.isFinite(state) && !Object.is(state, -0));
+              return Response.json(scalar ? state : { $forgeFormState: JSON.parse(await encodeFlightFormState(state)) }, { headers: { "cache-control": "no-store" } });
+            }
             ${
               nativeForms
                 ? `export async function dispatchNativeForm(request) {
@@ -2770,12 +2993,12 @@ export async function buildTanStackStart({
                     nativeFormsId,
                     nativeForms
                       ? `${nativeFormReferences(false)}
-              import { dispatchNativeForm } from "forge-start:flight-stream";
+              import { dispatchNativeForm, nativeFormJsonResponse } from "forge-start:flight-stream";
               export async function delegateNativeForm(request, next) {
                 const state = await dispatchNativeForm(request);
                 if (state instanceof Response) return state;
                 if (request.headers.get("accept") === "application/json") {
-                  return Response.json(state[0], { headers: { "cache-control": "no-store" } });
+                  return nativeFormJsonResponse(state[0]);
                 }
                 return next({ context: { __forgeNativeFormState: state } });
               }
@@ -2806,7 +3029,8 @@ export async function buildTanStackStart({
           try {
             const options = {
               signal: request.signal, nonce: router.options.ssr?.nonce, formState,
-              bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + (Object.is(formState[0], -0) ? "[-0," + JSON.stringify(formState.slice(1)).slice(1) : JSON.stringify(formState)).replaceAll("<", "\\\\u003c") + ";",
+              progressiveChunkSize: ${rsc.mayRenderActions} || formState || formPaths.has(new URL(request.url).pathname) ? Infinity : undefined,
+              bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + await encodeFlightFormState(formState) + ";",
             };
             const stream = await renderToReadableStream(<StartServer router={router} />, options);
             if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
@@ -2824,7 +3048,7 @@ export async function buildTanStackStart({
         `
             : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};`
         }
-        ${rsc ? 'import { dispatchFlightServerFunction, openFlight, requestMayRenderActions, withFlightRequest } from "forge-start:flight-stream";' : ""}
+        ${rsc ? 'import { dispatchFlightServerFunction, encodeFlightFormState, openFlight, requestMayRenderActions, withFlightRequest } from "forge-start:flight-stream";' : ""}
         ${flightDevGeneration ? 'export { withFlightRevision } from "forge-start:flight-stream";' : ""}
         if (typeof handler?.fetch !== "function") throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
         const assets = new Map(${JSON.stringify(artifacts?.assets.map(({ url, type }) => [url, type]).sort(([left], [right]) => left!.localeCompare(right!)) ?? [])});
@@ -2933,38 +3157,57 @@ export async function buildTanStackStart({
     !lazyRouteCss
   ) {
     const transform = importedRouteComponent(root, { local: true });
-    const targets = new Map<string, string>();
+    const targets: AutoRouteComponents["targets"] = new Map();
+    const routes = new Set<string>();
     const candidate = await buildClient(undefined, undefined, false, undefined, {
       transform,
       targets,
+      routes,
     });
-    const withTargets = (entries: ReadonlyMap<string, string>) =>
-      new Map([...lazyRoutes, ...entries]);
-    const candidateArtifacts = browserArtifacts(candidate, withTargets(targets), clientPrefix);
-    const verified = new Map<string, readonly string[]>();
-    for (const [id, file] of targets) {
-      const assets = candidateArtifacts.routePreloads.get(id);
-      if (assets?.preloads.length && !candidateArtifacts.eagerInputs.has(resolve(file))) {
-        verified.set(id, assets.css);
+    const candidateArtifacts = browserArtifacts(candidate, lazyRoutes, clientPrefix, [], targets);
+    const verified = new Map<string, VerifiedAutoRoute>();
+    for (const [id, files] of targets) {
+      const css = candidateArtifacts.autoRouteCss.get(id);
+      if (
+        css &&
+        css.every((group) => JSON.stringify(group) === JSON.stringify(css[0])) &&
+        files.every((file) => !candidateArtifacts.eagerInputs.has(normalizedBuildPath(file)))
+      ) {
+        verified.set(id, { targets: files, css });
       }
     }
-    if (verified.size) {
-      const finalTargets = new Map<string, string>();
+    const nestedStyles = [...verified].some(
+      ([id, route]) =>
+        route.css.some((group) => group.length) &&
+        (!routes.size ||
+          [...routes].some(
+            (other) =>
+              (id !== "/" && other !== id && other.startsWith(id.endsWith("/") ? id : `${id}/`)) ||
+              (other !== "/" &&
+                id !== other &&
+                id.startsWith(other.endsWith("/") ? other : `${other}/`)),
+          )),
+    );
+    const styles = nestedStyles ? undefined : autoRouteStyles(verified);
+    if (verified.size && styles) {
+      const finalTargets: AutoRouteComponents["targets"] = new Map();
       const final = await buildClient(undefined, undefined, false, undefined, {
         transform,
         targets: finalTargets,
         verified,
+        styles,
       });
-      const checked = browserArtifacts(final, withTargets(finalTargets), clientPrefix);
+      const checked = browserArtifacts(final, lazyRoutes, clientPrefix, [], finalTargets);
       if (
-        [...verified].every(([id, css]) => {
-          const file = finalTargets.get(id);
-          const assets = checked.routePreloads.get(id);
+        [...verified].every(([id, { targets, css }]) => {
+          const files = finalTargets.get(id);
           return (
-            file &&
-            assets?.preloads.length &&
-            !checked.eagerInputs.has(resolve(file)) &&
-            JSON.stringify(assets.css) === JSON.stringify(css)
+            files?.length === targets.length &&
+            files.every(
+              (file, index) =>
+                file === targets[index] && !checked.eagerInputs.has(normalizedBuildPath(file)),
+            ) &&
+            JSON.stringify(checked.autoRouteCss.get(id)) === JSON.stringify(css)
           );
         })
       ) {

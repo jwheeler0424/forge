@@ -1143,15 +1143,15 @@ fn server_targets_project_proven_runtime_middleware_choices() {
         const before = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { before: true } }));
         const left = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { left: true } }));
         const right = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-right' } }));
-        const group = middleware({ type: 'function' }).middleware([before, globalThis.pickLeft ? left : right]);
-        export const lookup = make().middleware([globalThis.pickGroup ? group : left]).handler(() => 'private-handler');
+        const group = middleware({ type: 'function' }).middleware([before, true ? left : right]);
+        export const lookup = make().middleware([false ? group : left]).handler(() => 'private-handler');
     ";
     let browser = lower_browser_caller(source, Syntax::Ts, "lookup-id".into()).unwrap();
     let ssr = lower_ssr_caller(source, Syntax::Ts, "lookup-id").unwrap();
     let provider = lower_server_provider(source, Syntax::Ts, "lookup-id", "action.ts").unwrap();
     for code in [&browser, &ssr, &provider.code] {
-        assert!(code.contains(".middleware([before, globalThis.pickLeft ? left : right])"));
-        assert!(code.contains(".middleware([globalThis.pickGroup ? group : left]).handler("));
+        assert!(code.contains(".middleware([before, true ? left : right])"));
+        assert!(code.contains(".middleware([false ? group : left]).handler("));
     }
     for caller in [&browser, &ssr] {
         assert!(caller.contains("left: true"));
@@ -1161,11 +1161,11 @@ fn server_targets_project_proven_runtime_middleware_choices() {
 
     for unsupported in [
         source.replace("left : right", "left : unknown()"),
-        source.replace("globalThis.pickLeft", "choose(left)"),
-        source.replace("globalThis.pickLeft", "choose()"),
+        source.replace("true ? left", "choose(left) ? left"),
+        source.replace("true ? left", "choose() ? left"),
         source.replace(
-            "before, globalThis.pickLeft ? left : right",
-            "left, globalThis.pickLeft ? left : right",
+            "before, true ? left : right",
+            "left, true ? left : right",
         ),
     ] {
         assert!(lower_browser_caller(&unsupported, Syntax::Ts, "lookup-id".into()).is_err());
@@ -1179,15 +1179,15 @@ fn multi_action_projects_proven_runtime_middleware_choices() {
         const before = middleware({ type: 'function' }).client(({ next }) => next());
         const left = middleware({ type: 'function' }).client(({ next }) => next());
         const right = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-right' } }));
-        const group = middleware({ type: 'function' }).middleware([before, globalThis.pickLeft ? left : right]);
-        export const first = make().middleware([globalThis.pickGroup ? group : left, right]).handler(() => 'private-first');
-        export const second = make().middleware([right, group]).handler(() => 'private-second');
+        const group = middleware({ type: 'function' }).middleware([before, true ? left : right]);
+        export const first = make().middleware([false ? group : left, right]).handler(() => 'private-first');
+        export const second = make().middleware([right, left]).handler(() => 'private-second');
     ";
     let file = "action.ts";
     let baseline = lower_many_server_functions_for_file(
         &source
-            .replace("globalThis.pickLeft ? left : right", "left")
-            .replace("globalThis.pickGroup ? group : left", "group"),
+            .replace("true ? left : right", "left")
+            .replace("false ? group : left", "group"),
         Syntax::Ts,
         file,
     )
@@ -1207,14 +1207,14 @@ fn multi_action_projects_proven_runtime_middleware_choices() {
     }
     for caller in [&lowered.browser, &lowered.ssr] {
         assert_eq!(caller.matches("const group =").count(), 1);
-        assert!(caller.contains(".middleware([before, globalThis.pickLeft ? left : right])"));
+        assert!(caller.contains(".middleware([before, true ? left : right])"));
         for (binding, middleware, provider) in [
             (
                 "first",
-                "globalThis.pickGroup ? group : left, right",
+                "false ? group : left, right",
                 &lowered.providers[0],
             ),
-            ("second", "right, group", &lowered.providers[1]),
+            ("second", "right, left", &lowered.providers[1]),
         ] {
             assert!(caller.contains(&format!(
                 "export const {binding} = make().middleware([{middleware}]).handler(__forgeCallerRpc(\"{}\"));",
@@ -1225,8 +1225,8 @@ fn multi_action_projects_proven_runtime_middleware_choices() {
     }
     for unsupported in [
         source.replace("left : right", "left : unknown()"),
-        source.replace("globalThis.pickLeft", "choose(left)"),
-        source.replace("[before, globalThis.pickLeft", "[left, globalThis.pickLeft"),
+        source.replace("true ? left", "choose(left) ? left"),
+        source.replace("[before, true", "[left, true"),
     ] {
         assert_eq!(
             lower_many_server_functions_for_file(&unsupported, Syntax::Ts, file),
@@ -1273,11 +1273,13 @@ fn projects_statically_proven_conditional_middleware_arrays() {
             .contains("private-second")
     );
 
+    let nested_choice = source.replace(": [client]", ": [false ? client : server]");
+    assert!(lower_browser_caller(&nested_choice, Syntax::Ts, "first-id".into()).is_ok());
+
     for rejected in [
         source.replace("(true)", "choose()"),
         source.replace(": [client]", ": makeArray()"),
         source.replace(": [client]", ": [client, client]"),
-        source.replace(": [client]", ": [globalThis.choose ? client : server]"),
     ] {
         assert_eq!(
             lower_browser_caller(&rejected, Syntax::Ts, "first-id".into()),
@@ -1453,7 +1455,7 @@ fn projects_negated_alias_in_mixed_middleware_graph() {
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
         const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
-        const flag = globalThis.pick;
+        const flag = true;
         export const first = createServerFn().middleware(!flag ? [client] : [server]).handler(() => 'private-handler');
     ";
     let lowered =
@@ -1478,21 +1480,330 @@ fn projects_negated_alias_in_mixed_middleware_graph() {
 }
 
 #[test]
+fn rejects_unstable_mixed_middleware_predicates_for_both_callers() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next());
+        const choice = globalThis.flip && true;
+        export const first = createServerFn().middleware(choice ? [client, server] : [server]).handler(() => 1);
+    ";
+    for dynamic in [
+        source.to_owned(),
+        source
+            .replace("const choice = globalThis.flip && true;", "")
+            .replace("choice ? [client, server]", "globalThis.flip ? [client, server]"),
+        source.replace(
+            "export const first = createServerFn().middleware(choice ? [client, server] : [server])",
+            "const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, server] : [server]);\n        export const first = createServerFn().middleware([group])",
+        ),
+    ] {
+        assert_eq!(
+            lower_browser_caller(&dynamic, Syntax::Ts, "first-id".into()),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+        assert_eq!(
+            lower_ssr_caller(&dynamic, Syntax::Ts, "first-id"),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+        assert_eq!(
+            lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+    }
+
+    let stable = source.replace("globalThis.flip", "true || false");
+    assert!(lower_browser_caller(&stable, Syntax::Ts, "first-id".into()).is_ok());
+    assert!(lower_ssr_caller(&stable, Syntax::Ts, "first-id").is_ok());
+    assert!(lower_many_server_functions_for_file(&stable, Syntax::Ts, "action.ts").is_ok());
+}
+
+#[test]
+fn projects_logical_combinations_of_proven_mixed_middleware_predicates() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
+        const flag = true;
+        const choice = (flag && false) || (true ?? false);
+        export const first = createServerFn().middleware(choice ? [client, server] : [server, client]).handler(() => 'private-handler');
+        export const second = createServerFn().middleware((!false && true) ? [client] : [server]).handler(() => 'private-second');
+    ";
+    let lowered =
+        lower_many_server_functions_for_file(source, Syntax::Ts, "src/action.ts").unwrap();
+    for code in [
+        &lowered.browser,
+        &lowered.ssr,
+        &lowered.providers[0].provider.code,
+    ] {
+        let flag = code.find("const flag = true;").unwrap();
+        let choice = code
+            .find("const choice = (flag && false) || (true ?? false);")
+            .unwrap();
+        let selector = code
+            .find("choice ? [client, server] : [server, client]")
+            .unwrap();
+        assert!(flag < choice && choice < selector);
+    }
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("!false && true"));
+        assert!(caller.contains("client-effect"));
+        assert!(!caller.contains("private-"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-effect")
+    );
+    assert!(!lowered.providers[1].provider.code.contains("const choice"));
+
+    let single = source.split_once("export const second").unwrap().0;
+    let browser = lower_browser_caller(single, Syntax::Ts, "first-id".into()).unwrap();
+    let ssr = lower_ssr_caller(single, Syntax::Ts, "first-id").unwrap();
+    let provider = lower_server_provider(single, Syntax::Ts, "first-id", "src/action.ts").unwrap();
+    for code in [&browser, &ssr, &provider.code] {
+        assert!(code.contains("(flag && false) || (true ?? false)"));
+    }
+    for caller in [&browser, &ssr] {
+        assert!(!caller.contains("private-"));
+    }
+
+    for unsupported in [
+        source.replace("flag && false", "flag && choose()"),
+        source.replace("flag && false", "flag && privateValue"),
+        source.replace("!false && true", "!false && choose()"),
+        source.replace("!false && true", "!false && privateValue"),
+        source.replace("const flag =", "let flag ="),
+        source.replace("const flag =", "const globalThis = {}; const flag ="),
+        source.replace("flag && false", "flag && globalThis[privateValue]"),
+        source.replace("flag && false", "flag && (globalThis.second = true)"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&unsupported, Syntax::Ts, "src/action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
+fn projects_shared_short_circuited_dynamic_predicates() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const choice = true || globalThis.mustNotRun;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, server] : [server]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware(false && globalThis.mustNotRun ? [server] : [group]).handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    for code in [&lowered.browser, &lowered.ssr] {
+        assert!(code.contains("true || globalThis.mustNotRun"));
+        assert!(code.contains("false && globalThis.mustNotRun"));
+        assert!(!code.contains("private-"));
+    }
+    for provider in &lowered.providers {
+        assert!(provider.provider.code.contains("true || globalThis.mustNotRun"));
+    }
+    for unsafe_source in [
+        source.replace("true || globalThis.mustNotRun", "false || globalThis.mustNotRun"),
+        source.replace("false && globalThis.mustNotRun", "true && globalThis.mustNotRun"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&unsafe_source, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+    }
+}
+
+#[test]
+fn rejects_dynamic_predicate_aliases_shared_by_action_providers() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const flag = globalThis.flip;
+        const choice = flag && true;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 1);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    for dynamic in [
+        source.to_owned(),
+        source
+            .replace("const flag = globalThis.flip;", "")
+            .replace("flag && true", "globalThis.flip && true"),
+        source.replace("flag && true", "!flag || false"),
+        source.replace("flag && true", "flag ?? false"),
+        source.replace(
+            ".client(({ next }) => next())",
+            ".server(({ next }) => next())",
+        ),
+    ] {
+        let unshared = dynamic.replace(
+            "export const second = createServerFn().middleware([group])",
+            "export const second = createServerFn().middleware([client])",
+        );
+        if dynamic.contains(".client(") {
+            assert_eq!(
+                lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts"),
+                Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+            );
+            assert_eq!(
+                lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts"),
+                Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+            );
+            continue;
+        }
+        assert!(lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts").is_ok());
+        assert_eq!(
+            lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+    for initializer in [
+        "true",
+        "!false",
+        "true && false",
+        "false || true",
+        "true ?? false",
+    ] {
+        let stable = source.replace("globalThis.flip", initializer);
+        assert!(lower_many_server_functions_for_file(&stable, Syntax::Ts, "action.ts").is_ok());
+    }
+}
+
+#[test]
+fn rejects_shared_dynamic_predicates_in_distinct_action_guards() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const flag = globalThis.flip;
+        const choice = !flag || false;
+        export const first = createServerFn().middleware(choice ? [client] : []).handler(() => 1);
+        export const second = createServerFn().middleware(choice ? [] : [client]).handler(() => 2);
+    ";
+    assert_eq!(
+        lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+
+    let independent = source.replace(
+        "middleware(choice ? [] : [client])",
+        "middleware(globalThis.other ? [] : [client])",
+    );
+    assert_eq!(
+        lower_many_server_functions_for_file(&independent, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+
+    let stable = source.replace("globalThis.flip", "true && !false");
+    assert!(lower_many_server_functions_for_file(&stable, Syntax::Ts, "action.ts").is_ok());
+}
+
+#[test]
+fn rejects_dynamic_selectors_in_shared_middleware() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware((globalThis.flip && true) ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 1);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let unshared = source.replace(
+        "export const second = createServerFn().middleware([group])",
+        "export const second = createServerFn().middleware([client])",
+    );
+    assert_eq!(
+        lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+    assert_eq!(
+        lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+    );
+    let stable = source.replace("globalThis.flip", "true");
+    assert!(lower_many_server_functions_for_file(&stable, Syntax::Ts, "action.ts").is_ok());
+}
+
+#[test]
+fn projects_slot_choices_inside_whole_array_choices() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
+        const tail = createMiddleware({ type: 'function' }).server(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(true ? [false ? client : server, tail] : [server, tail]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    let expression = "true ? [false ? client : server, tail] : [server, tail]";
+    for code in [
+        &lowered.browser,
+        &lowered.ssr,
+        &lowered.providers[0].provider.code,
+    ] {
+        assert!(code.contains(expression));
+        assert_eq!(code.matches("const client =").count(), 1);
+    }
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("client-effect"));
+        assert!(!caller.contains("private-"));
+    }
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("private-effect")
+    );
+    assert!(!lowered.providers[1].provider.code.contains(expression));
+
+    for dynamic in [
+        source.replace("true ? [false ?", "globalThis.outer ? [false ?"),
+        source.replace("[false ?", "[globalThis.inner ?"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+        let shared = dynamic.replace(
+            "export const second = createServerFn().handler(",
+            "export const second = createServerFn().middleware([group]).handler(",
+        );
+        assert_eq!(
+            lower_many_server_functions_for_file(&shared, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
+        );
+    }
+    for rejected in [
+        source.replace("client : server, tail", "client : tail, tail"),
+        source.replace("[false ?", "[choose() ?"),
+        source.replace("[false ?", "[globalThis[secret] ?"),
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(&rejected, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+        );
+    }
+}
+
+#[test]
 fn projects_runtime_whole_array_middleware_choices() {
     let source = r"
         import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
         const client = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
         const server = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
-        const group = middleware({ type: 'function' }).middleware((globalThis.pick /* keep */) ? [client, server] : [server, client]);
-        export const first = make().middleware(globalThis.useGroup ? [group] : []).handler(() => 'private-first');
+        const group = middleware({ type: 'function' }).middleware((true /* keep */) ? [client, server] : [server, client]);
+        export const first = make().middleware(false ? [group] : []).handler(() => 'private-first');
     ";
-    let nested = ".middleware((globalThis.pick /* keep */) ? [client, server] : [server, client])";
-    let roots = ".middleware(globalThis.useGroup ? [group] : []).handler(";
+    let nested = ".middleware((true /* keep */) ? [client, server] : [server, client])";
+    let roots = ".middleware(false ? [group] : []).handler(";
     let browser = lower_browser_caller(source, Syntax::Ts, "first-id".into()).unwrap();
     let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
     let provider = lower_server_provider(source, Syntax::Ts, "first-id", "action.ts").unwrap();
     let multi =
-        format!("{source}\nexport const second = make().middleware([group]).handler(() => 2);");
+        format!("{source}\nexport const second = make().middleware([client]).handler(() => 2);");
     let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, "action.ts").unwrap();
     for caller in [&browser, &ssr, &lowered.browser, &lowered.ssr] {
         assert!(caller.contains(nested));
@@ -1503,7 +1814,7 @@ fn projects_runtime_whole_array_middleware_choices() {
     assert!(provider.code.contains(nested));
     assert!(provider.code.contains(roots));
     assert!(lowered.providers[0].provider.code.contains(roots));
-    assert!(lowered.providers[1].provider.code.contains(nested));
+    assert!(!lowered.providers[1].provider.code.contains(nested));
 }
 
 #[test]
@@ -1511,7 +1822,7 @@ fn projects_proven_whole_array_predicate_aliases_in_source_order() {
     let source = r"
         import { createMiddleware as middleware, createServerFn as make } from '@tanstack/react-start';
         const client = middleware({ type: 'function' }).client(({ next }) => next());
-        const flag = (globalThis.pick /* snapshot */);
+        const flag = (true /* snapshot */);
         const group = middleware({ type: 'function' }).middleware(flag ? [client] : []);
         const pick = (flag);
         export const first = make().middleware(pick ? [group] : [client]).handler(() => 'private-first');
@@ -1521,7 +1832,7 @@ fn projects_proven_whole_array_predicate_aliases_in_source_order() {
     let ssr = lower_ssr_caller(source, Syntax::Ts, "first-id").unwrap();
     let provider = lower_server_provider(source, Syntax::Ts, "first-id", file).unwrap();
     let multi =
-        format!("{source}\nexport const second = make().middleware([group]).handler(() => 2);");
+        format!("{source}\nexport const second = make().middleware([client]).handler(() => 2);");
     let lowered = lower_many_server_functions_for_file(&multi, Syntax::Ts, file).unwrap();
     for code in [
         &browser,
@@ -1533,7 +1844,7 @@ fn projects_proven_whole_array_predicate_aliases_in_source_order() {
     ] {
         let client = code.find("const client =").unwrap();
         let flag = code
-            .find("const flag = (globalThis.pick /* snapshot */);")
+            .find("const flag = (true /* snapshot */);")
             .unwrap();
         let group = code.find(".middleware(flag ? [client] : [])").unwrap();
         let pick = code.find("const pick = (flag);").unwrap();
@@ -1542,13 +1853,13 @@ fn projects_proven_whole_array_predicate_aliases_in_source_order() {
         assert_eq!(code.matches("const flag =").count(), 1);
     }
     let second = &lowered.providers[1].provider.code;
-    assert!(second.contains("const flag ="));
+    assert!(!second.contains("const flag ="));
     assert!(!second.contains("const pick ="));
 
     for unsupported in [
         source.replace("const flag", "let flag"),
-        source.replace("globalThis.pick", "choose()"),
-        source.replace("globalThis.pick", "pick"),
+        source.replace("true /* snapshot */", "choose() /* snapshot */"),
+        source.replace("true /* snapshot */", "pick /* snapshot */"),
         source.replace("const flag", "const globalThis = true; const flag"),
         source.replace("const flag", "const unused = globalThis.other; const flag"),
         source.replace("const flag", "const flag: boolean"),

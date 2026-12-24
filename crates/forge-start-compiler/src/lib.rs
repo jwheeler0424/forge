@@ -195,6 +195,8 @@ pub enum ServerFunctionLoweringError {
     Syntax(AnalysisError),
     /// The module is not entirely within the isolated lowering subset.
     UnsupportedModule,
+    /// A middleware predicate cannot safely be evaluated in multiple modules.
+    UnstableMiddlewarePredicate,
     /// The ID is empty or contains bytes outside `[A-Za-z0-9_-]`.
     InvalidFunctionId,
 }
@@ -206,6 +208,9 @@ impl fmt::Display for ServerFunctionLoweringError {
             Self::UnsupportedModule => {
                 formatter.write_str("Unsupported isolated server function module")
             }
+            Self::UnstableMiddlewarePredicate => formatter.write_str(
+                "Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks",
+            ),
             Self::InvalidFunctionId => {
                 formatter.write_str("Server function ID must match [A-Za-z0-9_-]+")
             }
@@ -823,6 +828,25 @@ impl ManyModuleParts<'_, '_> {
         (selected, declarations)
     }
 
+    fn duplicates_unstable_declarations(
+        &self,
+        declarations: &[SourceSpan],
+        used: &HashSet<u32>,
+    ) -> bool {
+        self.predicates.iter().any(|alias| {
+            !alias.stable
+                && used.contains(&alias.declaration.start)
+                && declarations.contains(&alias.declaration)
+        }) || self.middleware.iter().any(|binding| {
+            binding
+                .nested
+                .as_ref()
+                .is_some_and(|array| array.unstable_selector)
+                && used.contains(&binding.declaration.start)
+                && declarations.contains(&binding.declaration)
+        })
+    }
+
     fn caller_declarations(
         &self,
         source: &str,
@@ -892,6 +916,9 @@ fn lower_many_with_middleware(
             .map(|(_, id)| *id)
             .ok_or(UnsupportedModule)?;
         let (selected, declarations) = parts.middleware_dependencies(semantic, *export_span);
+        if parts.duplicates_unstable_declarations(&declarations, &used_declarations) {
+            return Err(UnsupportedModule);
+        }
         used_declarations.extend(declarations.iter().copied().map(|span| span.start));
         if declarations.is_empty() && symbol_used_in(semantic, middleware_factory, *export_span) {
             return Err(UnsupportedModule);
@@ -916,6 +943,9 @@ fn lower_many_with_middleware(
             module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
         let plan =
             isolated_plan(&program, &isolated_semantic, start_module).ok_or(UnsupportedModule)?;
+        if let Some(client) = &plan.client_middleware {
+            client.validate_predicates()?;
+        }
         roots += plan.middleware_root_count;
         if let Some(client) = &plan.client_middleware {
             client_bindings.extend(selected);
@@ -1318,6 +1348,9 @@ fn lower_caller(
     let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
     let start_module = framework.start_module();
     let isolated = isolated_plan(&program, &semantic, start_module).ok_or(UnsupportedModule)?;
+    if let Some(client) = &isolated.client_middleware {
+        client.validate_predicates()?;
+    }
     let plan = isolated.function;
     let export_name = plan.export_name;
     let method = match plan.method {
@@ -2103,6 +2136,13 @@ struct ClientMiddleware {
 }
 
 impl ClientMiddleware {
+    fn validate_predicates(&self) -> Result<(), ServerFunctionLoweringError> {
+        if middleware_arrays(&self.roots, &self.bindings).any(|array| array.unstable_selector) {
+            return Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate);
+        }
+        Ok(())
+    }
+
     fn new(
         aliases: &[PredicateAlias],
         semantic: &Semantic<'_>,
@@ -2167,6 +2207,7 @@ struct MiddlewareBinding {
 struct PredicateAlias {
     symbol: SymbolId,
     declaration: SourceSpan,
+    stable: bool,
 }
 
 fn predicate_dependencies(
@@ -2223,7 +2264,29 @@ impl PredicateScope<'_> {
         has_value_use.then_some(PredicateAlias {
             symbol,
             declaration: SourceSpan::from_oxc(statement.span()),
+            stable: self.stable(declarator.init.as_ref()?),
         })
+    }
+
+    fn stable(self, test: &Expression<'_>) -> bool {
+        match test.without_parentheses() {
+            Expression::BooleanLiteral(_) => true,
+            Expression::Identifier(reference) => resolved_symbol(self.scoping, reference)
+                .is_some_and(|symbol| {
+                    self.aliases
+                        .iter()
+                        .any(|alias| alias.symbol == symbol && alias.stable)
+                }),
+            Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
+                self.stable(&unary.argument)
+            }
+            Expression::LogicalExpression(logical)
+                if matches!(logical.operator.as_str(), "&&" | "||" | "??") =>
+            {
+                self.stable(&logical.left) && self.stable(&logical.right)
+            }
+            _ => false,
+        }
     }
 
     fn projectable(self, test: &Expression<'_>) -> bool {
@@ -2233,6 +2296,11 @@ impl PredicateScope<'_> {
                 .is_some_and(|symbol| self.aliases.iter().any(|alias| alias.symbol == symbol)),
             Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
                 self.projectable(&unary.argument)
+            }
+            Expression::LogicalExpression(logical)
+                if matches!(logical.operator.as_str(), "&&" | "||" | "??") =>
+            {
+                self.projectable(&logical.left) && self.projectable(&logical.right)
             }
             Expression::StaticMemberExpression(member) if !member.optional => {
                 matches!(&member.object, Expression::Identifier(reference)
@@ -2248,6 +2316,7 @@ struct MiddlewareArray {
     symbols: Vec<SymbolId>,
     selectors: usize,
     opaque_selectors: Vec<SourceSpan>,
+    unstable_selector: bool,
 }
 
 impl MiddlewareArray {
@@ -2257,6 +2326,7 @@ impl MiddlewareArray {
 
     fn record_selector(&mut self, test: &Expression<'_>, scope: PredicateScope<'_>) {
         self.selectors += 1;
+        self.unstable_selector |= !scope.stable(test);
         if !scope.projectable(test) {
             self.opaque_selectors
                 .push(SourceSpan::from_oxc(test.span()));
@@ -2655,8 +2725,9 @@ fn middleware_array(
         symbols: Vec::new(),
         selectors: 0,
         opaque_selectors: Vec::new(),
+        unstable_selector: false,
     };
-    middleware_array_branches(argument, available, scope, &mut array_plan, true)?;
+    middleware_array_branches(argument, available, scope, &mut array_plan)?;
     (!array_plan.symbols.is_empty()).then_some(array_plan)
 }
 
@@ -2665,31 +2736,20 @@ fn middleware_array_branches(
     available: &[MiddlewareBinding],
     scope: PredicateScope<'_>,
     array_plan: &mut MiddlewareArray,
-    allow_slot_selectors: bool,
 ) -> Option<()> {
     let array = match expression.without_parentheses() {
         Expression::ArrayExpression(array) => array,
         Expression::ConditionalExpression(branch) => {
             array_plan.record_selector(&branch.test, scope);
-            middleware_array_branches(&branch.consequent, available, scope, array_plan, false)?;
-            return middleware_array_branches(
-                &branch.alternate,
-                available,
-                scope,
-                array_plan,
-                false,
-            );
+            middleware_array_branches(&branch.consequent, available, scope, array_plan)?;
+            return middleware_array_branches(&branch.alternate, available, scope, array_plan);
         }
         _ => return None,
     };
     let mut previous = HashSet::new();
     for element in &array.elements {
         let start = array_plan.symbols.len();
-        let selectors = array_plan.selectors;
         middleware_choice(element.as_expression()?, available, scope, array_plan)?;
-        if !allow_slot_selectors && selectors != array_plan.selectors {
-            return None;
-        }
         let slot: HashSet<_> = array_plan.symbols[start..].iter().copied().collect();
         if !previous.is_disjoint(&slot) {
             return None;

@@ -1,0 +1,1 @@
+throw new Error('colliding target was loaded');

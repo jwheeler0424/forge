@@ -1,0 +1,1 @@
+export function Boundary() { void import("./error.css"); return <h1 className="route-cascade">error</h1>; }

@@ -1,0 +1,2014 @@
+import { expect, test } from "bun:test";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { chromium } from "playwright-core";
+import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-modules";
+
+const root = import.meta.dir;
+
+async function run(script: string, server = false) {
+  const process = Bun.spawn(
+    ["bun", "--no-env-file", ...(server ? ["--conditions=react-server"] : []), "-"],
+    {
+      cwd: root,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  process.stdin.write(script);
+  process.stdin.end();
+  const [output, error, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  return JSON.parse(output);
+}
+
+test("ordinary object and FormData actions return FormData without a second mutation", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (value, fields) => {
+      calls++;
+      if (value.label !== "ordinary" || fields.get("field") !== "value") throw new Error("Incorrect arguments");
+      const result = new FormData();
+      result.append("answer", "done");
+      return result;
+    });
+    sealFlightServerFunctions();
+    const body = new FormData();
+    body.set("0", '[{"label":"ordinary"},"$K1"]');
+    body.set("_1_field", "value");
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+    }));
+    console.log(JSON.stringify({ status: response.status, marker: response.headers.get("x-forge-flight-form-state"), body: await response.text(), calls }));`,
+    true,
+  );
+  expect(result.status).toBe(200);
+  expect(result.marker).toBeNull();
+  expect(result.calls).toBe(1);
+  const { createFromFetch } = createRequire(join(root, "package.json"))(
+    "react-server-dom-parcel/client.browser",
+  ) as { createFromFetch(response: Promise<Response>): Promise<FormData> };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const decoded = await createFromFetch(Promise.resolve(new Response(result.body)));
+    expect(decoded).toBeInstanceOf(FormData);
+    expect(decoded.get("answer")).toBe("done");
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test("Chrome preserves ordinary FormData and rich scalar action state through Parcel", async () => {
+  const modules = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+    nativeForms: new Map([
+      ["/", "forge:action#ordinary"],
+      ["/state", "forge:action#stateful"],
+    ]),
+  });
+  const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
+    import React, { useActionState, useState } from "react";
+    import { createRoot } from "react-dom/client";
+    const ordinary = codec.createServerReference("forge:action", "ordinary");
+    const stateful = codec.createServerReference("forge:action", "stateful");
+    const fileAction = codec.createServerReference("forge:action", "file");
+    function App() {
+      const [ordinaryResult, setOrdinaryResult] = useState("pending");
+      const [state, submit] = useActionState(stateful, 0);
+      const [file, submitFile] = useActionState(fileAction, 0);
+      globalThis.__flightState = state;
+      globalThis.__flightFile = file;
+      const valid = state && state.file instanceof File && state.file === state.alias &&
+        state.file.name === "state.txt" && state.file.type === "text/plain" && state.file.lastModified === 123;
+      return React.createElement(React.Fragment, null,
+        React.createElement("button", { id: "ordinary", onClick: async () => {
+          try {
+            const fields = new FormData(); fields.set("field", "value");
+            const result = await ordinary({ label: "ordinary" }, fields);
+            setOrdinaryResult(result instanceof FormData ? result.get("answer") : "wrong type");
+          } catch (error) { setOrdinaryResult("error: " + error.message); }
+        } }, "Ordinary"),
+        React.createElement("output", { id: "ordinary-result" }, ordinaryResult),
+        React.createElement("form", { action: submit },
+          React.createElement("input", { name: "field", value: "value", readOnly: true }),
+          React.createElement("button", { id: "stateful" }, "Stateful")),
+        React.createElement("output", { id: "state-result" }, state === 0 ? "pending" : valid ? "valid " + state.version : "invalid"),
+        React.createElement("form", { action: submitFile }, React.createElement("button", { id: "file" }, "File")),
+        React.createElement("output", { id: "file-result" }, file === 0 ? "pending" : file instanceof File && file.name === "state.txt" && file.type === "text/plain" && file.lastModified === 123 ? "valid" : "invalid"));
+    }
+    createRoot(document.getElementById("root")).render(React.createElement(App));`;
+  const build = await Bun.build({
+    entrypoints: ["flight-action-entry"],
+    target: "browser",
+    define: { "process.env.NODE_ENV": '"development"' },
+    plugins: [
+      {
+        name: "flight-action-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^flight-action-entry$/ }, () => ({
+            path: "flight-action-entry",
+            namespace: "flight",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "flight" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browserCode = await build.outputs[0]!.text();
+  const serverSource = `${modules.source("rsc", "forge-start:flight-functions")}
+    const calls = { ordinary: 0, stateful: 0, file: 0 };
+    registerFlightServerFunction("ordinary", async (value, fields) => {
+      calls.ordinary++;
+      if (value.label !== "ordinary" || fields.get("field") !== "value") throw Error("Incorrect ordinary arguments");
+      const result = new FormData(); result.set("answer", "done"); return result;
+    });
+    registerFlightServerFunction("stateful", async (previous, fields) => {
+      calls.stateful++;
+      if ((previous !== 0 && (!(previous.file instanceof File) || previous.file !== previous.alias || previous.file.lastModified !== 123)) || fields.get("field") !== "value") throw Error("Incorrect stateful arguments");
+      const file = new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
+      return { file, alias: file, version: calls.stateful };
+    });
+    registerFlightServerFunction("file", async (previous) => {
+      calls.file++;
+      if (previous !== 0) throw Error("Incorrect scalar state");
+      return new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
+    });
+    sealFlightServerFunctions();
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/action") return dispatchFlightServerFunction(request);
+      if ((path === "/" || path === "/state") && request.method === "POST") return dispatchNativeForm(request);
+      if (path === "/counts") return Response.json(calls);
+      if (path === "/browser.js") return new Response(${JSON.stringify(browserCode)}, { headers: { "content-type": "text/javascript" } });
+      return new Response('<div id="root"></div><script type="module" src="/browser.js"></script>', { headers: { "content-type": "text/html" } });
+    }, error(error) { console.error(error); return new Response(null, { status: 500 }); } });
+    console.log(server.url.href);`;
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(serverSource);
+  child.stdin.end();
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    const output = await child.stdout.getReader().read();
+    const url = new TextDecoder().decode(output.value).trim();
+    expect(url).toMatch(/^http:\/\//);
+    browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8_000);
+    await page.goto(url);
+    const ordinaryResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#ordinary").click();
+    expect(new URL((await ordinaryResponse).url()).pathname).toBe("/");
+    await page.waitForFunction(
+      () => document.querySelector("#ordinary-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#ordinary-result").textContent()).toBe("done");
+    await page.goto(new URL("/state", url).href);
+    const stateResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#stateful").click();
+    expect(new URL((await stateResponse).url()).pathname).toBe("/state");
+    await page.waitForFunction(
+      () => document.querySelector("#state-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#state-result").textContent()).toBe("valid 1");
+    await page.locator("#stateful").click();
+    await page.waitForFunction(
+      () => document.querySelector("#state-result")?.textContent !== "valid 1",
+    );
+    expect(await page.locator("#state-result").textContent()).toBe("valid 2");
+    await page.locator("#file").click();
+    await page.waitForFunction(
+      () => document.querySelector("#file-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#file-result").textContent()).toBe("valid");
+    expect(
+      await page.evaluate(async () => [
+        await Reflect.get(globalThis, "__flightState").file.text(),
+        await Reflect.get(globalThis, "__flightFile").text(),
+      ]),
+    ).toEqual(["data", "data"]);
+    expect(await (await fetch(new URL("/counts", url))).json()).toEqual({
+      ordinary: 1,
+      stateful: 2,
+      file: 1,
+    });
+  } finally {
+    await browser?.close();
+    child.kill();
+    await child.exited;
+  }
+}, 25_000);
+
+test("validates projection markers and origin before action mutation", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; return "done"; });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["valid", "duplicate", "invalid", "malformed", "origin"]) {
+      const body = new FormData();
+      body.set("0", kind === "malformed" ? '["$h2","$K1"]' : '[{"value":1},"$K1"]');
+      body.append("$ACTION_FORGE_PROJECTION", kind === "invalid" ? "2" : "1");
+      if (kind === "duplicate") body.append("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: kind === "origin" ? "https://evil.test" : "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+      }));
+      statuses.push(response.status);
+      await response.text();
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 400, 400, 400, 403], calls: 1 });
+});
+
+test("rejects noncanonical binary state metadata before action mutation", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => {
+      calls++;
+      return await previous.text();
+    });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["action", "mapped"]) {
+      for (const base64 of ["YQ==", "YQ", "YR==", "YQ==\\n"]) {
+        const body = new FormData();
+        body.set("0", JSON.stringify([{ $forge: ["Blob", [base64, "text/plain"]] }, "$K1"]));
+        body.set("$ACTION_FORGE_PROJECTION", "1");
+        const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+          method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+        });
+        const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+        statuses.push(response.status);
+        await response.text();
+      }
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 400, 400, 400, 200, 400, 400, 400], calls: 2 });
+});
+
+test("rejects marked native-form projections for captured targets before invocation", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    const calls = [];
+    const single = "111111111111111111111111";
+    const multiple = "222222222222222222222222";
+    registerFlightFileFunction(single, async (captured) => { calls.push(["single", captured instanceof Map]); return "done"; }, 1);
+    registerFlightFileFunction(multiple, async () => { calls.push(["multiple"]); return "done"; }, 2);
+    sealFlightServerFunctions();
+    const projected = projectFlightValues([new Map([["key", "value"]])]);
+    const statuses = [];
+    for (const [target, marked] of [[single, true], [multiple, true], [single, false]]) {
+      const body = new FormData();
+      body.set("0", JSON.stringify([...projected, "$K1"]));
+      if (marked) body.set("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:file#" + target }, body,
+      }));
+      statuses.push(response.status);
+      await response.text();
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [400, 400, 200], calls: [["single", true]] });
+});
+
+test("mapped projections use the configured target and retain origin checks", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const calls = { submit: 0, other: 0 };
+    registerFlightServerFunction("submit", async () => { calls.submit++; return "done"; });
+    registerFlightServerFunction("other", async () => { calls.other++; return "wrong"; });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["valid", "origin", "duplicate"]) {
+      const body = new FormData();
+      body.set("0", '[{"value":1},"$K1"]');
+      body.append("$ACTION_FORGE_PROJECTION", "1");
+      if (kind === "duplicate") body.append("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchNativeForm(new Request("https://example.test/form", {
+        method: "POST", headers: { origin: kind === "origin" ? "https://evil.test" : "https://example.test", "x-forge-flight-action": "forge:action#other" }, body,
+      }));
+      statuses.push(response.status);
+      await response.text();
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 403, 400], calls: { submit: 1, other: 0 } });
+});
+
+test("does not interpret ordinary user objects as projected values", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (value) => {
+      calls++;
+      return value.$forge[0] === "Date" && value.$forge[1] === "2024-01-02T03:04:05.000Z";
+    });
+    sealFlightServerFunctions();
+    const body = new FormData();
+    body.set("0", '[{"$forge":["Date","2024-01-02T03:04:05.000Z"]},"$K1"]');
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit", "x-forge-flight-form-state": "1" }, body,
+    }));
+    console.log(JSON.stringify({ status: response.status, marker: response.headers.get("x-forge-flight-form-state"), body: await response.text(), calls }));`,
+    true,
+  );
+  expect(result.status).toBe(200);
+  expect(result.marker).toBeNull();
+  expect(result.body).toContain("true");
+  expect(result.calls).toBe(1);
+});
+
+test("ordinary multipart actions with scalar arguments use ordinary Flight responses", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (value, fields) => {
+      if (value === 7 && fields.get("amount") === "3") calls++;
+      if (fields.get("return-value") === "scalar") return "done";
+      if (fields.get("return-value") === "rich") {
+        const shared = { label: "shared" };
+        return { shared, map: new Map([["key", shared]]), date: new Date("2024-01-02T03:04:05.000Z") };
+      }
+    });
+    sealFlightServerFunctions();
+    const responses = [];
+    for (const returnsValue of ["", "scalar", "rich"]) {
+      const body = new FormData();
+      body.set("0", '[7,"$K1"]');
+      body.set("_1_amount", "3");
+      if (returnsValue) body.set("_1_return-value", returnsValue);
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+      }));
+      responses.push([response.status, response.headers.get("x-forge-flight-form-state"), await response.text()]);
+    }
+    console.log(JSON.stringify({ responses, calls }));
+  `,
+    true,
+  );
+  expect(result.calls).toBe(3);
+  expect(result.responses.map((response: unknown[]) => response.slice(0, 2))).toEqual([
+    [200, null],
+    [200, null],
+    [200, null],
+  ]);
+  expect(result.responses[1][2]).toContain("done");
+  const { createFromFetch } = createRequire(join(root, "package.json"))(
+    "react-server-dom-parcel/client.browser",
+  ) as { createFromFetch(response: Promise<Response>): Promise<any> };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const rich = await createFromFetch(Promise.resolve(new Response(result.responses[2][2])));
+    expect(rich.map.get("key")).toBe(rich.shared);
+    expect(rich.date).toEqual(new Date("2024-01-02T03:04:05.000Z"));
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test("special scalar multipart arguments use ordinary Flight responses", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    const seen = [];
+    registerFlightServerFunction("submit", async (value) => {
+      seen.push(typeof value === "bigint" ? String(value) + "n" : Object.is(value, -0) ? "-0" : String(value));
+      return "done";
+    });
+    sealFlightServerFunctions();
+    const responses = [];
+    for (const scalar of ["$-0", "$NaN", "$Infinity", "$-Infinity", "$n42"]) {
+      const body = new FormData();
+      body.set("0", JSON.stringify([scalar, "$K1"]));
+      body.set("_1_field", "value");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+      }));
+      responses.push([response.status, response.headers.get("x-forge-flight-form-state")]);
+      await response.text();
+    }
+    console.log(JSON.stringify({ seen, responses }));`,
+    true,
+  );
+  expect(result).toEqual({
+    seen: ["-0", "NaN", "Infinity", "-Infinity", "42n"],
+    responses: Array.from({ length: 5 }, () => [200, null]),
+  });
+});
+
+test("encodes undefined structured action state without disguising it as an ordinary response", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; });
+    sealFlightServerFunctions();
+    const body = new FormData();
+    body.set("0", '[{"value":1},"$K1"]');
+    body.set("$ACTION_FORGE_PROJECTION", "1");
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+    }));
+    console.log(JSON.stringify({ status: response.status, marker: response.headers.get("x-forge-flight-form-state"), body: await response.text(), calls }));`,
+    true,
+  );
+  expect(result.status).toBe(200);
+  expect(result.marker).toBe("1");
+  expect(result.calls).toBe(1);
+  const { createFromFetch } = createRequire(join(root, "package.json"))(
+    "react-server-dom-parcel/client.browser",
+  ) as { createFromFetch(response: Promise<Response>): Promise<string> };
+  const codec = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { decodeFlightFormState };",
+  )() as { decodeFlightFormState(value: unknown): unknown };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const wire = await createFromFetch(Promise.resolve(new Response(result.body)));
+    expect(codec.decodeFlightFormState(JSON.parse(wire))).toBeUndefined();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test("accepts undefined nested in structured multipart state", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => {
+      calls++;
+      if (!Object.hasOwn(previous, "value") || previous.value !== undefined) throw new Error("Undefined property was lost");
+      return true;
+    });
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const statuses = [];
+    for (const previous of [await projectFlightFormValue({ value: undefined }), { value: undefined }]) {
+      const body = await encodeReply([previous, new BrowserFormData()]);
+      body.set("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+      }));
+      statuses.push(response.status);
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 400], calls: 1 });
+});
+
+test("native action uploads retain metadata from the parsed multipart request", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const received = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const file = args.at(-1).get("upload");
+      received.push({ name: file.name, type: file.type, lastModified: file.lastModified, contents: await file.text() });
+      return null;
+    });
+    sealFlightServerFunctions();
+    const expected = [];
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("upload", new File(["data"], "sample.txt", { type: "text/plain", lastModified: 123 }));
+      if (kind === "registered") fields.set("$ACTION_ID_forge:action#submit", "");
+      else {
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+        fields.set("$ACTION_forge:1", "[null]");
+      }
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const file = (await request.clone().formData()).get("upload");
+      expected.push({ name: file.name, type: file.type, lastModified: file.lastModified, contents: await file.text() });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      statuses.push((dispatched.response ?? dispatched).status ?? 200);
+    }
+    console.log(JSON.stringify({ expected, received, statuses }));`,
+    true,
+  );
+  expect(result.statuses).toEqual([200, 200]);
+  expect(result.received).toEqual(result.expected);
+});
+
+test("React renders binary progressive state as a JavaScript-only fallback", async () => {
+  const result = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createServerReference } from "react-server-dom-parcel/client.node";
+    console.error = () => {};
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const fallbacks = [];
+    for (const previous of [new File(["data"], "state.txt"), new Blob(["data"]), new Uint8Array([1])]) {
+      function Form() {
+        const [, submit] = useActionState(createServerReference("forge:action", "submit"), previous, "/form");
+        return React.createElement("form", { action: submit }, React.createElement("button", null, "Submit"));
+      }
+      const html = await new Response(await renderToReadableStream(React.createElement(Form))).text();
+      fallbacks.push(html.includes("javascript:throw"));
+    }
+    console.log(JSON.stringify(fallbacks));
+  `);
+  expect(result).toEqual([true, true, true]);
+});
+
+test("React resumes binary action state but cannot render its next progressive submission", async () => {
+  const result = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createServerReference } from "react-server-dom-parcel/client.node";
+    console.error = () => {};
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const action = createServerReference("forge:action", "submit");
+    const results = [];
+    for (const previous of [new File(["data"], "state.txt"), new Blob(["data"]), new Uint8Array([1])]) {
+      function Form() {
+        const [state, submit] = useActionState(action, "initial", "/form");
+        return React.createElement("form", { action: submit },
+          React.createElement("output", null, state === previous ? "resumed" : "initial"),
+          React.createElement("button", null, "Submit"));
+      }
+      const formState = [previous, "p/form", "forge:action#submit", 0];
+      const html = await new Response(await renderToReadableStream(React.createElement(Form), { formState })).text();
+      results.push({ resumed: html.includes("<output>resumed</output>"), fallback: html.includes("javascript:throw") });
+    }
+    console.log(JSON.stringify(results));
+  `);
+  expect(result).toEqual(Array.from({ length: 3 }, () => ({ resumed: true, fallback: true })));
+});
+
+test("React Flight loses File metadata while transporting binary values", async () => {
+  const flight = await run(
+    `import { renderToReadableStream } from "react-server-dom-parcel/server.node";
+    const file = new File(["file"], "state.txt", { type: "text/plain", lastModified: 123 });
+    const blob = new Blob(["blob"], { type: "text/plain" });
+    const bytes = new Uint16Array([1, 65535]);
+    const stream = renderToReadableStream({ file, fileAlias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes }, { onError: () => {} });
+    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`,
+    true,
+  );
+  const { createFromReadableStream } = createRequire(join(root, "package.json"))(
+    "react-server-dom-parcel/client.browser",
+  ) as { createFromReadableStream(stream: ReadableStream<Uint8Array>): Promise<any> };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    const value = await createFromReadableStream(
+      new Response(Uint8Array.from(Buffer.from(flight, "base64"))).body!,
+    );
+    expect(value.file).toBeInstanceOf(Blob);
+    expect(value.file).not.toBeInstanceOf(File);
+    expect(value.file.type).toBe("text/plain");
+    expect(await value.file.text()).toBe("file");
+    expect(value.file.name).toBeUndefined();
+    expect(value.file.lastModified).not.toBe(123);
+    expect(value.file).toBe(value.fileAlias);
+    expect(value.blob).toBe(value.blobAlias);
+    expect(value.bytes).toBe(value.bytesAlias);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
+test("React gives the form encoder indistinguishable stateful and ordinary bound references", async () => {
+  const result = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    const calls = [];
+    const initial = { value: "same" };
+    const action = registerServerReference(async () => {}, "forge:action#submit", (id, bound) => {
+      calls.push(Promise.resolve(bound).then(args => ({ id, length: args.length, same: args[0] === initial })));
+      return { name: "$ACTION_REF_probe", method: "POST", encType: "multipart/form-data", data: new FormData() };
+    });
+    function Stateful() {
+      const [, submit] = useActionState(action, initial, "/form");
+      return React.createElement("form", { action: submit });
+    }
+    function Ordinary() {
+      return React.createElement("form", { action: action.bind(null, initial) });
+    }
+    for (const component of [Stateful, Ordinary]) {
+      await new Response(await renderToReadableStream(React.createElement(component))).text();
+    }
+    console.log(JSON.stringify(await Promise.all(calls)));
+  `);
+  expect(result).toEqual([
+    { id: "forge:action#submit", length: 1, same: true },
+    { id: "forge:action#submit", length: 1, same: true },
+  ]);
+});
+
+test("React custom form encoder can render binary state as string-only metadata", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] })
+    .source("rsc", "forge-start:flight-functions")
+    .replace(/^import .*?;\n/, "")
+    .replaceAll("export ", "");
+  const html = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    ${generated}
+    const records = new WeakMap();
+    const action = registerServerReference(async () => {}, "forge:action#submit", (id, bound) => {
+      let record = records.get(bound);
+      if (!record) {
+        record = { status: "pending" };
+        records.set(bound, record);
+        record.promise = Promise.resolve(bound).then(async ([state]) => {
+          const data = new FormData();
+          data.set("$ACTION_forge:state", await encodeFlightFormState(state));
+          record.data = data;
+          record.status = "fulfilled";
+        }).catch(error => { record.error = error; record.status = "rejected"; });
+      }
+      if (record.status === "pending") throw record.promise;
+      if (record.status === "rejected") throw record.error;
+      return { name: "$ACTION_REF_forge", method: "POST", encType: "multipart/form-data", data: record.data };
+    });
+    const file = new File(["data"], "state.txt", { lastModified: 123 });
+    const bytes = new Uint16Array([1, 65535]);
+    const blob = new Blob(["blob"], { type: "text/plain" });
+    const previous = { file, alias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes, text: "</script>" };
+    function Form({ initial }) {
+      const [state, submit] = useActionState(action, initial, "/form");
+      return React.createElement("form", { action: submit }, React.createElement("output", null, state.file.name), React.createElement("button", null, "Submit"));
+    }
+    const initial = await new Response(await renderToReadableStream(React.createElement(Form, { initial: previous }))).text();
+    const resumed = await new Response(await renderToReadableStream(React.createElement(Form, { initial: null }), {
+      formState: [previous, "p/form", "forge:action#submit", 0],
+    })).text();
+    console.log(JSON.stringify([initial, resumed]));
+  `);
+  const unescape = (value: string) =>
+    value.replace(
+      /&(?:quot|#x27|lt|gt|amp);/g,
+      (entity) =>
+        ({ "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
+    );
+  const runtime = new Function(generated + "\nreturn { decodeFlightFormState };")() as {
+    decodeFlightFormState(value: unknown): any;
+  };
+  for (const rendered of html as string[]) {
+    expect(rendered).not.toContain("javascript:throw");
+    expect(rendered).toContain("<output>state.txt</output>");
+    const fields = new Map<string, string>();
+    await new HTMLRewriter()
+      .on("input", {
+        element(element) {
+          const name = element.getAttribute("name");
+          if (name) fields.set(unescape(name), unescape(element.getAttribute("value") ?? ""));
+        },
+      })
+      .transform(new Response(rendered))
+      .text();
+    expect(fields.get("$ACTION_KEY")).toBe("p/form");
+    const wire = fields.get("$ACTION_forge:state");
+    expect(wire).toBeDefined();
+    const decoded = runtime.decodeFlightFormState(JSON.parse(wire!));
+    expect(decoded.file).toBe(decoded.alias);
+    expect(decoded.file.lastModified).toBe(123);
+    expect(await decoded.file.text()).toBe("data");
+    expect(decoded.blob).toBe(decoded.blobAlias);
+    expect(decoded.blob.type).toBe("text/plain");
+    expect(await decoded.blob.text()).toBe("blob");
+    expect(decoded.bytes).toBe(decoded.bytesAlias);
+    expect([...decoded.bytes]).toEqual([1, 65535]);
+    expect(decoded.text).toBe("</script>");
+  }
+});
+
+test("dispatches React-generated string graph metadata with binary state", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const encoder = generated.replace(/^import .*?;\n/, "").replaceAll("export ", "");
+  const html = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    ${encoder}
+    const action = registerServerReference(async () => {}, "forge:action#submit", createFlightFormActionEncoder());
+    const file = new File(["file"], "state.txt", { type: "text/plain", lastModified: 123 });
+    const blob = new Blob(["blob"], { type: "text/plain" });
+    const bytes = new Uint16Array([1, 65535]);
+    function Form() {
+      const [state, submit] = useActionState(action, { file, fileAlias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes }, "/form");
+      return React.createElement("form", { action: submit }, React.createElement("input", { name: "amount", value: "3", readOnly: true }));
+    }
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(Form))).text()));
+  `);
+  const entries: [string, string][] = [];
+  const unescape = (value: string) =>
+    value.replace(
+      /&(?:quot|#x27|lt|gt|amp);/g,
+      (entity) =>
+        ({ "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
+    );
+  await new HTMLRewriter()
+    .on("input", {
+      element(element) {
+        const name = element.getAttribute("name");
+        if (name !== null)
+          entries.push([unescape(name), unescape(element.getAttribute("value") ?? "")]);
+      },
+    })
+    .transform(new Response(html))
+    .text();
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      return { file: await previous.file.text(), name: previous.file.name, modified: previous.file.lastModified,
+        blob: await previous.blob.text(), bytes: Array.from(previous.bytes), amount: fields.get("amount"),
+        identities: previous.file === previous.fileAlias && previous.blob === previous.blobAlias && previous.bytes === previous.bytesAlias };
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      for (const [name, value] of ${JSON.stringify(entries)}) fields.append(name, value);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = kind === "registered" ? dispatched.formState : dispatched;
+      results.push(state instanceof Response ? state.status : dispatched.response?.status ?? state);
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  const expected = {
+    file: "file",
+    name: "state.txt",
+    modified: 123,
+    blob: "blob",
+    bytes: [1, 65535],
+    amount: "3",
+    identities: true,
+  };
+  expect(result).toEqual({
+    results: [
+      [expected, "p/form", "forge:action#submit", 0],
+      [expected, "p/form", "forge:action#submit", 0],
+    ],
+    calls: 2,
+  });
+  for (const formState of result.results) {
+    const resumed = await run(`
+      import React, { useActionState } from "react";
+      import { renderToReadableStream } from "react-dom/server";
+      import { registerServerReference } from "react-server-dom-parcel/client.node";
+      ${encoder}
+      const action = registerServerReference(async () => {}, "forge:action#submit", createFlightFormActionEncoder());
+      function Form() {
+        const [state, submit] = useActionState(action, { name: "initial" }, "/form");
+        return React.createElement("form", { action: submit }, React.createElement("output", null, state.name));
+      }
+      console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(Form), { formState: ${JSON.stringify(formState)} })).text()));
+    `);
+    expect(resumed).toContain("<output>state.txt</output>");
+    expect(resumed).toContain("$ACTION_forge:forge-state-v1");
+    expect(resumed).not.toContain("javascript:throw");
+  }
+});
+
+test("native graph actions return bounded binary state with aliases and metadata", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      if (!(previous.file instanceof File) || previous.file !== previous.alias || previous.file.lastModified !== 123) throw new Error("Invalid previous state");
+      const file = new File(["result"], "result.txt", { type: "text/plain", lastModified: 456 });
+      if (fields.get("result") === "oversized") return new Blob([new Uint8Array(16_385)]);
+      if (fields.get("result") === "large-graph") return new Uint8Array(10_000).fill(255);
+      return { file, alias: file, bytes: new Uint16Array([1, 257]) };
+    });
+    sealFlightServerFunctions();
+    const file = new File(["input"], "input.txt", { type: "text/plain", lastModified: 123 });
+    const graph = await encodeFlightFormState({ file, alias: file });
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const result of ["valid", "oversized", "large-graph"]) {
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+        fields.set("$ACTION_forge:forge-state-v1", graph);
+        fields.set("result", result);
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        const state = kind === "registered" ? dispatched.formState : dispatched;
+        if (dispatched.response || state instanceof Response) results.push((dispatched.response ?? state).status);
+        else {
+          const decoded = decodeFlightFormState(JSON.parse(await encodeFlightFormState(state)));
+          results.push({ name: decoded[0].file.name, type: decoded[0].file.type, modified: decoded[0].file.lastModified,
+            contents: await decoded[0].file.text(), alias: decoded[0].file === decoded[0].alias, bytes: Array.from(decoded[0].bytes), key: decoded[1], id: decoded[2], bound: decoded[3] });
+        }
+      }
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  const expected = {
+    name: "result.txt",
+    type: "text/plain",
+    modified: 456,
+    contents: "result",
+    alias: true,
+    bytes: [1, 257],
+    key: "p/form",
+    id: "forge:action#submit",
+    bound: 0,
+  };
+  expect(result).toEqual({ results: [expected, 500, 500, expected, 500, 500], calls: 6 });
+});
+
+test("Chrome resumes explicit binary graph forms and submits again after hydration", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const runtime = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { createFlightFormActionEncoder, encodeFlightFormState, decodeFlightFormState };",
+  )();
+  const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
+    import React, { useActionState, useEffect, useState } from "react";
+    import { hydrateRoot } from "react-dom/client";
+    const action = codec.createServerReference("forge:action", "submit");
+    const file = new File(["initial"], "initial.txt", { type: "text/plain", lastModified: 123 });
+    const blob = new Blob(["blob"], { type: "text/plain" });
+    const bytes = new Uint16Array([1, 257]);
+    const initial = { file, alias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes, version: 0 };
+    function App() {
+      const [state, submit] = useActionState(action, initial, "/form");
+      const [hydrated, setHydrated] = useState(false);
+      useEffect(() => setHydrated(true), []);
+      const valid = state.file instanceof File && state.file === state.alias && state.file.type === "text/plain" &&
+        state.file.name === (state.version ? "result.txt" : "initial.txt") && state.file.lastModified === (state.version ? 456 : 123) &&
+        state.blob instanceof Blob && !(state.blob instanceof File) && state.blob === state.blobAlias && state.blob.type === "text/plain" &&
+        state.bytes instanceof Uint16Array && state.bytes === state.bytesAlias && state.bytes[0] === 1 && state.bytes[1] === 257;
+      return React.createElement("form", { action: submit },
+        React.createElement("output", { id: "state" }, valid ? "valid " + state.version : "invalid"),
+        React.createElement("button", { "data-hydrated": hydrated }, "Submit"));
+    }
+    const formState = globalThis.__formState === undefined ? undefined : decodeFlightFormState(globalThis.__formState);
+    hydrateRoot(document.getElementById("root"), React.createElement(App), { formState });`;
+  const build = await Bun.build({
+    entrypoints: ["binary-form-entry"],
+    target: "browser",
+    define: { "process.env.NODE_ENV": '"development"' },
+    plugins: [
+      {
+        name: "binary-form-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^binary-form-entry$/ }, () => ({
+            path: "entry",
+            namespace: "binary-form",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "binary-form" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browserCode = await build.outputs[0]!.text();
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(`${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => {
+      if (!(previous.file instanceof File) || previous.file !== previous.alias || previous.file.lastModified !== (previous.version ? 456 : 123) ||
+          await previous.file.text() !== (previous.version ? "result" : "initial") || !(previous.blob instanceof Blob) || previous.blob instanceof File ||
+          previous.blob !== previous.blobAlias || await previous.blob.text() !== "blob" || !(previous.bytes instanceof Uint16Array) ||
+          previous.bytes !== previous.bytesAlias || previous.bytes[0] !== 1 || previous.bytes[1] !== 257) throw new Error("Invalid binary state");
+      calls++;
+      const file = new File(["result"], "result.txt", { type: "text/plain", lastModified: 456 });
+      const blob = new Blob(["blob"], { type: "text/plain" });
+      const bytes = new Uint16Array([1, 257]);
+      return { file, alias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes, version: previous.version + 1 };
+    });
+    sealFlightServerFunctions();
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/counts") return Response.json(calls);
+      if (path === "/action") return dispatchFlightServerFunction(request);
+      const result = await dispatchRegisteredNativeForm(request);
+      if (result.response) return result.response;
+      return new Response(await encodeFlightFormState(result.formState), { headers: { "content-type": "application/json" } });
+    } });
+    console.log(server.url.href);`);
+  child.stdin.end();
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const childUrl = new TextDecoder().decode((await child.stdout.getReader().read()).value).trim();
+    expect(childUrl).toMatch(/^http:\/\//);
+    const reactModule: string = "react";
+    const serverModule: string = "react-dom/server";
+    const React = await import(reactModule);
+    const { renderToReadableStream } = await import(serverModule);
+    const { registerServerReference } = createRequire(join(root, "package.json"))(
+      "react-server-dom-parcel/client.node",
+    );
+    const action = registerServerReference(
+      async () => {},
+      "forge:action#submit",
+      runtime.createFlightFormActionEncoder(),
+    );
+    const file = new File(["initial"], "initial.txt", { type: "text/plain", lastModified: 123 });
+    const blob = new Blob(["blob"], { type: "text/plain" });
+    const bytes = new Uint16Array([1, 257]);
+    const initial = {
+      file,
+      alias: file,
+      blob,
+      blobAlias: blob,
+      bytes,
+      bytesAlias: bytes,
+      version: 0,
+    };
+    function App() {
+      const [state, submit] = React.useActionState(action, initial, "/form");
+      const [hydrated] = React.useState(false);
+      const valid =
+        state.file instanceof File &&
+        state.file === state.alias &&
+        state.file.type === "text/plain" &&
+        state.file.name === (state.version ? "result.txt" : "initial.txt") &&
+        state.file.lastModified === (state.version ? 456 : 123) &&
+        state.blob instanceof Blob &&
+        !(state.blob instanceof File) &&
+        state.blob === state.blobAlias &&
+        state.blob.type === "text/plain" &&
+        state.bytes instanceof Uint16Array &&
+        state.bytes === state.bytesAlias &&
+        state.bytes[0] === 1 &&
+        state.bytes[1] === 257;
+      return React.createElement(
+        "form",
+        { action: submit },
+        React.createElement(
+          "output",
+          { id: "state" },
+          valid ? "valid " + state.version : "invalid",
+        ),
+        React.createElement("button", { "data-hydrated": hydrated }, "Submit"),
+      );
+    }
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/browser.js")
+          return new Response(browserCode, { headers: { "content-type": "text/javascript" } });
+        if (path === "/counts") return fetch(new URL(path, childUrl));
+        let formState;
+        let wire;
+        if (request.method === "POST") {
+          const headers = new Headers(request.headers);
+          headers.set("origin", new URL(childUrl).origin);
+          headers.set("host", new URL(childUrl).host);
+          const response = await fetch(new URL(path, childUrl), {
+            method: "POST",
+            headers,
+            body: await request.arrayBuffer(),
+          });
+          if (path === "/action" || !response.ok) return response;
+          wire = await response.text();
+          formState = runtime.decodeFlightFormState(JSON.parse(wire));
+        }
+        const stream = await renderToReadableStream(React.createElement(App), { formState });
+        const html = await new Response(stream).text();
+        return new Response(
+          `<div id="root">${html}</div>${wire ? `<script>globalThis.__formState=${wire}</script>` : ""}<script type="module" src="/browser.js"></script>`,
+          { headers: { "content-type": "text/html" } },
+        );
+      },
+    });
+    browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    page.setDefaultTimeout(8_000);
+    const devtools = await context.newCDPSession(page);
+    await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+    await page.goto(new URL("/form", server.url).href);
+    expect(await page.locator("#state").textContent()).toBe("valid 0");
+    for (const version of [1, 2]) {
+      const response = page.waitForResponse((value) => value.request().method() === "POST");
+      await page.locator("form button").click();
+      expect((await response).status()).toBe(200);
+      expect(await page.locator("#state").textContent()).toBe(`valid ${version}`);
+      expect(await page.locator("form button").getAttribute("data-hydrated")).toBe("false");
+    }
+    await page.route("**/*", async (route) => {
+      if (route.request().method() === "POST")
+        await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+      await route.continue();
+    });
+    const native = page.waitForResponse((value) => value.request().method() === "POST");
+    await page.locator("form button").click();
+    expect((await native).status()).toBe(200);
+    await page.locator('button[data-hydrated="true"]').waitFor();
+    expect(await page.locator("#state").textContent()).toBe("valid 3");
+    const enhanced = page.waitForResponse((value) => value.request().method() === "POST");
+    await page.locator("form button").click();
+    expect((await enhanced).status()).toBe(200);
+    await page.waitForFunction(() => document.querySelector("#state")?.textContent === "valid 4");
+    expect(await (await fetch(new URL("/counts", server.url))).json()).toBe(4);
+    expect(errors).toEqual([]);
+    await context.close();
+  } finally {
+    await browser?.close();
+    server?.stop(true);
+    child.kill();
+    await child.exited;
+  }
+}, 25_000);
+
+test("bounds the custom React form encoder and rejects incompatible bindings", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const { createFlightFormActionEncoder } = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { createFlightFormActionEncoder };",
+  )() as { createFlightFormActionEncoder(): (id: string, bound: Promise<unknown[]>) => unknown };
+  const encoder = createFlightFormActionEncoder();
+  async function encode(id: string, args: unknown[]) {
+    const bound = Promise.resolve(args);
+    try {
+      return encoder(id, bound);
+    } catch (pending) {
+      if (!(pending instanceof Promise)) throw pending;
+      await pending;
+      return encoder(id, bound);
+    }
+  }
+  await expect(encode("forge:action#submit", [])).rejects.toThrow("one bound state");
+  await expect(encode("forge:action#submit", [0, 1])).rejects.toThrow("one bound state");
+  await expect(encode("forge:action#submit", ["x".repeat(33_000)])).rejects.toThrow("form limits");
+  const deep = Array.from({ length: 64 }).reduce<unknown>((value) => [value], null);
+  await expect(encode("forge:action#submit", [deep])).rejects.toThrow("limits");
+  const [first, second] = (await Promise.all([
+    encode("forge:action#submit", ["first"]),
+    encode("forge:action#submit", ["second"]),
+  ])) as [{ data: FormData }, { data: FormData }];
+  expect(first.data.get("$ACTION_forge:forge-state-v1")).not.toBe(
+    second.data.get("$ACTION_forge:forge-state-v1"),
+  );
+});
+
+test("rejects progressive binary prior state before invoking either native action path", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => { calls++; return previous; });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const previous of [new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 }), new Blob(["data"], { type: "text/plain" }), new Uint8Array([1, 2])]) {
+        const encoded = await encodeReply({ id: "forge:action#submit", bound: Promise.resolve([previous]) });
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+        else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        statuses.push((dispatched.response ?? dispatched).status ?? 200);
+      }
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: Array(6).fill(400), calls: 0 });
+});
+
+test("preflights the hydration tuple depth before invoking native actions", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous) => { calls++; return previous; });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const depth of [63, 64]) {
+        let previous = null;
+        for (let index = 0; index < depth; index++) previous = [previous];
+        const encoded = await encodeReply({ id: "forge:action#submit", bound: Promise.resolve([previous]) });
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+        else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        const state = kind === "registered" ? dispatched.formState : dispatched;
+        if (dispatched.response || state instanceof Response) statuses.push((dispatched.response ?? state).status);
+        else { try { await encodeFlightFormState(state); statuses.push(200); } catch { statuses.push(500); } }
+      }
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 400, 200, 400], calls: 2 });
+});
+
+test("rejects unsupported action results before returning a native hydration tuple", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      if (fields.get("result") === "binary") return new File(["data"], "state.txt");
+      let value = null;
+      for (let index = 0; index < 64; index++) value = [value];
+      return value;
+    });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const result of ["binary", "deep"]) {
+        const encoded = await encodeReply({ id: "forge:action#submit", bound: Promise.resolve([null]) });
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+        else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+        fields.set("result", result);
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        statuses.push((dispatched.response ?? dispatched).status ?? 200);
+      }
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [500, 500, 500, 500], calls: 4 });
+});
+
+test("round-trips cross-realm plain form objects without accepting custom prototypes", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const codec = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { encodeFlightFormState, decodeFlightFormState };",
+  )() as {
+    encodeFlightFormState(value: unknown): Promise<string>;
+    decodeFlightFormState(value: unknown): unknown;
+  };
+  const value = runInNewContext('({ nested: [{ value: "cross-realm" }] })');
+  expect(codec.decodeFlightFormState(JSON.parse(await codec.encodeFlightFormState(value)))).toEqual(
+    {
+      nested: [{ value: "cross-realm" }],
+    },
+  );
+  for (const expression of ["new Date(0)", "new Map()", "new Set()", "new Uint8Array([1])"]) {
+    await expect(codec.encodeFlightFormState(runInNewContext(expression))).rejects.toThrow();
+  }
+  await expect(codec.encodeFlightFormState(Object.create({ inherited: true }))).rejects.toThrow();
+  let invoked = false;
+  const constructor = () => {};
+  Object.defineProperty(constructor, "prototype", {
+    get() {
+      invoked = true;
+      return null;
+    },
+  });
+  const prototype = Object.create(null);
+  Object.defineProperty(prototype, "constructor", { value: constructor });
+  await expect(codec.encodeFlightFormState(Object.create(prototype))).rejects.toThrow();
+  expect(invoked).toBe(false);
+});
+
+test("dispatches React-generated structured action state through both native form paths", async () => {
+  const render = `
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createServerReference } from "react-server-dom-parcel/client.node";
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const action = createServerReference("forge:action", "submit");
+    const shared = { label: "shared" };
+    function Form() {
+      const [state, submit] = useActionState(action, { shared, list: [shared, new Date("2024-01-02T03:04:05.000Z")] }, "/form");
+      return React.createElement("form", { action: submit }, React.createElement("input", { name: "amount", value: "3", readOnly: true }),
+        React.createElement("output", null, state.value ?? "initial"));
+    }
+  `;
+  const html = await run(`${render}
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(Form))).text()));
+  `);
+  const entries: [string, string][] = [];
+  const unescape = (value: string) =>
+    value.replace(
+      /&(?:quot|#x27|lt|gt|amp);/g,
+      (entity) =>
+        ({
+          "&quot;": '"',
+          "&#x27;": "'",
+          "&lt;": "<",
+          "&gt;": ">",
+          "&amp;": "&",
+        })[entity]!,
+    );
+  await new HTMLRewriter()
+    .on("input", {
+      element(element) {
+        const name = element.getAttribute("name");
+        if (name !== null)
+          entries.push([unescape(name), unescape(element.getAttribute("value") ?? "")]);
+      },
+    })
+    .transform(new Response(html))
+    .text();
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      return { same: previous.shared === previous.list[0], date: previous.list[1].toISOString(), value: Number(fields.get("amount")) };
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      for (const [name, value] of ${JSON.stringify(entries)}) fields.append(name, value);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = kind === "registered" ? dispatched.formState : dispatched;
+      results.push(state instanceof Response ? state.status : dispatched.response?.status ?? state);
+    }
+    console.log(JSON.stringify({ results, calls }));
+  `,
+    true,
+  );
+  const key = entries.find(([name]) => name === "$ACTION_KEY")?.[1];
+  expect(result).toEqual({
+    results: Array.from({ length: 2 }, () => [
+      { same: true, date: "2024-01-02T03:04:05.000Z", value: 3 },
+      key,
+      "forge:action#submit",
+      0,
+    ]),
+    calls: 2,
+  });
+  for (const formState of result.results) {
+    const resumed = await run(`${render}
+      console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(Form), { formState: ${JSON.stringify(formState)} })).text()));
+    `);
+    expect(resumed).toContain("<output>3</output>");
+  }
+});
+
+test("encodes an HTML-safe hydration graph without losing rich values or identity", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const runtime = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { encodeFlightFormState, decodeFlightFormState };",
+  )() as {
+    encodeFlightFormState(value: unknown): Promise<string>;
+    decodeFlightFormState(value: unknown): any;
+  };
+  const shared = { label: "</script>\u2028" };
+  const file = new File([new Uint8Array([0, 127, 255])], "photo.bin", {
+    type: "application/octet-stream",
+    lastModified: 12345,
+  });
+  const blob = new Blob(["hello"], { type: "text/plain" });
+  const value = {
+    shared,
+    list: [shared, new Date("2024-01-02T03:04:05.000Z")],
+    files: [file, blob, file],
+    map: new Map([["key", shared]]),
+    set: new Set([shared]),
+    bytes: new Uint8Array([0, 127, 255]),
+    negativeZero: -0,
+    big: 42n,
+  };
+  const encoded = await runtime.encodeFlightFormState(value);
+  expect(encoded).not.toContain("<");
+  expect(encoded).not.toContain("\u2028");
+  const decoded = runtime.decodeFlightFormState(JSON.parse(encoded));
+  expect(decoded.shared).toBe(decoded.list[0]);
+  expect(decoded.map.get("key")).toBe(decoded.shared);
+  expect(decoded.set.has(decoded.shared)).toBe(true);
+  expect(decoded.list[1]).toEqual(value.list[1]);
+  expect(decoded.bytes).toEqual(value.bytes);
+  expect(decoded.files[0]).toBe(decoded.files[2]);
+  expect(decoded.files[0]).toBeInstanceOf(File);
+  expect(decoded.files[0]).toMatchObject({
+    name: file.name,
+    type: file.type,
+    lastModified: file.lastModified,
+  });
+  expect(new Uint8Array(await decoded.files[0].arrayBuffer())).toEqual(
+    new Uint8Array([0, 127, 255]),
+  );
+  expect(decoded.files[1]).toBeInstanceOf(Blob);
+  expect(decoded.files[1].name).toBeUndefined();
+  expect(await decoded.files[1].text()).toBe("hello");
+  expect(Object.is(decoded.negativeZero, -0)).toBe(true);
+  expect(decoded.big).toBe(42n);
+  await expect(runtime.encodeFlightFormState({ hidden: () => {} })).rejects.toThrow();
+  await expect(
+    runtime.encodeFlightFormState({
+      get secret() {
+        throw new Error("executed");
+      },
+    }),
+  ).rejects.toThrow("accessors");
+  let invoked = false;
+  const thenable = {
+    then(resolve: (value: string) => void) {
+      invoked = true;
+      resolve("not data");
+    },
+  };
+  await expect(runtime.encodeFlightFormState(thenable)).rejects.toThrow();
+  expect(invoked).toBe(false);
+  const decoratedBlob = new Blob(["data"]);
+  Object.defineProperty(decoratedBlob, "then", {
+    get() {
+      invoked = true;
+      return thenable.then;
+    },
+  });
+  await expect(runtime.encodeFlightFormState(decoratedBlob)).rejects.toThrow();
+  expect(invoked).toBe(false);
+  const blobWithHiddenState = new Blob(["data"]);
+  Object.defineProperty(blobWithHiddenState, "hidden", { value: "lost" });
+  await expect(runtime.encodeFlightFormState(blobWithHiddenState)).rejects.toThrow();
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  await expect(runtime.encodeFlightFormState(cycle)).rejects.toThrow("cyclic");
+  const deep = Array.from({ length: 65 }).reduce<unknown>((child) => [child], null);
+  await expect(runtime.encodeFlightFormState(deep)).rejects.toThrow("limits");
+  await expect(runtime.encodeFlightFormState(new Blob([new Uint8Array(16_385)]))).rejects.toThrow();
+  await expect(runtime.encodeFlightFormState("<".repeat(32_768))).rejects.toThrow("limits");
+  expect(() => runtime.decodeFlightFormState([[5, 0], [[0, [[5, 0]]]]])).toThrow();
+  expect(() => runtime.decodeFlightFormState([[5, 0], [[1, [["__proto__", [0]]]]]])).toThrow();
+  expect(() => runtime.decodeFlightFormState([[2, "x".repeat(131_073)], []])).toThrow();
+  expect(() => runtime.decodeFlightFormState([[4, "-0"], []])).toThrow();
+});
+
+test("round-trips adversarial graphs across generated runtimes and rejects malformed wire data", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  type Runtime = {
+    encodeFlightFormState(value: unknown): Promise<string>;
+    encodeProjectedFlightFormState(value: unknown): string;
+    decodeFlightFormState(value: unknown): any;
+  };
+  const exports =
+    "\nreturn { encodeFlightFormState, encodeProjectedFlightFormState, decodeFlightFormState };";
+  const server = new Function(
+    modules
+      .source("rsc", "forge-start:flight-functions")
+      .replace(/^import .*?;\n/, "")
+      .replaceAll("export ", "") + exports,
+  )() as Runtime;
+  const browser = new Function(
+    "codec",
+    "globalThis",
+    modules
+      .source("browser", "virtual:tanstack-rsc-browser-decode")
+      .replace(/^import .*?;\n/, "")
+      .replaceAll("export ", "") + exports,
+  )({ setServerCallback() {} }, {}) as Runtime;
+
+  const shared = { $forge: ["Date", "not a tag"], text: "</script>\u2028\u2029" };
+  const input = {
+    shared,
+    aliases: [shared, new Map([[shared, new Set([shared])]])],
+    numbers: [NaN, Infinity, -Infinity, -0, 0, 1.5],
+    optional: { value: undefined },
+    bigints: [0n, -42n, BigInt("9".repeat(300))],
+    typed: [new Int16Array([-32768, 0, 32767]), new Float64Array([-0, Infinity, NaN])],
+  };
+  for (const [encoder, decoder] of [
+    [server, browser],
+    [browser, server],
+  ] as const) {
+    const wire = await encoder.encodeFlightFormState(input);
+    expect(wire).not.toContain("<");
+    expect(wire).not.toContain("\u2028");
+    expect(wire).not.toContain("\u2029");
+    const result = decoder.decodeFlightFormState(JSON.parse(wire));
+    expect(result.shared).toBe(result.aliases[0]);
+    expect(result.aliases[1].get(result.shared).has(result.shared)).toBe(true);
+    expect(result.shared).toEqual(shared);
+    expect(result.numbers).toEqual(input.numbers);
+    expect(Object.is(result.numbers[3], -0)).toBe(true);
+    expect(Object.hasOwn(result.optional, "value")).toBe(true);
+    expect(result.optional.value).toBeUndefined();
+    expect(result.bigints).toEqual(input.bigints);
+    for (let index = 0; index < input.typed.length; index++) {
+      expect(result.typed[index].constructor).toBe(input.typed[index]!.constructor);
+      expect([...new Uint8Array(result.typed[index].buffer)]).toEqual([
+        ...new Uint8Array(input.typed[index]!.buffer),
+      ]);
+    }
+  }
+
+  const invalid = [
+    [[5, 1], [[0, []]]],
+    [[0], [[0, []]]],
+    [
+      [5, 0],
+      [
+        [
+          1,
+          [
+            ["same", [0]],
+            ["same", [0]],
+          ],
+        ],
+      ],
+    ],
+    [[3, "01"], []],
+    [[4, "-0"], []],
+    ...[
+      { $forge: ["Date", "not a date"] },
+      { $forge: ["Map", [[1]]] },
+      { $forge: ["Object", [["constructor", 1]]] },
+      { $forge: ["Uint16Array", [1]] },
+      { $forge: ["Blob", ["!", "text/plain"]] },
+      { $forge: ["unknown", []] },
+    ].map((value) => JSON.parse(server.encodeProjectedFlightFormState(value))),
+  ];
+  for (const runtime of [server, browser]) {
+    for (const wire of invalid) expect(() => runtime.decodeFlightFormState(wire)).toThrow();
+  }
+});
+
+test("interoperates between Bun and Chrome for rich hydration graphs", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const serverCodec = new Function(
+    generated.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { encodeFlightFormState, decodeFlightFormState };",
+  )() as {
+    encodeFlightFormState(value: unknown): Promise<string>;
+    decodeFlightFormState(value: unknown): any;
+  };
+  const shared = { label: "</script>\u2028\u2029" };
+  const wire = await serverCodec.encodeFlightFormState({
+    shared,
+    map: new Map([[shared, new Set([shared])]]),
+    file: new File([new Uint8Array([0, 127, 255])], "state.bin", { lastModified: 123 }),
+  });
+  const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
+    globalThis.flightCodec = { encodeFlightFormState, decodeFlightFormState };`;
+  const build = await Bun.build({
+    entrypoints: ["flight-codec-entry"],
+    target: "browser",
+    define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [
+      {
+        name: "flight-codec-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^flight-codec-entry$/ }, () => ({
+            path: "flight-codec-entry",
+            namespace: "flight",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "flight" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browserCode = await build.outputs[0]!.text();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      return new URL(request.url).pathname === "/browser.js"
+        ? new Response(browserCode, { headers: { "content-type": "text/javascript" } })
+        : new Response('<script type="module" src="/browser.js"></script>', {
+            headers: { "content-type": "text/html" },
+          });
+    },
+  });
+  try {
+    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    try {
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => Reflect.has(globalThis, "flightCodec"));
+      const result = await page.evaluate(async (serverWire) => {
+        const codec = Reflect.get(globalThis, "flightCodec");
+        const value = codec.decodeFlightFormState(JSON.parse(serverWire));
+        const shared = { label: "browser" };
+        const browserWire = await codec.encodeFlightFormState({
+          shared,
+          set: new Set([shared]),
+          file: new File([new Uint8Array([255, 0, 127])], "browser.bin", { lastModified: 456 }),
+        });
+        return {
+          identity: value.map.get(value.shared).has(value.shared),
+          label: value.shared.label,
+          name: value.file.name,
+          lastModified: value.file.lastModified,
+          bytes: [...new Uint8Array(await value.file.arrayBuffer())],
+          browserWire,
+        };
+      }, wire);
+      expect(errors).toEqual([]);
+      expect(result).toMatchObject({
+        identity: true,
+        label: shared.label,
+        name: "state.bin",
+        lastModified: 123,
+        bytes: [0, 127, 255],
+      });
+      const decoded = serverCodec.decodeFlightFormState(JSON.parse(result.browserWire));
+      expect(decoded.set.has(decoded.shared)).toBe(true);
+      expect(decoded.file.name).toBe("browser.bin");
+      expect(decoded.file.lastModified).toBe(456);
+      expect([...new Uint8Array(await decoded.file.arrayBuffer())]).toEqual([255, 0, 127]);
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await server.stop(true);
+  }
+}, 25_000);
+
+test("accepts only explicit root undefined in native React metadata", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const cases = [
+    ["undefined", '["$undefined"]'],
+    ["literal", '["$$undefined"]'],
+    ["null", "[null]"],
+    ["absent-property", "[{}]"],
+    ["missing", null],
+    ["empty", "[]"],
+    ["nested-object", '[{"present":"$undefined"}]'],
+    ["nested-array", '[["$undefined"]]'],
+    ["extra-part", '["$undefined"]'],
+    ["indirect", '["$2"]'],
+    ["prototype", '[{"__proto__":"$undefined"}]'],
+    ["unknown-token", '["$undefinedx"]'],
+    ["oversized", JSON.stringify(["x".repeat(65_536)])],
+  ];
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async previous => {
+      calls++;
+      return previous === undefined ? "undefined" : previous === "$undefined" ? "literal" : previous === null ? "null" :
+        previous && typeof previous === "object" && !Object.hasOwn(previous, "present") ? "absent-property" : "wrong";
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const [name, model] of ${JSON.stringify(cases)}) {
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_KEY", "p/form");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+        if (model !== null) fields.set("$ACTION_forge:1", model);
+        if (name === "extra-part") fields.set("$ACTION_forge:2", '"unused"');
+        if (name === "indirect") fields.set("$ACTION_forge:2", '"$undefined"');
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        const state = kind === "registered" ? dispatched.formState : dispatched;
+        results.push(dispatched.response?.status ?? (state instanceof Response ? state.status : state[0]));
+      }
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: Array.from({ length: 2 }, () => [
+      "undefined",
+      "literal",
+      "null",
+      "absent-property",
+      400,
+      400,
+      400,
+      400,
+      400,
+      400,
+      400,
+      400,
+      413,
+    ]).flat(),
+    calls: 8,
+  });
+});
+
+test("preflights official multipart state and rejects executable or oversized metadata before actions", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const shared = { label: "shared" };
+  const encoded = await encodeReply({
+    id: "forge:action#submit",
+    bound: Promise.resolve([
+      {
+        shared,
+        map: new Map([["key", shared]]),
+        set: new Set([shared]),
+      },
+    ]),
+  });
+  expect(encoded).toBeInstanceOf(FormData);
+  const parts: [string, string | number[]][] = [];
+  for (const [name, value] of encoded as FormData) {
+    parts.push([
+      name,
+      typeof value === "string" ? value : [...new Uint8Array(await value.arrayBuffer())],
+    ]);
+  }
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      if (fields.has("invalid-result")) {
+        const cycle = [];
+        cycle.push(cycle);
+        return cycle;
+      }
+      return previous.map.get("key") === previous.shared && previous.set.has(previous.shared) &&
+        (await fields.get("upload").text()) === "data" && fields.get("upload").name === "test.txt"
+        ? { uploaded: true } : "wrong";
+    });
+    sealFlightServerFunctions();
+    async function submit(kind, mutation) {
+      const fields = new FormData();
+      fields.append("$ACTION_REF_forge", "");
+      fields.append("$ACTION_KEY", "p/form");
+      for (const [name, value] of ${JSON.stringify(parts)}) fields.append("$ACTION_forge:" + name, typeof value === "string" ? value : new Blob([new Uint8Array(value)]));
+      fields.append("upload", new File(["data"], "test.txt"));
+      if (mutation === "function") fields.set("$ACTION_forge:1", '["$h2"]');
+      if (mutation === "promise") fields.set("$ACTION_forge:1", '["$@2"]');
+      if (mutation === "cycle") fields.set("$ACTION_forge:1", '["$1:0"]');
+      if (mutation === "missing") fields.set("$ACTION_forge:1", '["$Qff"]');
+      if (mutation === "large") { fields.set("$ACTION_forge:1", '["$B255"]'); fields.set("$ACTION_forge:597", new Blob([new Uint8Array(16385)])); }
+      if (mutation === "duplicate") fields.append("$ACTION_forge:1", "[]");
+      if (mutation === "deep") fields.set("$ACTION_forge:1", "[".repeat(66) + "0" + "]".repeat(66));
+      if (mutation === "unchecked-part") {
+        fields.append("$ACTION_forge:255", '{"other":"$notSupported"}');
+      }
+      if (mutation === "invalid-result") fields.set("invalid-result", "1");
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = kind === "registered" ? dispatched.formState : dispatched;
+      if (dispatched.response || state instanceof Response) return (dispatched.response ?? state).status;
+      return state?.[0]?.uploaded === true ? "ok" : "wrong";
+    }
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const mutation of ["valid", "function", "promise", "cycle", "missing", "large", "duplicate", "deep", "unchecked-part", "invalid-result"]) results.push(await submit(kind, mutation));
+    }
+    console.log(JSON.stringify({ results, calls }));
+  `,
+    true,
+  );
+  expect(result).toEqual({
+    results: Array.from({ length: 2 }, () => ["ok", ...Array(8).fill(400), 500]).flat(),
+    calls: 4,
+  });
+});
+
+test("posts hydrated structured state through the generated browser callback", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const browser = modules.source("browser", "virtual:tanstack-rsc-browser-decode");
+  class BrowserFormData extends FormData {
+    toJSON() {
+      return this;
+    }
+  }
+  let callback: ((id: string, args: unknown[]) => Promise<unknown>) | undefined;
+  let posted: FormData | undefined;
+  let response = new Response("result", { headers: { "content-type": "text/x-component" } });
+  new Function(
+    "codec",
+    "globalThis",
+    "fetch",
+    "location",
+    "FormData",
+    browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+  )(
+    {
+      encodeReply,
+      setServerCallback(value: typeof callback) {
+        callback = value;
+      },
+      createFromFetch: async () => "ok",
+    },
+    {},
+    async (_url: string, init: RequestInit) => {
+      posted = init.body as FormData;
+      return response;
+    },
+    { pathname: "/form" },
+    BrowserFormData,
+  );
+  const shared = { label: "shared" };
+  const fields = new BrowserFormData();
+  fields.set("amount", "3");
+  const file = new File(["previous"], "state.txt", { lastModified: 123 });
+  const args = [{ shared, list: [shared, new Date("2024-01-02T03:04:05.000Z")], file }, fields];
+  expect(await callback!("forge:action#submit", args)).toBe("ok");
+  const parts: [string, string][] = [];
+  for (const [name, value] of posted!) {
+    expect(typeof value).toBe("string");
+    parts.push([name, value as string]);
+  }
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+        if (previous.shared !== previous.list[0] || !(previous.list[1] instanceof Date) || fields.get("amount") !== "3" ||
+          previous.file.name !== "state.txt" || previous.file.lastModified !== 123 || await previous.file.text() !== "previous") throw Error("Wrong arguments");
+        return [previous.file, previous.file];
+    });
+    sealFlightServerFunctions();
+    const body = new FormData();
+    for (const [name, value] of ${JSON.stringify(parts)}) body.append(name, value);
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+    }));
+    console.log(JSON.stringify({ status: response.status, formState: response.headers.get("x-forge-flight-form-state"), body: await response.text(), calls }));
+  `,
+    true,
+  );
+  expect(result.status).toBe(200);
+  expect(result.formState).toBe("1");
+  const { createFromFetch } = require("react-server-dom-parcel/client.browser") as {
+    createFromFetch(response: Promise<Response>): Promise<unknown>;
+  };
+  const parcel = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", { value: { meta: {} }, configurable: true });
+  try {
+    response = new Response(result.body, {
+      headers: { "content-type": "text/x-component", "x-forge-flight-form-state": "1" },
+    });
+    const codec = {
+      encodeReply,
+      setServerCallback(value: typeof callback) {
+        callback = value;
+      },
+      createFromFetch,
+    };
+    new Function(
+      "codec",
+      "globalThis",
+      "fetch",
+      "location",
+      "FormData",
+      browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+    )(codec, {}, async () => response, { pathname: "/form" }, BrowserFormData);
+    const decoded = await callback!("forge:action#submit", args);
+    if (!Array.isArray(decoded) || !(decoded[0] instanceof File))
+      throw new Error("Expected File result");
+    expect(decoded[0]).toBe(decoded[1]);
+    expect(decoded[0].name).toBe("state.txt");
+    expect(decoded[0].lastModified).toBe(123);
+    expect(await decoded[0].text()).toBe("previous");
+  } finally {
+    if (parcel) Object.defineProperty(globalThis, "parcelRequire", parcel);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+  expect(result.calls).toBe(1);
+});
+
+test("uses the mapped route and explicit projection for enhanced mapped forms", async () => {
+  const require = createRequire(join(root, "package.json"));
+  const { encodeReply } = require("react-server-dom-parcel/client.browser") as {
+    encodeReply(value: unknown): Promise<string | FormData>;
+  };
+  const modules = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  });
+  const server = modules.source("rsc", "forge-start:flight-functions");
+  const { encodeFlightFormState } = new Function(
+    server.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { encodeFlightFormState };",
+  )() as { encodeFlightFormState(value: unknown): Promise<string> };
+  const browser = modules.source("browser", "virtual:tanstack-rsc-browser-decode");
+  class BrowserFormData extends FormData {
+    toJSON() {
+      return this;
+    }
+  }
+  let callback: ((id: string, args: unknown[]) => Promise<unknown>) | undefined;
+  let posted: FormData | undefined;
+  let endpoint: string | undefined;
+  let calls = 0;
+  new Function(
+    "codec",
+    "globalThis",
+    "fetch",
+    "location",
+    "FormData",
+    browser.replace(/^import .*?;\n/, "").replaceAll("export ", ""),
+  )(
+    {
+      encodeReply,
+      setServerCallback(value: typeof callback) {
+        callback = value;
+      },
+      createFromFetch: async () =>
+        await encodeFlightFormState({
+          shared: resultShared,
+          list: [resultShared, new Date("2024-01-02T03:04:05.000Z")],
+        }),
+    },
+    {},
+    async (url: string, init: RequestInit) => {
+      calls++;
+      endpoint = url;
+      posted = init.body as FormData;
+      return new Response("result", {
+        headers: { "content-type": "text/x-component", "x-forge-flight-form-state": "1" },
+      });
+    },
+    { pathname: "/form" },
+    BrowserFormData,
+  );
+  const shared = { label: "before" };
+  const resultShared = { label: "after" };
+  const result = (await callback!("forge:action#submit", [
+    { shared, list: [shared] },
+    new BrowserFormData(),
+  ])) as any;
+  expect(result.shared).toBe(result.list[0]);
+  expect(result.list[1]).toEqual(new Date("2024-01-02T03:04:05.000Z"));
+  expect(endpoint).toBe("/form");
+  expect(posted?.get("$ACTION_FORGE_PROJECTION")).toBe("1");
+  expect(posted?.get("0")).toContain('"shared"');
+  await expect(
+    callback!("forge:action#submit", [{ hidden: () => {} }, new BrowserFormData()]),
+  ).rejects.toThrow();
+  await expect(
+    callback!("forge:action#submit", [
+      { file: new File([new Uint8Array(16_385)], "state.txt") },
+      new BrowserFormData(),
+    ]),
+  ).rejects.toThrow("Invalid Flight form binary");
+  expect(calls).toBe(1);
+});

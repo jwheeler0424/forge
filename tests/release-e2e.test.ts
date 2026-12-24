@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { cp, mkdir, rename, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -172,3 +172,122 @@ describe("Release CLI production E2E", () => {
     expect(result.success).toBe(true);
   });
 });
+
+test("packed Forge builds and serves isolated TanStack Router and Start apps", async () => {
+  const root = await tempDir("packed-tanstack");
+  const repository = join(import.meta.dir, "..");
+  const run = async (args: string[], cwd: string) => {
+    const child = Bun.spawn(args, {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(30000),
+    });
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(exit, `${args.join(" ")}\n${stdout}\n${stderr}`).toBe(0);
+    return stdout;
+  };
+
+  await run([process.execPath, "pm", "pack", "--destination", root], repository);
+  const sourceManifest = await Bun.file(join(repository, "package.json")).json();
+  await run(["tar", "-xzf", `designersimage-forge-${sourceManifest.version}.tgz`], root);
+  const scope = join(root, "node_modules", "@designersimage");
+  await mkdir(scope, { recursive: true });
+  const forge = join(scope, "forge");
+  await rename(join(root, "package"), forge);
+  const manifest = await Bun.file(join(forge, "package.json")).json();
+  expect(manifest.dependencies ?? {}).toEqual({});
+  expect(manifest.optionalDependencies ?? {}).toEqual({});
+  const cli = join(forge, manifest.bin.forge);
+  expect(await run([process.execPath, "--no-install", cli, "--version"], root)).toContain(
+    manifest.version,
+  );
+  await run(
+    [
+      process.execPath,
+      "--no-install",
+      "-e",
+      'for (const name of ["react", "@tanstack/react-router", "@tanstack/react-start"]) { try { Bun.resolveSync(name, process.cwd()); process.exit(1); } catch {} }',
+    ],
+    forge,
+  );
+
+  for (const [name, plugin, command, path, expected] of [
+    ["tanstack-router", "tanstackRouterPlugin", "dev", "/posts/first", 'id="app"'],
+    ["tanstack-start", "tanstackStartPlugin", "start", "/posts/first", "Post: first"],
+  ]) {
+    const example = join(repository, "examples", name!);
+    const app = join(root, name!);
+    await mkdir(app, { recursive: true });
+    await cp(join(example, "src"), join(app, "src"), { recursive: true });
+    await symlink(join(example, "node_modules"), join(app, "node_modules"), "junction");
+    await cp(join(example, "package.json"), join(app, "package.json"));
+    if (name === "tanstack-router") await cp(join(example, "index.html"), join(app, "index.html"));
+    await Bun.write(
+      join(app, "forge.config.ts"),
+      `import { ${plugin} } from "@designersimage/forge";\nexport default { server: { port: 0${name === "tanstack-router" ? ', html: "index.html"' : ""} }, plugins: [${plugin}] };\n`,
+    );
+    await run([process.execPath, "--no-install", cli, "build"], app);
+    if (name === "tanstack-router") {
+      const builtHtml = await Bun.file(join(app, "dist", "index.html")).text();
+      expect(builtHtml).toContain('id="app"');
+      const script = /src="(?:\.\/|\/)?([^\"]+\.js)"/.exec(builtHtml)?.[1];
+      expect(script).toBeDefined();
+      const builtScript = Bun.file(join(app, "dist", script!));
+      expect(await builtScript.exists()).toBe(true);
+      const staticServer = Bun.serve({
+        port: 0,
+        fetch(request) {
+          const pathname = new URL(request.url).pathname;
+          if (pathname === "/posts/first") return new Response(builtHtml);
+          if (pathname === `/${script}`) return new Response(builtScript);
+          return new Response(null, { status: 404 });
+        },
+      });
+      try {
+        expect((await fetch(new URL("/posts/first", staticServer.url))).status).toBe(200);
+        expect((await fetch(new URL(script!, staticServer.url))).status).toBe(200);
+      } finally {
+        staticServer.stop(true);
+      }
+    }
+    const server = Bun.spawn([process.execPath, "--no-install", cli, command!], {
+      cwd: app,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(15000),
+    });
+    const reader = server.stdout.getReader();
+    const errors = new Response(server.stderr).text();
+    try {
+      let output = "";
+      let url: string | undefined;
+      while (!url) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`forge ${command} failed: ${output}\n${await errors}`);
+        output += new TextDecoder().decode(value);
+        url = /Forge (?:dev|start) server listening at (http:\/\/\S+)/.exec(output)?.[1];
+      }
+      const response = await fetch(new URL(path!, url), {
+        headers: { accept: "text/html" },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(response.status, `${name} ${command} ${path}`).toBe(200);
+      const html = await response.text();
+      expect(html).toContain(expected!);
+      const asset = /(?:src|href)="([^\"]+\.(?:js|css)(?:\?[^\"]*)?)"/.exec(html)?.[1];
+      expect(asset).toBeDefined();
+      expect(
+        (await fetch(new URL(asset!, url), { signal: AbortSignal.timeout(5000) })).status,
+      ).toBe(200);
+    } finally {
+      server.kill("SIGKILL");
+      await server.exited;
+      await reader.cancel();
+    }
+  }
+}, 120000);

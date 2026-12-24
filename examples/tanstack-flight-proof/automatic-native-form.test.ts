@@ -8,6 +8,41 @@ import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-m
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
 import config from "./forge.config";
 
+function decodeFormState(wire: unknown) {
+  const source = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const runtime = new Function(
+    source.replace(/^import .*?;\n/, "").replaceAll("export ", "") +
+      "\nreturn { decodeFlightFormState };",
+  )();
+  return runtime.decodeFlightFormState(wire);
+}
+
+async function runGeneratedFlightScript(source: string) {
+  const root = await mkdtemp(join(import.meta.dir, ".flight-script-"));
+  try {
+    const script = join(root, "flight.mjs");
+    await Bun.write(script, source);
+    const child = Bun.spawn(
+      [process.execPath, "--no-env-file", "--conditions=react-server", script],
+      {
+        cwd: import.meta.dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    return await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 test.each([false, true])(
   "Flight streams a gated action-free route in an action-capable build (router re-export: %s)",
   async (reexportRouter) => {
@@ -34,7 +69,8 @@ test.each([false, true])(
               `function DeferredStream() {
               use((globalThis.__flightStreamGate ??= { promise: Promise.resolve() }).promise);
               const [count, setCount] = useState(0);
-              return <button className="stream-probe" onClick={() => setCount(count + 1)}>{streamText("stream resolved")} {count}</button>;
+              const rootRoute = { label: "stream resolved" };
+              return <button className="stream-probe" onClick={() => setCount(count + 1)}>{streamText(rootRoute.label)} {count}</button>;
             }
             const streamRoute = createRoute({
               getParentRoute: () => rootRoute,
@@ -170,6 +206,9 @@ test.each([
   "dependency registration",
   "invoked route loader",
   "escaped route loader",
+  "root children loader",
+  "nested root alias loader",
+  "nested child alias loader",
   "router lookup loader",
   "local router loader",
   "escaped local router loader",
@@ -177,6 +216,7 @@ test.each([
   "imported router loader",
   "imported nested router loader",
   "virtual imported router loader",
+  "large suspended form",
 ] as const)(
   "Flight buffers when %s can run after the shell decision",
   async (mode) => {
@@ -255,12 +295,14 @@ test.each([
               "const plainRoute = createRoute({",
               `
               ${mode === "escaped route loader" ? "const escape = { addChildren(routes) { globalThis.__escapedRoute = routes[0]; } }; escape.addChildren([indexRoute]);" : ""}
+                ${mode === "nested root alias loader" ? "const rootHolder = { nested: { route: rootRoute } };" : ""}
+              ${mode === "nested child alias loader" ? "const childHolder = () => ({ nested: { route: plainRoute } });" : ""}
           function LateProvider() {
                 ${mode === "router lookup loader" ? "const router = useRouter();" : ""}
               ${mode === "local router loader" || mode === "escaped local router loader" ? `const localRouter = assembleLocalRouter({ routeTree: rootRoute.addChildren([indexRoute]) });${mode === "escaped local router loader" ? " globalThis.__lateRouter = localRouter;" : ""}` : ""}
             globalThis.__lateStarted.resolve();
             use(globalThis.__lateGate.promise);
-              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "escaped local router loader" ? 'globalThis.__lateRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "reused router factory loader" ? 'getRouter().routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
+              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "root children loader" ? "rootRoute.children[0].options.loader({ abortController: new AbortController() })" : mode === "nested root alias loader" ? "rootHolder.nested.route.children[0].options.loader({ abortController: new AbortController() })" : mode === "nested child alias loader" ? "childHolder().nested.route.options.getParentRoute().children[0].options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "escaped local router loader" ? 'globalThis.__lateRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "reused router factory loader" ? 'getRouter().routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
           }
           const lateRoute = createRoute({
             getParentRoute: () => rootRoute,
@@ -282,7 +324,11 @@ test.each([
         Bun.write(
           join(root, "counter.tsx"),
           `"use client";
-        export function Form({ action }) { return <form action={action}><button>Submit</button></form>; }`,
+        import { useActionState } from "react";
+        export function Form({ action }) {
+          const [state, submit] = useActionState(action, 0);
+          return <form action={submit}>${mode === "large suspended form" ? '<p>{"x".repeat(30_000)}</p>' : ""}<input name="intent" value="increment" readOnly /><output>{state}</output><button>Submit</button></form>;
+        }`,
         ),
       ]);
       if (mode === "imported nested router loader") {
@@ -337,6 +383,17 @@ test.each([
       const navigationError = await navigation;
       if (navigationError) throw navigationError;
       expect(await page.locator("form").isVisible()).toBe(true);
+      if (
+        mode === "root children loader" ||
+        mode === "nested root alias loader" ||
+        mode === "nested child alias loader" ||
+        mode === "large suspended form"
+      ) {
+        const submitted = page.waitForResponse((result) => result.request().method() === "POST");
+        await page.locator("form button").click();
+        expect((await submitted).status()).toBe(200);
+        expect(await page.locator("form output").textContent()).toBe("1");
+      }
     } finally {
       await browser?.close();
       if (url && child) {
@@ -355,13 +412,7 @@ test("Flight registered form dispatch leaves ordinary multipart uploads untouche
     "rsc",
     "forge-start:flight-functions",
   );
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      `
+  const [output, error, exit] = await runGeneratedFlightScript(`
     ${generated}
     sealFlightServerFunctions();
     const body = new FormData();
@@ -373,15 +424,7 @@ test("Flight registered form dispatch leaves ordinary multipart uploads untouche
     const submitted = await request.formData();
     const upload = submitted.get("upload");
     console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, bodyUsed, key: submitted.get("$ACTION_KEY"), size: upload.size, contents: (await upload.text()) === "x".repeat(128 * 1024) }));
-  `,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+  `);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({
     handled: false,
@@ -399,13 +442,8 @@ test("Flight multipart inspection accepts a slow action with its context exactly
     boundaries: [],
     generation,
   }).source("rsc", "forge-start:flight-functions");
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      String.raw`import { AsyncLocalStorage } from "node:async_hooks";
+  const [output, error, exit] = await runGeneratedFlightScript(
+    String.raw`import { AsyncLocalStorage } from "node:async_hooks";
       ${generated}
       const context = new AsyncLocalStorage();
       let calls = 0;
@@ -430,14 +468,7 @@ test("Flight multipart inspection accepts a slow action with its context exactly
       });
       const result = await context.run("forwarded", () => dispatchRegisteredNativeForm(request));
       console.log(JSON.stringify({ handled: result.handled, direct: result.direct, status: result.response?.status, calls, received }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
   );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({
     handled: true,
@@ -457,13 +488,7 @@ test("Flight multipart inspection accepts the exact recognized body limit", asyn
     "rsc",
     "forge-start:flight-functions",
   );
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      String.raw`${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(String.raw`${generated}
       let calls = 0;
       registerFlightServerFunction("submit", async () => { calls++; });
       sealFlightServerFunctions();
@@ -484,15 +509,7 @@ test("Flight multipart inspection accepts the exact recognized body limit", asyn
         const result = await dispatchRegisteredNativeForm(request);
         results.push({ size: bytes.length, handled: result.handled, direct: result.direct, status: result.response?.status });
       }
-      console.log(JSON.stringify({ results, calls }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ results, calls }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({
     results: [
@@ -511,13 +528,7 @@ test("Flight multipart inspection passes through an ordinary long header", async
     "rsc",
     "forge-start:flight-functions",
   );
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      `${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(`${generated}
       const body = '--example\\r\\nX-Long: ' + 'x'.repeat(70_000) + '\\r\\nContent-Disposition: form-data; name="message"\\r\\n\\r\\nordinary\\r\\n--example--\\r\\n';
       const encoded = new TextEncoder().encode(body);
       const stream = new ReadableStream({ start(controller) { controller.enqueue(encoded.subarray(0, 69_000)); controller.enqueue(encoded.subarray(69_000)); controller.close(); } });
@@ -525,15 +536,7 @@ test("Flight multipart inspection passes through an ordinary long header", async
         method: "POST", headers: { "content-type": "multipart/form-data; boundary=example" }, body: stream, duplex: "half",
       });
       const result = await dispatchRegisteredNativeForm(request);
-      console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, bodyUsed: request.bodyUsed, intact: await request.text() === body }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, bodyUsed: request.bodyUsed, intact: await request.text() === body }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({ handled: false, bodyUsed: false, intact: true });
 });
@@ -543,13 +546,7 @@ test("Flight multipart inspection bounds chunked and stalled ordinary requests",
     "rsc",
     "forge-start:flight-functions",
   );
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      String.raw`${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(String.raw`${generated}
       let calls = 0;
       registerFlightServerFunction("submit", async () => { calls++; });
       sealFlightServerFunctions();
@@ -586,15 +583,7 @@ test("Flight multipart inspection bounds chunked and stalled ordinary requests",
       stalledController.enqueue(encoder.encode('ordinary\r\n--example--\r\n'));
       stalledController.close();
       const stalledIntact = await stalledRequest.text() === prefix + 'ordinary\r\n--example--\r\n';
-      console.log(JSON.stringify({ handled: result.handled, bodyUsed, intact, inspectedPulls, stalledHandled: stalledResult.handled, stalledUsed, stalledIntact, elapsed, calls }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ handled: result.handled, bodyUsed, intact, inspectedPulls, stalledHandled: stalledResult.handled, stalledUsed, stalledIntact, elapsed, calls }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   const result = JSON.parse(output);
   expect(result).toMatchObject({
@@ -618,13 +607,7 @@ test("Flight configured native forms accept files but reject file-valued metadat
     boundaries: [],
     nativeForms: new Map([["/form", id]]),
   }).source("rsc", "forge-start:flight-functions");
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      `${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(`${generated}
       let calls = 0;
       registerFlightServerFunction("submit", async (previous, fields) => {
         calls++;
@@ -644,15 +627,7 @@ test("Flight configured native forms accept files but reject file-valued metadat
       };
       const bad = await submit(true);
       const valid = await submit(false);
-      console.log(JSON.stringify({ bad: bad.status, valid, calls }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ bad: bad.status, valid, calls }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({ bad: 400, valid: [1, "p/form", id, 0], calls: 1 });
 });
@@ -664,13 +639,7 @@ test("Flight direct forms require the sealed generation and reject captured targ
     boundaries: [],
     generation,
   }).source("rsc", "forge-start:flight-functions");
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      `
+  const [output, error, exit] = await runGeneratedFlightScript(`
     ${generated}
     let calls = 0;
     registerFlightServerFunction("direct", async () => { calls++; });
@@ -694,15 +663,7 @@ test("Flight direct forms require the sealed generation and reject captured targ
     globalThis.parcelRequire = loader;
     const valid = await submit(id);
     console.log(JSON.stringify({ unsealed, foreign, captured, replaced, valid, calls }));
-  `,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+  `);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({
     unsealed: 400,
@@ -721,13 +682,7 @@ test("Flight multipart inspection validates chunked recognized forms and bounds 
     boundaries: [],
     generation,
   }).source("rsc", "forge-start:flight-functions");
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      String.raw`${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(String.raw`${generated}
       let calls = 0;
       registerFlightServerFunction("submit", async () => { calls++; });
       sealFlightServerFunctions();
@@ -760,15 +715,7 @@ test("Flight multipart inspection validates chunked recognized forms and bounds 
       }));
       const valid = await submit(form(id));
       const longValid = await submit(form(id).replace('Content-Disposition:', 'X-Padding: ' + 'x'.repeat(30_000) + '\r\nContent-Disposition:'));
-      console.log(JSON.stringify({ foreign, crossOrigin, crossSite, badLength, oversized, stalled: stalled.response?.status, valid, longValid, calls }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ foreign, crossOrigin, crossSite, badLength, oversized, stalled: stalled.response?.status, valid, longValid, calls }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({
     foreign: 404,
@@ -788,13 +735,7 @@ test("Flight multipart inspection cancels its clone when the request aborts", as
     "rsc",
     "forge-start:flight-functions",
   );
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      "--conditions=react-server",
-      "--eval",
-      String.raw`${generated}
+  const [output, error, exit] = await runGeneratedFlightScript(String.raw`${generated}
       let canceled = 0;
       const abortController = new AbortController();
       const body = new ReadableStream({ start(controller) {
@@ -806,15 +747,7 @@ test("Flight multipart inspection cancels its clone when the request aborts", as
       setTimeout(() => abortController.abort(), 20);
       const result = await dispatchRegisteredNativeForm(request);
       await Promise.race([request.body.cancel(), new Promise(resolve => setTimeout(resolve, 500))]);
-      console.log(JSON.stringify({ status: result.response?.status, canceled }));`,
-    ],
-    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" },
-  );
-  const [output, error, exit] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
+      console.log(JSON.stringify({ status: result.response?.status, canceled }));`);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({ status: 408, canceled: 1 });
 });
@@ -949,18 +882,44 @@ test("Chrome sends the same navigation headers with scripts disabled and hides a
 });
 
 test.each([
-  ["POST", "file", "/", false, false],
-  ["ANY", "file", "/", false, false],
-  ["POST", "registered", "/", false, false],
-  ["POST", "file", undefined, false, false],
-  ["POST", "registered", "/?view=all#section", true, false],
-  ["POST", "file", "/?view=<tag>", false, true],
+  ["POST", "file", "/", false, false, false, false, false, false],
+  ["ANY", "file", "/", false, false, false, false, false, false],
+  ["POST", "registered", "/", false, false, false, false, false, false],
+  ["POST", "file", undefined, false, false, false, false, false, false],
+  ["POST", "registered", "/?view=all#section", true, false, false, false, false, false],
+  ["POST", "file", "/?view=<tag>", false, true, false, false, false, false],
+  ["POST", "file", "/?view=<tag>", false, true, false, true, false, false],
+  ["POST", "file", "/", false, false, true, false, false, false],
+  ["POST", "file", "/", false, false, true, true, false, false],
+  ["POST", "file", "/", false, false, true, false, true, false],
+  ["POST", "file", "/", false, false, false, false, false, true],
+  ["POST", "registered", "/", false, false, false, false, false, true],
+  ["POST", "file", "/", false, false, false, true, false, true],
 ] as const)(
-  "Flight automatically handles native and enhanced forms after %s handlers yield (%s action, permalink %s, negative zero input %s, negative zero output %s)",
-  async (method, kind, permalink, negativeZero, negativeZeroOutput) => {
+  "Flight automatically handles native and enhanced forms after %s handlers yield (%s action, permalink %s, negative zero input %s, negative zero output %s, rich state %s, delegated %s, binary state %s, undefined state %s)",
+  async (
+    method,
+    kind,
+    permalink,
+    negativeZero,
+    negativeZeroOutput,
+    richState,
+    delegated,
+    binaryState,
+    undefinedState,
+  ) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-auto-form-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     try {
+      const richStateHelpers = richState
+        ? `function richValue(count) {
+          ${binaryState ? 'const file = new File(["file contents"], "state.txt", { type: "text/plain", lastModified: 123 });' : ""}
+          return { count, date: new Date("2024-01-02T03:04:05.000Z"), map: new Map([["key", "value"]]), set: new Set(["value"]), bigint: 123n, nan: NaN, negativeZero: -0, text: ${JSON.stringify("</script><script>globalThis.__formInjected=true</script>\u2028\u2029")}${binaryState ? ', file, alias: file, blob: new Blob(["blob contents"], { type: "text/plain" }), bytes: new Uint16Array([1, 257])' : ""} };
+        }
+        function isRichState(value) {
+          return value && Number.isSafeInteger(value.count) && value.date instanceof Date && value.date.toISOString() === "2024-01-02T03:04:05.000Z" && value.map instanceof Map && value.map.get("key") === "value" && value.set instanceof Set && value.set.has("value") && value.bigint === 123n && Number.isNaN(value.nan) && Object.is(value.negativeZero, -0) && value.text === ${JSON.stringify("</script><script>globalThis.__formInjected=true</script>\u2028\u2029")}${binaryState ? ' && value.file instanceof File && value.file === value.alias && value.file.name === "state.txt" && value.file.type === "text/plain" && value.file.lastModified === 123 && value.blob instanceof Blob && value.blob.type === "text/plain" && value.bytes instanceof Uint16Array && value.bytes[0] === 1 && value.bytes[1] === 257' : ""};
+        }`
+        : "";
       await Promise.all([
         ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
           cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
@@ -995,11 +954,14 @@ test.each([
         Bun.write(
           join(root, "src/native-form-action.ts"),
           `"use server";
+        ${richStateHelpers}
         let mutations = 0;
         export async function increment(previous, data) {
-          if (!Number.isSafeInteger(previous) || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (!${undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          const upload = data.get("upload");
+          if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
-          return ${negativeZeroOutput ? "-0" : "++mutations"};
+          return ${richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
         }
         export async function direct(data) {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
@@ -1011,10 +973,12 @@ test.each([
         Bun.write(
           join(root, "src/automatic-handler.server.ts"),
           `
+        ${delegated ? 'import { delegateNativeForm } from "forge-start:native-forms";' : ""}
         const handlers = { ${method}: async ({ request, next }) => {
           if (request.headers.has("x-terminal")) return new Response("terminal", { status: 202 });
           if (request.headers.has("x-consumed")) await request.formData();
-          const result = await next({ context: { marker: "forwarded" } });
+          const result = await ${delegated ? "delegateNativeForm(request, next)" : 'next({ context: { marker: "forwarded" } })'};
+          if (result instanceof Response) return result;
           if (request.headers.has("x-upload")) {
             const data = await request.formData();
             const file = data.get("upload");
@@ -1035,11 +999,14 @@ test.each([
             ? 'import { increment, direct } from "./native-form-action";'
             : `
         import { registerFlightServerFunction } from "forge-start:flight-functions";
+        ${richStateHelpers}
         let mutations = 0;
         const increment = registerFlightServerFunction("increment", async (previous, data) => {
-          if (!Number.isSafeInteger(previous) || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (!${undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          const upload = data.get("upload");
+          if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
-          return ${negativeZeroOutput ? "-0" : "++mutations"};
+          return ${richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
         });
         const direct = registerFlightServerFunction("direct", async (data) => {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
@@ -1057,19 +1024,26 @@ test.each([
           `
         "use client";
         import { useActionState, useEffect, useState } from "react";
+        ${richStateHelpers}
         export function Form({ action, direct }) {
-          const [state, submit] = useActionState(action, ${negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
+          const [state, submit] = useActionState(action, ${undefinedState ? "undefined" : richState ? "richValue(0)" : negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
-          return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly />
-            <output id="state">{${negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output><button data-hydrated={hydrated}>Increment</button></form>
+          return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly /><input name="upload" type="file" />
+            <output id="state">{${undefinedState ? "String(state)" : richState ? "state.count" : negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output>${richState ? '<output id="rich-state">{isRichState(state) ? "valid" : "invalid"}</output>' : ""}<button data-hydrated={hydrated}>Increment</button></form>
             <form id="direct-form" action={direct}><input name="intent" value="direct" readOnly /><input name="upload" type="file" /><button>Direct</button></form></>;
         }
       `,
         ),
       ]);
       const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
-      const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: delegated
+          ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
+          : flight,
+      });
       const serverProcess = Bun.spawn(
         [
           process.execPath,
@@ -1094,11 +1068,108 @@ test.each([
         const context = await browser.newContext();
         const page = await context.newPage();
         page.setDefaultTimeout(8_000);
+        const selectUpload = async (target: typeof page) => {
+          await target.locator('#state-form input[type="file"]').setInputFiles({
+            name: "hello.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("file contents"),
+          });
+        };
         const devtools = await context.newCDPSession(page);
         await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
         await page.goto(url);
+        if (undefinedState) {
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          expect(await page.locator("#state").textContent()).toBe("undefined");
+          const entries = await page
+            .locator("#state-form")
+            .evaluate((form) => Array.from(new FormData(form as HTMLFormElement).entries()));
+          expect(entries).toContainEqual([
+            expect.stringMatching(/^\$ACTION_\w+:1$/),
+            '["$undefined"]',
+          ]);
+          await page.route("**/*", async (route) => {
+            if (route.request().method() === "POST") {
+              await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+            }
+            await route.continue();
+          });
+          await selectUpload(page);
+          const native = page.waitForResponse((response) => response.request().method() === "POST");
+          await page.locator("#state-form button").click();
+          expect((await native).status()).toBe(200);
+          await page.locator('button[data-hydrated="true"]').waitFor();
+          expect(await page.locator("#state").textContent()).toBe("1");
+          await selectUpload(page);
+          const enhanced = page.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await page.locator("#state-form button").click();
+          expect((await enhanced).status()).toBe(200);
+          await page.waitForFunction(() => document.querySelector("#state")?.textContent === "2");
+          expect(errors).toEqual([]);
+          await context.close();
+          return;
+        }
         expect(await page.locator("#state").textContent()).toBe("0");
+        if (richState) expect(await page.locator("#rich-state").textContent()).toBe("valid");
+        if (binaryState) {
+          expect(await page.locator("#state-form").getAttribute("action")).toBe(
+            "javascript:throw new Error('React form unexpectedly submitted.')",
+          );
+          expect(await page.locator('#state-form input[name^="$ACTION_"]').count()).toBe(0);
+          const nativePosts: string[] = [];
+          page.on("request", (request) => {
+            if (request.method() === "POST") nativePosts.push(request.url());
+          });
+          await selectUpload(page);
+          await page.locator("#state-form button").click();
+          expect(nativePosts).toEqual([]);
+
+          const enhancedPage = await context.newPage();
+          enhancedPage.setDefaultTimeout(8_000);
+          await enhancedPage.goto(url);
+          await enhancedPage.locator('button[data-hydrated="true"]').waitFor();
+          for (const count of [1, 2]) {
+            await selectUpload(enhancedPage);
+            const submitted = enhancedPage.waitForResponse(
+              (response) => response.request().method() === "POST",
+            );
+            await enhancedPage.locator("#state-form button").click();
+            expect((await submitted).status()).toBe(200);
+            await enhancedPage.waitForFunction(
+              (expected) => document.querySelector("#state")?.textContent === expected,
+              String(count),
+            );
+            expect(await enhancedPage.locator("#rich-state").textContent()).toBe("valid");
+          }
+          await context.close();
+          return;
+        }
         if (negativeZeroOutput) {
+          const entries = await page
+            .locator("#state-form")
+            .evaluate((form) =>
+              Array.from(new FormData(form as HTMLFormElement).entries()).filter(
+                (entry): entry is [string, string] => typeof entry[1] === "string",
+              ),
+            );
+          const jsonFields = new FormData();
+          for (const [name, value] of entries) jsonFields.append(name, value);
+          jsonFields.set("upload", new File(["file contents"], "hello.txt"));
+          const jsonResponse = await fetch(url, {
+            method: "POST",
+            body: jsonFields,
+            headers: { origin: new URL(url).origin, accept: "application/json" },
+          });
+          expect(jsonResponse.status).toBe(200);
+          const json = await jsonResponse.json();
+          expect(Object.is(decodeFormState(json.$forgeFormState), -0)).toBe(true);
+          await selectUpload(page);
           const submitted = page.waitForResponse(
             (response) => response.request().method() === "POST",
           );
@@ -1108,7 +1179,7 @@ test.each([
           expect(response.headers()["cache-control"]).toContain("no-store");
           expect(response.headers()["x-handler-context"]).toBe("forwarded");
           expect(await response.text()).toMatch(
-            /globalThis\.__forgeNativeFormState=\[-0,[^<]*\\u003c/,
+            /globalThis\.__forgeNativeFormState=\[[^<]*\\u003c/,
           );
           expect(await page.locator("#state").textContent()).toBe("-0");
 
@@ -1130,6 +1201,7 @@ test.each([
             }
             await route.continue();
           });
+          await selectUpload(hydrationPage);
           const hydrationResponse = hydrationPage.waitForResponse(
             (result) => result.request().method() === "POST",
           );
@@ -1160,109 +1232,112 @@ test.each([
           for (const [name, value] of fields) data.append(name, value);
           return data;
         };
-        const directFields = await page
-          .locator("#direct-form")
-          .evaluate(
-            (form) =>
-              Array.from(new FormData(form as HTMLFormElement).entries()) as [string, string][],
-          );
-        const directMetadata = directFields.filter(([name]) => name.startsWith("$ACTION_"));
-        expect(directMetadata).toHaveLength(1);
-        expect(directMetadata[0]).toEqual([expect.stringMatching(/^\$ACTION_ID_.+#.+$/), ""]);
-        const makeDirectForm = () => {
-          const data = new FormData();
-          for (const [name, value] of directFields) data.append(name, value);
-          return data;
-        };
-        const directOrigin = await fetch(url, {
-          method: "POST",
-          body: makeDirectForm(),
-          headers: { origin: "https://example.invalid" },
-        });
-        expect(directOrigin.status).toBe(403);
-        const duplicateDirect = makeDirectForm();
-        duplicateDirect.append(directMetadata[0]![0], "");
-        const mixedDirect = makeDirectForm();
-        mixedDirect.set("$ACTION_KEY", "p/");
-        const oversizedDirect = makeDirectForm();
-        oversizedDirect.set("extra", "x".repeat(128 * 1024));
-        const unknownDirect = new FormData();
-        unknownDirect.set("$ACTION_ID_forge:unknown#missing", "");
-        for (const [data, status] of [
-          [duplicateDirect, 400],
-          [mixedDirect, 400],
-          [oversizedDirect, 413],
-          [unknownDirect, 404],
-        ] as const) {
-          const response = await fetch(url, {
+        if (!delegated) {
+          const directFields = await page
+            .locator("#direct-form")
+            .evaluate(
+              (form) =>
+                Array.from(new FormData(form as HTMLFormElement).entries()) as [string, string][],
+            );
+          const directMetadata = directFields.filter(([name]) => name.startsWith("$ACTION_"));
+          expect(directMetadata).toHaveLength(1);
+          expect(directMetadata[0]).toEqual([expect.stringMatching(/^\$ACTION_ID_.+#.+$/), ""]);
+          const makeDirectForm = () => {
+            const data = new FormData();
+            for (const [name, value] of directFields) data.append(name, value);
+            return data;
+          };
+          const directOrigin = await fetch(url, {
             method: "POST",
-            body: data,
-            headers: { origin: new URL(url).origin },
+            body: makeDirectForm(),
+            headers: { origin: "https://example.invalid" },
           });
-          expect(response.status).toBe(status);
+          expect(directOrigin.status).toBe(403);
+          const duplicateDirect = makeDirectForm();
+          duplicateDirect.append(directMetadata[0]![0], "");
+          const mixedDirect = makeDirectForm();
+          mixedDirect.set("$ACTION_KEY", "p/");
+          const oversizedDirect = makeDirectForm();
+          oversizedDirect.set("extra", "x".repeat(128 * 1024));
+          const unknownDirect = new FormData();
+          unknownDirect.set("$ACTION_ID_forge:unknown#missing", "");
+          for (const [data, status] of [
+            [duplicateDirect, 400],
+            [mixedDirect, 400],
+            [oversizedDirect, 413],
+            [unknownDirect, 404],
+          ] as const) {
+            const response = await fetch(url, {
+              method: "POST",
+              body: data,
+              headers: { origin: new URL(url).origin },
+            });
+            expect(response.status).toBe(status);
+          }
+          const terminal = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: new URL(url).origin, "x-terminal": "yes" },
+          });
+          expect(terminal.status).toBe(202);
+          expect(await terminal.text()).toBe("terminal");
+          const crossOrigin = await fetch(url, {
+            method: "POST",
+            body: makeForm(),
+            headers: { origin: "https://example.invalid" },
+          });
+          expect(crossOrigin.status).toBe(403);
+          const reserved = new FormData();
+          reserved.set("$ACTION_KEY", "p/");
+          reserved.set("upload", new File(["ordinary"], "small.txt"));
+          const reservedResponse = await fetch(url, {
+            method: "POST",
+            body: reserved,
+            headers: { "x-upload": "yes" },
+          });
+          expect(await reservedResponse.json()).toEqual({
+            name: "small.txt",
+            contents: "ordinary",
+            key: "p/",
+          });
+          const lateReserved = new FormData();
+          lateReserved.set("upload", new File(["x".repeat(128 * 1024)], "large.txt"));
+          lateReserved.set("$ACTION_KEY", "p/");
+          const lateResponse = await fetch(url, {
+            method: "POST",
+            body: lateReserved,
+            headers: { origin: new URL(url).origin, "x-upload": "yes" },
+          });
+          expect(await lateResponse.json()).toEqual({
+            name: "large.txt",
+            contents: "x".repeat(128 * 1024),
+            key: "p/",
+          });
+          const upload = new FormData();
+          upload.set(
+            "upload",
+            new File(["x".repeat(128 * 1024)], "hello.txt", { type: "text/plain" }),
+          );
+          const passthrough = await fetch(url, {
+            method: "POST",
+            body: upload,
+            headers: { "x-upload": "yes" },
+          });
+          expect(await passthrough.json()).toEqual({
+            name: "hello.txt",
+            contents: "x".repeat(128 * 1024),
+          });
+          const consumed = new FormData();
+          consumed.set("message", "ordinary");
+          const continued = await fetch(url, {
+            method: "POST",
+            body: consumed,
+            headers: { accept: "text/html", "x-consumed": "yes" },
+          });
+          expect(continued.status).toBe(200);
+          expect(continued.headers.get("x-handler-context")).toBe("forwarded");
         }
-        const terminal = await fetch(url, {
-          method: "POST",
-          body: makeForm(),
-          headers: { origin: new URL(url).origin, "x-terminal": "yes" },
-        });
-        expect(terminal.status).toBe(202);
-        expect(await terminal.text()).toBe("terminal");
-        const crossOrigin = await fetch(url, {
-          method: "POST",
-          body: makeForm(),
-          headers: { origin: "https://example.invalid" },
-        });
-        expect(crossOrigin.status).toBe(403);
-        const reserved = new FormData();
-        reserved.set("$ACTION_KEY", "p/");
-        reserved.set("upload", new File(["ordinary"], "small.txt"));
-        const reservedResponse = await fetch(url, {
-          method: "POST",
-          body: reserved,
-          headers: { "x-upload": "yes" },
-        });
-        expect(await reservedResponse.json()).toEqual({
-          name: "small.txt",
-          contents: "ordinary",
-          key: "p/",
-        });
-        const lateReserved = new FormData();
-        lateReserved.set("upload", new File(["x".repeat(128 * 1024)], "large.txt"));
-        lateReserved.set("$ACTION_KEY", "p/");
-        const lateResponse = await fetch(url, {
-          method: "POST",
-          body: lateReserved,
-          headers: { origin: new URL(url).origin, "x-upload": "yes" },
-        });
-        expect(await lateResponse.json()).toEqual({
-          name: "large.txt",
-          contents: "x".repeat(128 * 1024),
-          key: "p/",
-        });
-        const upload = new FormData();
-        upload.set(
-          "upload",
-          new File(["x".repeat(128 * 1024)], "hello.txt", { type: "text/plain" }),
-        );
-        const passthrough = await fetch(url, {
-          method: "POST",
-          body: upload,
-          headers: { "x-upload": "yes" },
-        });
-        expect(await passthrough.json()).toEqual({
-          name: "hello.txt",
-          contents: "x".repeat(128 * 1024),
-        });
-        const consumed = new FormData();
-        consumed.set("message", "ordinary");
-        const continued = await fetch(url, {
-          method: "POST",
-          body: consumed,
-          headers: { accept: "text/html", "x-consumed": "yes" },
-        });
-        expect(continued.status).toBe(200);
-        expect(continued.headers.get("x-handler-context")).toBe("forwarded");
+        await selectUpload(page);
         const submitted = page.waitForResponse(
           (response) => response.request().method() === "POST",
         );
@@ -1271,10 +1346,25 @@ test.each([
         expect(nativeResponse.status()).toBe(200);
         expect(nativeResponse.headers()["cache-control"]).toContain("no-store");
         expect(nativeResponse.headers()["x-handler-context"]).toBe("forwarded");
+        if (richState) {
+          const html = await nativeResponse.text();
+          expect(html).not.toContain("</script><script>globalThis.__formInjected");
+          expect(html).toContain("\\u003c/script>");
+          expect(html).toContain("\\u2028");
+          expect(html).toContain("\\u2029");
+        }
         expect(await page.locator("#state").textContent()).toBe("1");
+        if (richState) expect(await page.locator("#rich-state").textContent()).toBe("valid");
 
         const hydrationPage = await context.newPage();
         hydrationPage.setDefaultTimeout(8_000);
+        const hydrationErrors: string[] = [];
+        if (richState) {
+          hydrationPage.on("pageerror", (error) => hydrationErrors.push(error.message));
+          hydrationPage.on("console", (message) => {
+            if (message.type() === "error") hydrationErrors.push(message.text());
+          });
+        }
         const hydrationDevtools = await context.newCDPSession(hydrationPage);
         await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", { value: true });
         await hydrationPage.goto(url);
@@ -1284,6 +1374,7 @@ test.each([
           }
           await route.continue();
         });
+        await selectUpload(hydrationPage);
         const hydrationResponse = hydrationPage.waitForResponse(
           (response) => response.request().method() === "POST",
         );
@@ -1291,6 +1382,9 @@ test.each([
         expect((await hydrationResponse).status()).toBe(200);
         await hydrationPage.locator('button[data-hydrated="true"]').waitFor();
         expect(await hydrationPage.locator("#state").textContent()).toBe("2");
+        if (richState)
+          expect(await hydrationPage.locator("#rich-state").textContent()).toBe("valid");
+        await selectUpload(hydrationPage);
         const enhanced = hydrationPage.waitForResponse(
           (response) => response.request().method() === "POST",
         );
@@ -1303,6 +1397,35 @@ test.each([
         await hydrationPage.waitForFunction(
           () => document.querySelector("#state")?.textContent === "3",
         );
+        if (richState)
+          expect(await hydrationPage.locator("#rich-state").textContent()).toBe("valid");
+        if (richState) {
+          expect(
+            await hydrationPage.evaluate(() => Reflect.has(globalThis, "__formInjected")),
+          ).toBe(false);
+          const jsonFields = makeForm();
+          jsonFields.set("upload", new File(["file contents"], "hello.txt"));
+          const jsonResponse = await fetch(url, {
+            method: "POST",
+            body: jsonFields,
+            headers: { origin: new URL(url).origin, accept: "application/json" },
+          });
+          expect(jsonResponse.status).toBe(200);
+          expect(jsonResponse.headers.get("cache-control")).toContain("no-store");
+          const json = await jsonResponse.json();
+          const decoded = decodeFormState(json.$forgeFormState);
+          expect(decoded.count).toBe(4);
+          expect(decoded.bigint).toBe(123n);
+          expect(Object.is(decoded.negativeZero, -0)).toBe(true);
+          expect(decoded.date).toBeInstanceOf(Date);
+          expect(decoded.map).toBeInstanceOf(Map);
+          expect(decoded.set).toBeInstanceOf(Set);
+        }
+        if (delegated) {
+          expect(hydrationErrors).toEqual([]);
+          await context.close();
+          return;
+        }
         await page.locator('#direct-form input[type="file"]').setInputFiles({
           name: "hello.txt",
           mimeType: "text/plain",
@@ -1313,14 +1436,19 @@ test.each([
         const directResponse = await direct;
         expect(directResponse.status()).toBe(200);
         expect(directResponse.headers()["cache-control"]).toContain("no-store");
+        await selectUpload(hydrationPage);
         const afterDirect = hydrationPage.waitForResponse(
           (response) => response.request().method() === "POST",
         );
         await hydrationPage.locator("#state-form button").click();
         expect((await afterDirect).status()).toBe(200);
         await hydrationPage.waitForFunction(
-          () => document.querySelector("#state")?.textContent === "5",
+          (expected) => document.querySelector("#state")?.textContent === expected,
+          richState ? "6" : "5",
         );
+        if (richState)
+          expect(await hydrationPage.locator("#rich-state").textContent()).toBe("valid");
+        if (richState) expect(hydrationErrors).toEqual([]);
         await context.close();
       } finally {
         await browser.close();

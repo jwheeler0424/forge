@@ -4,6 +4,236 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { startRouteCssClient } from "../../src/plugins/tanstack-start-route-css-client.ts";
+
+test("Chrome preserves shared-before-exclusive cascade after a stylesheet retry", async () => {
+  const generated = startRouteCssClient(new Map([["/route", ["/shared.css", "/exclusive.css"]]]));
+  const loader = generated.slice(
+    generated.indexOf("    const routes ="),
+    generated.indexOf("    function MatchedStyles"),
+  );
+  let sharedRequests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/loader.js":
+          return new Response(`${loader}\nglobalThis.loadRouteCss = load;`, {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/shared.css":
+          return ++sharedRequests === 1
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                  "cache-control": "no-store",
+                },
+              })
+            : new Response(".proof { color: red }", {
+                headers: { "content-type": "text/css", "cache-control": "no-store" },
+              });
+        case "/exclusive.css":
+          return new Response(".proof { color: blue }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response('<p class="proof">Route</p>', {
+            headers: { "content-type": "text/html" },
+          });
+      }
+    },
+  });
+  try {
+    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await view.navigate(`http://localhost:${server.port}`);
+    const result = await view.evaluate(`(async () => {
+      await import('/loader.js');
+      const first = await Promise.allSettled([loadRouteCss('/shared.css'), loadRouteCss('/exclusive.css')]);
+      await loadRouteCss('/shared.css');
+      for (const link of document.querySelectorAll('link')) link.media = '';
+      return { statuses: first.map(result => result.status), order: [...document.querySelectorAll('link')].map(link => new URL(link.href).pathname), color: getComputedStyle(document.querySelector('.proof')).color };
+    })()`);
+    expect(result).toEqual({
+      statuses: ["rejected", "fulfilled"],
+      order: ["/shared.css", "/exclusive.css"],
+      color: "rgb(0, 0, 255)",
+    });
+    expect(sharedRequests).toBe(2);
+  } finally {
+    server.stop(true);
+  }
+}, 10000);
+
+test("retries a previously failed SSR route stylesheet without hanging", async () => {
+  const generated = startRouteCssClient(new Map([["/route", ["/route.css"]]]));
+  const loader = generated.slice(
+    generated.indexOf("    const routes ="),
+    generated.indexOf("    function MatchedStyles"),
+  );
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/loader.js":
+          return new Response(`${loader}\nglobalThis.loadRouteCss = load;`, {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/route.css":
+          return ++requests === 1
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                  "cache-control": "no-store",
+                },
+              })
+            : new Response(".proof { color: red }", {
+                headers: { "content-type": "text/css", "cache-control": "no-store" },
+              });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/route.css"><p class="proof">Route</p>',
+            { headers: { "content-type": "text/html" } },
+          );
+      }
+    },
+  });
+  try {
+    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await view.navigate(`http://localhost:${server.port}`);
+    await view.evaluate(
+      `new Promise(resolve => document.readyState === 'complete' ? resolve() : addEventListener('load', resolve, { once: true }))`,
+    );
+    const result = await view.evaluate(`(async () => {
+      await import('/loader.js');
+      return Promise.race([Promise.resolve(globalThis.loadRouteCss('/route.css')).then(() => 'loaded', error => error.message), new Promise(resolve => setTimeout(() => resolve('timed out'), 1500))]);
+    })()`);
+    expect(result).toBe("loaded");
+    expect(requests).toBe(2);
+    expect(
+      await view.evaluate(
+        "[...document.querySelectorAll('link')].some(link => link.sheet && link.media === 'not all')",
+      ),
+    ).toBe(true);
+  } finally {
+    server.stop(true);
+  }
+}, 10000);
+
+test("settles when a legacy SSR stylesheet was already blocked by CSP", async () => {
+  const generated = startRouteCssClient(new Map([["/route", ["/route.css"]]]));
+  const loader = generated.slice(
+    generated.indexOf("    const routes ="),
+    generated.indexOf("    function MatchedStyles"),
+  );
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/loader.js":
+          return new Response(`${loader}\nglobalThis.loadRouteCss = load;`, {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/route.css":
+          return new Response(".proof { color: red }", { headers: { "content-type": "text/css" } });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/route.css" nonce="wrong-nonce"><p class="proof">Route</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await view.navigate(`http://localhost:${server.port}`);
+    await view.evaluate("globalThis.originalStylesheet = document.querySelector('link')");
+    const result = await view.evaluate(`(async () => {
+      await import('/loader.js');
+      return Promise.race([Promise.resolve(globalThis.loadRouteCss('/route.css')).then(() => 'unexpected success', error => error.message), new Promise(resolve => setTimeout(() => resolve('timed out'), 1500))]);
+    })()`);
+    expect(result).toContain("Start stylesheet failed: /route.css");
+    expect(await view.evaluate("document.querySelectorAll('link').length")).toBe(1);
+    expect(
+      await view.evaluate("document.querySelector('link') === globalThis.originalStylesheet"),
+    ).toBe(true);
+  } finally {
+    server.stop(true);
+  }
+}, 10000);
+
+test("keeps the original legacy SSR stylesheet when its replacement fails", async () => {
+  const generated = startRouteCssClient(new Map([["/route", ["/route.css"]]]));
+  const loader = generated.slice(
+    generated.indexOf("    const routes ="),
+    generated.indexOf("    function MatchedStyles"),
+  );
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/loader.js":
+          return new Response(`${loader}\nglobalThis.loadRouteCss = load;`, {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/route.css":
+          return ++requests === 1
+            ? new Response(".proof { color: red }", {
+                headers: { "content-type": "text/css", "cache-control": "no-store" },
+              })
+            : new Response("missing", {
+                status: 404,
+                headers: {
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                  "cache-control": "no-store",
+                },
+              });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/route.css" nonce="route-nonce" crossorigin="anonymous" referrerpolicy="no-referrer"><p class="proof">Route</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await view.navigate(`http://localhost:${server.port}`);
+    await view.evaluate("globalThis.originalStylesheet = document.querySelector('link')");
+    const result = await view.evaluate(`(async () => {
+      await import('/loader.js');
+      try { await globalThis.loadRouteCss('/route.css'); return 'unexpected success'; } catch (error) { return error.message; }
+    })()`);
+    expect(result).toContain("Start stylesheet failed: /route.css");
+    expect(requests).toBe(2);
+    expect(
+      await view.evaluate("document.querySelector('link') === globalThis.originalStylesheet"),
+    ).toBe(true);
+    expect(
+      await view.evaluate(
+        "[document.querySelector('link').nonce, document.querySelector('link').crossOrigin, document.querySelector('link').referrerPolicy, getComputedStyle(document.querySelector('.proof')).color]",
+      ),
+    ).toEqual(["route-nonce", "anonymous", "no-referrer", "rgb(255, 0, 0)"]);
+  } finally {
+    server.stop(true);
+  }
+}, 10000);
 
 test("deploys verified direct-import route CSS through Start", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-lazy-css-"));
@@ -83,11 +313,27 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { lazyRouteCss: 
     }
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const requests: string[] = [];
+    let noncePolicy = false;
     const server = Bun.serve({
       port: 0,
-      fetch(request) {
+      async fetch(request) {
         requests.push(new URL(request.url).pathname);
-        return handler.fetch(request);
+        const response = await handler.fetch(request);
+        if (!noncePolicy || !response.headers.get("content-type")?.includes("text/html"))
+          return response;
+        const headers = new Headers(response.headers);
+        headers.set(
+          "content-security-policy",
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'nonce-route-nonce'",
+        );
+        headers.delete("content-length");
+        return new Response(
+          (await response.text()).replaceAll(
+            '<link rel="stylesheet"',
+            '<link nonce="route-nonce" rel="stylesheet"',
+          ),
+          { status: response.status, headers },
+        );
       },
     });
     try {
@@ -162,6 +408,25 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { lazyRouteCss: 
       expect(
         requests.filter((path) => path === "/" || path === "/alpha" || path === "/beta"),
       ).toEqual(["/"]);
+      noncePolicy = true;
+      await using nonceView = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await nonceView.navigate(origin);
+      await nonceView.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { if (document.querySelector('[data-hydrated="true"]')) return resolve(true); if (performance.now() > deadline) return reject(new Error('Start did not hydrate under CSP')); requestAnimationFrame(check); }
+        check();
+      })`);
+      await nonceView.click('a[href="/alpha"]');
+      expect(
+        await nonceView.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { const heading = document.querySelector('h1.forge-proof'); if (heading?.textContent === 'alpha' && getComputedStyle(heading).color === 'rgb(255, 0, 0)') return resolve(true); if (performance.now() > deadline) return reject(new Error('Route stylesheet did not load under CSP')); requestAnimationFrame(check); }
+        check();
+      })`),
+      ).toBe(true);
+      expect(
+        await nonceView.evaluate(`document.querySelector('link[href="${sheet("alpha")}"]').nonce`),
+      ).toBe("route-nonce");
     } finally {
       server.stop(true);
     }

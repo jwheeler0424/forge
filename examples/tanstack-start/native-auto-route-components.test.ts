@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { importedRouteComponent } from "../../src/plugins/tanstack-start-auto-route-components.ts";
+import {
+  importedRouteComponent,
+  orderedAutoRouteStyles,
+} from "../../src/plugins/tanstack-start-auto-route-components.ts";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import {
+  browserStylesheetLoader,
+  createTanStackFlightModules,
+} from "../../src/plugins/tanstack-flight-modules.ts";
+import { startRouteCssClient } from "../../src/plugins/tanstack-start-route-css-client.ts";
 
 test("keeps an imported file route view and its loader eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-route-"));
@@ -171,7 +180,7 @@ test("builds a local component closure with shared bindings and lazy CSS", async
         .replace("createRootRoute,", "createRootRoute, Link,")
         .replace(
           "<body>",
-          '<body><Ready /><Link to="/reports" preload={false}>Reports</Link><Link to="/effects" preload={false}>Effects</Link>',
+          '<body><Ready /><p id="current-style" className="local-report">Current</p><Link to="/reports" preload="intent">Reports</Link><Link to="/effects" preload={false}>Effects</Link><Link to="/unsafe" preload={false}>Unsafe</Link>',
         )}
 function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
     );
@@ -179,11 +188,11 @@ function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []
       join(root, "src/routes/reports.tsx"),
       `import { createFileRoute } from "@tanstack/react-router";
     import "../report-view.css";
-    const label = "local-closure-proof";
+    const label = "local-closure-proof", getLabel = () => label;
 const shared = { count: 0 };
 shared.count++;
 function identity() { return shared; }
-    function View() { return <h1 className="local-report">{label}:{identity() === shared ? shared.count : "wrong"}:{Route.useLoaderData()}</h1>; }
+    function View() { return <h1 className="local-report">{getLabel()}:{identity() === shared ? shared.count : "wrong"}:{Route.useLoaderData()}</h1>; }
 export const Route = createFileRoute("/reports")({ loader: () => shared.count, component: View });`,
     );
     await Bun.write(
@@ -192,6 +201,12 @@ export const Route = createFileRoute("/reports")({ loader: () => shared.count, c
 let count = 0;
 function View() { return <h1>unsupported-eager-proof:{++count}</h1>; }
 export const Route = createFileRoute("/fallback")({ component: View });`,
+    );
+    await Bun.write(
+      join(root, "src/routes/unsafe.tsx"),
+      `import { createFileRoute } from "@tanstack/react-router";
+const value = (globalThis.__forgeMultiBindingEffect = (globalThis.__forgeMultiBindingEffect ?? 0) + 1), View = () => <h1>unsafe-multi-binding-proof:{value}</h1>;
+export const Route = createFileRoute("/unsafe")({ component: View });`,
     );
     await Bun.write(
       join(root, "src/report-view.ts"),
@@ -229,10 +244,19 @@ export const Route = createFileRoute("/fallback")({ component: View });`,
     );
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const requests: string[] = [];
+    let failedSsrStyle: string | undefined;
+    let failedSsrStyleRequests = 0;
     const server = Bun.serve({
       port: 0,
       fetch(request) {
-        requests.push(new URL(request.url).pathname);
+        const path = new URL(request.url).pathname;
+        requests.push(path);
+        if (path === failedSsrStyle && ++failedSsrStyleRequests === 1) {
+          return new Response("missing", {
+            status: 404,
+            headers: { "cache-control": "no-store", "content-type": "text/css" },
+          });
+        }
         return handler.fetch(request);
       },
     });
@@ -242,16 +266,21 @@ export const Route = createFileRoute("/fallback")({ component: View });`,
       const report = await (await fetch(`${origin}/reports`)).text();
       const fallback = await (await fetch(`${origin}/fallback`)).text();
       const effects = await (await fetch(`${origin}/effects`)).text();
+      const unsafe = await (await fetch(`${origin}/unsafe`)).text();
       expect(report).toContain(
         'class="local-report">local-closure-proof<!-- -->:<!-- -->1<!-- -->:<!-- -->1',
       );
       expect(fallback).toContain("unsupported-eager-proof:");
+      expect(unsafe).toContain("unsafe-multi-binding-proof:<!-- -->1</h1>");
       expect(effects).toContain('class="effect-report">lazy-import-closure-proof:');
       expect(effects).toContain("import-effect-view-proof");
       expect(effects).toContain("<!-- -->1<!-- -->:<!-- -->same</h1>");
       const fallbackAsset = assets.find(({ text }) => text.includes("unsupported-eager-proof"))!;
       expect(fallbackAsset).toBeDefined();
       expect(home).toContain(fallbackAsset.url);
+      const unsafeAsset = assets.find(({ text }) => text.includes("unsafe-multi-binding-proof"))!;
+      expect(unsafeAsset).toBeDefined();
+      expect(home).toContain(unsafeAsset.url);
       const viewAsset = assets.find(({ text }) => text.includes("local-closure-proof"))!;
       const styleAsset = assets.find(({ text }) => text.includes(".local-report"))!;
       const effectAsset = assets.find(({ text }) => text.includes("lazy-import-closure-proof"))!;
@@ -276,21 +305,38 @@ export const Route = createFileRoute("/fallback")({ component: View });`,
       const waitFor = (condition: string) =>
         chrome.evaluate(`new Promise((resolve, reject) => {
         const deadline = performance.now() + 5000;
-        function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle')); requestAnimationFrame(check); }
+        function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle: ' + ${JSON.stringify(condition)} + ' ' + document.body.innerHTML)); requestAnimationFrame(check); }
         check();
       })`);
       await waitFor("document.body.dataset.ready === 'true'");
       expect(await chrome.evaluate("globalThis.__forgeLocalImportEffect")).toBe(1);
+      expect(await chrome.evaluate("globalThis.__forgeMultiBindingEffect")).toBe(1);
       expect(requests).not.toContain(viewAsset.url);
       expect(requests).not.toContain(styleAsset.url);
       expect(requests).not.toContain(effectAsset.url);
       expect(requests).not.toContain(effectStyleAsset.url);
+      const currentColor = await chrome.evaluate(
+        "getComputedStyle(document.querySelector('#current-style')).color",
+      );
+      await chrome.evaluate(
+        "document.querySelector('a[href=\"/reports\"]').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))",
+      );
+      await waitFor(
+        `performance.getEntriesByType('resource').some(entry => entry.name.endsWith(${JSON.stringify(styleAsset.url)}))`,
+      );
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('#current-style')).color"),
+      ).toBe(currentColor);
       const timeOrigin = await chrome.evaluate("performance.timeOrigin");
       await chrome.click('a[href="/reports"]');
       await waitFor(
-        `(() => { const heading = document.querySelector('.local-report'); return heading?.textContent === 'local-closure-proof:1:1' && getComputedStyle(heading).color === 'rgb(17, 83, 149)'; })()`,
+        `(() => { const heading = document.querySelector('h1.local-report'); return heading?.textContent === 'local-closure-proof:1:1' && getComputedStyle(heading).color === 'rgb(17, 83, 149)'; })()`,
       );
       expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      await chrome.click('a[href="/unsafe"]');
+      await waitFor("document.querySelector('h1')?.textContent === 'unsafe-multi-binding-proof:1'");
+      expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      expect(await chrome.evaluate("globalThis.__forgeMultiBindingEffect")).toBe(1);
       expect(requests).toContain(viewAsset.url);
       expect(requests).toContain(styleAsset.url);
       await chrome.click('a[href="/effects"]');
@@ -301,14 +347,274 @@ export const Route = createFileRoute("/fallback")({ component: View });`,
       expect(await chrome.evaluate("globalThis.__forgeLocalImportEffect")).toBe(1);
       expect(requests).toContain(effectAsset.url);
       expect(requests).toContain(effectStyleAsset.url);
+      await chrome.click('a[href="/reports"]');
+      await waitFor(
+        `(() => { const heading = document.querySelector('h1.local-report'); return heading?.textContent === 'local-closure-proof:1:1' && getComputedStyle(heading).color === 'rgb(17, 83, 149)'; })()`,
+      );
+      expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+
+      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await ssrChrome.navigate(`${origin}/reports`);
+      await ssrChrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { if (document.body.dataset.ready === 'true' && document.querySelector('h1.local-report')) return resolve(true); if (performance.now() > deadline) return reject(new Error('SSR route did not hydrate')); requestAnimationFrame(check); }
+        check();
+      })`);
+      expect(
+        await ssrChrome.evaluate(
+          "getComputedStyle(document.querySelector('#current-style')).color",
+        ),
+      ).toBe("rgb(17, 83, 149)");
+      await ssrChrome.click('a[href="/effects"]');
+      await ssrChrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { if (document.querySelector('h1.effect-report')) return resolve(true); if (performance.now() > deadline) return reject(new Error('SSR navigation did not settle')); requestAnimationFrame(check); }
+        check();
+      })`);
+      expect(
+        await ssrChrome.evaluate(
+          "getComputedStyle(document.querySelector('#current-style')).color",
+        ),
+      ).toBe(currentColor);
+
+      failedSsrStyle = styleAsset.url;
+      await using retryChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await retryChrome.navigate(`http://127.0.0.1:${server.port}/reports`);
+      await retryChrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { const heading = document.querySelector('h1.local-report'); if (document.body.dataset.ready === 'true' && heading && getComputedStyle(heading).color === 'rgb(17, 83, 149)') return resolve(true); if (performance.now() > deadline) return reject(new Error('SSR stylesheet did not recover')); requestAnimationFrame(check); }
+        check();
+      })`);
+      expect(failedSsrStyleRequests).toBeGreaterThanOrEqual(2);
+      expect(
+        await retryChrome.evaluate(
+          "getComputedStyle(document.querySelector('h1.local-report')).color",
+        ),
+      ).toBe("rgb(17, 83, 149)");
+      expect(
+        await retryChrome.evaluate(
+          `document.querySelectorAll('link[href="${styleAsset.url}"]').length`,
+        ),
+      ).toBe(1);
     } finally {
       server.stop(true);
     }
   } finally {
     delete (globalThis as Record<string, unknown>).__forgeLocalImportEffect;
+    delete (globalThis as Record<string, unknown>).__forgeMultiBindingEffect;
     await rm(root, { recursive: true, force: true });
   }
 }, 30000);
+
+test("preserves the active SSR route cascade with distinct split group styles", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-ssr-cascade-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(join(root, "src/error.css"), ".route-cascade { color: rgb(255, 0, 0); }");
+    await Bun.write(join(root, "src/main.css"), ".route-cascade { color: rgb(0, 0, 255); }");
+    await Bun.write(
+      join(root, "src/error-view.tsx"),
+      'export function Boundary() { void import("./error.css"); return <h1 className="route-cascade">error</h1>; }',
+    );
+    await Bun.write(
+      join(root, "src/main-view.tsx"),
+      'export function View() { void import("./main.css"); return <h1 className="route-cascade">main</h1>; }',
+    );
+    await Bun.write(
+      join(root, "src/routes/reports.tsx"),
+      `import { createFileRoute } from "@tanstack/react-router";
+import { Boundary } from "../error-view";
+import { View } from "../main-view";
+export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: Boundary });`,
+    );
+    for (const [outdir, autoSplitRouteComponents] of [
+      ["eager", false],
+      ["split", true],
+    ] as const) {
+      const { serverEntry } = await buildTanStackStart({ root, outdir, autoSplitRouteComponents });
+      let inactiveStyle: string | undefined;
+      if (autoSplitRouteComponents) {
+        const files = await readdir(join(root, outdir, "public/_forge/start"));
+        const styles = await Promise.all(
+          files
+            .filter((file) => file.endsWith(".css"))
+            .map(async (file) => ({
+              file,
+              text: await Bun.file(join(root, outdir, "public/_forge/start", file)).text(),
+            })),
+        );
+        expect(
+          styles.some(
+            ({ text }) => text.includes("src/main.css") && !text.includes("src/error.css"),
+          ),
+        ).toBe(true);
+        inactiveStyle = styles.find(
+          ({ text }) => text.includes("src/error.css") && !text.includes("src/main.css"),
+        )?.file;
+        expect(inactiveStyle).toBeDefined();
+      }
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+      try {
+        const origin = `http://localhost:${server.port}`;
+        const html = await (await fetch(`${origin}/reports`)).text();
+        expect(html).toContain('class="route-cascade">main');
+        if (inactiveStyle)
+          expect(html).not.toContain(`rel="stylesheet" href="/_forge/start/${inactiveStyle}"`);
+        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await chrome.navigate(`${origin}/reports`);
+        expect(
+          await chrome.evaluate("getComputedStyle(document.querySelector('.route-cascade')).color"),
+        ).toBe("rgb(0, 0, 255)");
+      } finally {
+        server.stop(true);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("preserves nested route stylesheet cascade from SSR through hydration", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-nested-cascade-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const rootRoute = join(root, "src/routes/__root.tsx");
+    await Bun.write(
+      rootRoute,
+      `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text()).replace("<body>", "<body><Ready />")}
+function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
+    );
+    await Bun.write(join(root, "src/parent.css"), ".nested-cascade { color: rgb(255, 0, 0); }");
+    await Bun.write(join(root, "src/child.css"), ".nested-cascade { color: rgb(0, 0, 255); }");
+    await Bun.write(
+      join(root, "src/routes/reports.tsx"),
+      `import { createFileRoute, Outlet } from "@tanstack/react-router";
+import "../parent.css";
+function Parent() { return <section><Outlet /></section>; }
+export const Route = createFileRoute("/reports")({ component: Parent });`,
+    );
+    await Bun.write(
+      join(root, "src/routes/reports.child.tsx"),
+      `import { useEffect } from "react";
+  import { createFileRoute } from "@tanstack/react-router";
+import "../child.css";
+  function Child() { useEffect(() => { document.body.dataset.childReady = 'true'; }, []); return <h1 className="nested-cascade">Nested</h1>; }
+export const Route = createFileRoute("/reports/child")({ component: Child });`,
+    );
+    const eagerBuild = await buildTanStackStart({
+      root,
+      outdir: "eager",
+      autoSplitRouteComponents: false,
+    });
+    const { default: eagerHandler } = await import(pathToFileURL(eagerBuild.serverEntry).href);
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      autoSplitRouteComponents: true,
+    });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const eagerServer = Bun.serve({ port: 0, fetch: (request) => eagerHandler.fetch(request) });
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        const response = await handler.fetch(request);
+        if (url.searchParams.has("ssr-only")) {
+          return new Response(
+            (await response.text()).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ""),
+            { headers: response.headers },
+          );
+        }
+        return response;
+      },
+    });
+    try {
+      const origin = `http://localhost:${server.port}`;
+      await using eager = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await eager.navigate(`http://localhost:${eagerServer.port}/reports/child`);
+      const eagerColor = await eager.evaluate(
+        "getComputedStyle(document.querySelector('.nested-cascade')).color",
+      );
+      await using ssr = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await ssr.navigate(`${origin}/reports/child?ssr-only`);
+      const ssrColor = await ssr.evaluate(
+        "getComputedStyle(document.querySelector('.nested-cascade')).color",
+      );
+      await using hydrated = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await hydrated.navigate(`${origin}/reports/child`);
+      await hydrated.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.childReady === 'true') return resolve(true); if (performance.now() > deadline) return reject(new Error('Nested route did not hydrate')); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(eagerColor).toBe("rgb(0, 0, 255)");
+      expect(
+        await hydrated.evaluate(
+          "getComputedStyle(document.querySelector('.nested-cascade')).color",
+        ),
+      ).toBe(ssrColor);
+      expect(ssrColor).toBe(eagerColor);
+    } finally {
+      server.stop(true);
+      eagerServer.stop(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("keeps inactive error group CSS from changing the eager SSR cascade", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-ssr-static-cascade-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(join(root, "src/error.css"), ".static-cascade { color: rgb(255, 0, 0); }");
+    await Bun.write(join(root, "src/main.css"), ".static-cascade { color: rgb(0, 0, 255); }");
+    await Bun.write(
+      join(root, "src/error-view.tsx"),
+      'import "./error.css"; export function Boundary() { return <h1 className="static-cascade">error</h1>; }',
+    );
+    await Bun.write(
+      join(root, "src/main-view.tsx"),
+      'import "./main.css"; export function View() { return <h1 className="static-cascade">main</h1>; }',
+    );
+    await Bun.write(
+      join(root, "src/routes/reports.tsx"),
+      `import { createFileRoute } from "@tanstack/react-router";
+import { Boundary } from "../error-view";
+import { View } from "../main-view";
+export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: Boundary });`,
+    );
+    const colors: string[] = [];
+    for (const [outdir, autoSplitRouteComponents] of [
+      ["eager", false],
+      ["split", true],
+    ] as const) {
+      const { serverEntry } = await buildTanStackStart({ root, outdir, autoSplitRouteComponents });
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+      try {
+        const origin = `http://localhost:${server.port}`;
+        expect(await (await fetch(`${origin}/reports`)).text()).toContain(
+          'class="static-cascade">main',
+        );
+        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await chrome.navigate(`${origin}/reports`);
+        colors.push(
+          await chrome.evaluate(
+            "getComputedStyle(document.querySelector('.static-cascade')).color",
+          ),
+        );
+      } finally {
+        server.stop(true);
+      }
+    }
+    expect(colors).toEqual(["rgb(0, 0, 255)", "rgb(0, 0, 255)"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("keeps imported component module effects eager before preload", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-effects-"));
@@ -383,6 +689,32 @@ export const Route = createFileRoute("/")({ component: View });`;
   }
 });
 
+test("defers imported const function route components without delaying effects", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-pure-const-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(
+      join(root, "view.ts"),
+      'export const View = () => "const-view"; export const Boundary = function () { return "const-boundary"; };',
+    );
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { View, Boundary } from "./view";
+export const Route = createFileRoute("/")({ codeSplitGroupings: [["component", "errorComponent"]], component: View, errorComponent: Boundary });`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+    expect(result?.contents).not.toContain('import { View, Boundary } from "./view"');
+    expect(result?.virtualContents).toContain('import { View, Boundary } from "./view"');
+    await Bun.write(file, result!.contents);
+    await Bun.write(result!.target, result!.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const entry = await import(pathToFileURL(result!.target).href);
+    await route.Route.options.component.preload();
+    expect(entry.component()).toBe("const-view");
+    expect(entry.errorComponent()).toBe("const-boundary");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("keeps unresolved imported exports eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-missing-export-"));
   try {
@@ -420,6 +752,1361 @@ export const Route = createFileRoute("/")({ component: View });`;
   }
 });
 
+test("splits a private pure multi-binding closure and rejects unsafe siblings", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-multi-binding-"));
+  try {
+    const file = join(root, "route.tsx");
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const label = "multi-binding-proof", helper = () => label, View = () => helper();
+export const Route = createFileRoute("/")({ component: View });`;
+    const result = transform(file, "/", source);
+    expect(result).toBeDefined();
+    expect(result!.contents).not.toContain('const label = "multi-binding-proof"');
+    expect(result!.virtualContents.match(/const label =/g)).toHaveLength(1);
+    for (const [declaration, options] of [
+      ['const View = () => "view", effect = globalThis.effect();', "component: View"],
+      ['const shared = "shared", View = () => shared;', "loader: () => shared, component: View"],
+      ['const unused = "unused", View = () => "view";', "component: View"],
+      [
+        'const View = () => "view", ErrorView = () => "error";',
+        'codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: ErrorView',
+      ],
+    ]) {
+      const unsafe = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+export const Route = createFileRoute("/")({ ${options} });`;
+      expect(transform(file, "/", unsafe)).toBeUndefined();
+    }
+    const sharedSource = `import { createFileRoute } from "@tanstack/react-router";
+const shared = "eager", helper = () => shared;
+function View() { return helper(); }
+export const Route = createFileRoute("/")({ loader: () => shared, component: View });`;
+    const sharedResult = transform(file, "/", sharedSource);
+    expect(sharedResult).toBeDefined();
+    expect(sharedResult!.contents).toContain('const shared = "eager", helper = () => shared;');
+    expect(sharedResult!.virtualContents).toContain("function View()");
+    await Bun.write(file, result!.contents);
+    await Bun.write(result!.target, result!.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const entry = await import(pathToFileURL(result!.target).href);
+    await route.Route.options.component.preload();
+    expect(entry.component()).toBe("multi-binding-proof");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("compiles distinct explicit route groups with ordered asset metadata", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-multiple-groups-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(
+      join(root, "view.ts"),
+      'export default function Imported() { return "imported"; }',
+    );
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import Imported from "./view";
+const shared = { count: 0 };
+shared.count++;
+function View() { return [shared, Imported, "component-group-proof"]; }
+function ErrorView() { return [shared, Imported, "error-group-proof"]; }
+export const Route = createFileRoute("/")({
+  codeSplitGroupings: [["component"], ["errorComponent"]],
+  loader: () => shared, component: View, errorComponent: ErrorView,
+});`;
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    const result = transform(file, "/", source, ["/first.css", "/second.css"]);
+    expect(result).toBeDefined();
+    expect(result!.groups).toHaveLength(2);
+    const [component, error] = result!.groups;
+    expect(component!.names).toEqual(["component"]);
+    expect(error!.names).toEqual(["errorComponent"]);
+    expect(component!.target).not.toBe(error!.target);
+    expect(transform(file, "/", source, ["/first.css", "/second.css"])!.groups).toEqual(
+      result!.groups,
+    );
+    expect(result!.target).toBe(component!.target);
+    expect(result!.virtualContents).toBe(component!.virtualContents);
+    for (const group of result!.groups) {
+      expect(group.css).toEqual(["/first.css", "/second.css"]);
+      expect(group.dependencies).toEqual(["./route.tsx"]);
+    }
+    await Bun.write(
+      file,
+      result!.contents.replaceAll('"forge-start:auto-route-styles"', '"./styles.ts"'),
+    );
+    await Bun.write(
+      join(root, "styles.ts"),
+      "export function forgeLoadStylesheet() { return Promise.resolve(); }",
+    );
+    for (const group of result!.groups) await Bun.write(group.target, group.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const componentEntry = await import(pathToFileURL(component!.target).href);
+    const errorEntry = await import(pathToFileURL(error!.target).href);
+    const shared = route.Route.options.loader();
+    expect(shared.count).toBe(1);
+    expect(componentEntry.component()[0]).toBe(shared);
+    expect(errorEntry.errorComponent()[0]).toBe(shared);
+    expect(componentEntry.component()[1]).toBe(errorEntry.errorComponent()[1]);
+    await route.Route.options.component.preload();
+    await route.Route.options.errorComponent.preload();
+    const built = await Bun.build({
+      entrypoints: [file],
+      outdir: join(root, "output"),
+      target: "browser",
+      splitting: true,
+      external: ["@tanstack/react-router"],
+      metafile: true,
+    });
+    expect(built.success).toBe(true);
+    expect(built.metafile).toBeDefined();
+    const normalizePath = (path: string) =>
+      resolve(path).replace(/^[A-Z]:/, (drive) => drive.toLowerCase());
+    const graphEntries = Object.values(built.metafile!.outputs).flatMap(({ entryPoint }) =>
+      entryPoint ? [normalizePath(entryPoint)] : [],
+    );
+    expect(graphEntries).toContain(normalizePath(component!.target));
+    expect(graphEntries).toContain(normalizePath(error!.target));
+    const assets = await Promise.all(
+      built.outputs.map(async (output) => ({
+        path: output.path,
+        text: await output.text(),
+      })),
+    );
+    const componentAsset = assets.find(({ text }) => text.includes("component-group-proof"));
+    const errorAsset = assets.find(({ text }) => text.includes("error-group-proof"));
+    expect(componentAsset).toBeDefined();
+    expect(errorAsset).toBeDefined();
+    expect(componentAsset!.path).not.toBe(errorAsset!.path);
+    expect(
+      assets.reduce(
+        (count, { text }) => count + [...text.matchAll(/shared\.count\+\+/g)].length,
+        0,
+      ),
+    ).toBe(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("records loader and deferred import group dependencies", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-group-dependencies-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(
+      join(root, "error.ts"),
+      'export default function ErrorView() { return "error"; }',
+    );
+    await Bun.write(join(root, "view.ts"), 'export default function View() { return "view"; }');
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import ErrorView from "./error";
+import View from "./view";
+function load() { return "loader"; }
+export const Route = createFileRoute("/")({
+  codeSplitGroupings: [["loader"], ["component", "errorComponent"]],
+  loader: load, component: View, errorComponent: ErrorView,
+});`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source, [
+      "/route.css",
+    ]);
+    expect(
+      result!.groups.map(({ names, css, dependencies }) => ({
+        names,
+        css,
+        dependencies,
+      })),
+    ).toEqual([
+      { names: ["loader"], css: [], dependencies: [] },
+      {
+        names: ["component", "errorComponent"],
+        css: ["/route.css"],
+        dependencies: ["./error", "./view"],
+      },
+    ]);
+    expect(result!.contents).not.toContain('import View from "./view"');
+    await Bun.write(
+      file,
+      result!.contents.replaceAll('"forge-start:auto-route-styles"', '"./styles.ts"'),
+    );
+    await Bun.write(
+      join(root, "styles.ts"),
+      "export function forgeLoadStylesheet() { return Promise.resolve(); }",
+    );
+    for (const group of result!.groups) await Bun.write(group.target, group.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const componentEntry = await import(pathToFileURL(result!.groups[1]!.target).href);
+    expect(await route.Route.options.loader()).toBe("loader");
+    expect(componentEntry.component()).toBe("view");
+    expect(componentEntry.errorComponent()).toBe("error");
+    await route.Route.options.component.preload();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("preserves every group stylesheet order or rejects conflicting orders", () => {
+  expect(
+    orderedAutoRouteStyles([
+      ["/first.css", "/shared.css"],
+      ["/second.css", "/shared.css"],
+    ]),
+  ).toEqual(["/first.css", "/second.css", "/shared.css"]);
+  expect(
+    orderedAutoRouteStyles([
+      ["/first.css", "/second.css"],
+      ["/second.css", "/first.css"],
+    ]),
+  ).toBeUndefined();
+});
+
+test("passes the route ID for a single verified stylesheet group", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { return null; }
+export const Route = createFileRoute("/single")({ component: View });`;
+  const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/single", source, [
+    ["/first.css", "/second.css"],
+  ]);
+  expect(result!.contents).toContain('("/first.css", "/single")');
+  expect(result!.contents).toContain('("/second.css", "/single")');
+});
+
+test("route prefetch leaves the current page stylesheet unchanged", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-prefetch-"));
+  try {
+    const file = join(root, "route.ts");
+    const source = `import { createElement } from "react";
+import { createFileRoute } from "@tanstack/react-router";
+function View() { return createElement("h1", { className: "cascade-proof" }, "Report"); }
+export const Route = createFileRoute("/reports")({ component: View });`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(
+      file,
+      "/reports",
+      source,
+      [["/first.css", "/route.css"]],
+    );
+    expect(result).toBeDefined();
+    await Bun.write(
+      file,
+      result!.contents.replace('"forge-start:auto-route-styles"', '"./styles.ts"'),
+    );
+    await Bun.write(result!.target, result!.virtualContents);
+    const buildSource = await Bun.file(
+      resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    ).text();
+    const start = buildSource.indexOf("function autoRouteStyles(");
+    const end = buildSource.indexOf("\ntype MiddlewareSyntax", start);
+    const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(
+      buildSource.slice(start, end),
+    );
+    const autoRouteStyles = new Function(
+      "browserStylesheetLoader",
+      "orderedAutoRouteStyles",
+      `${generator}\nreturn autoRouteStyles;`,
+    )(browserStylesheetLoader, orderedAutoRouteStyles);
+    const routeStyles = autoRouteStyles(
+      new Map([["/reports", { targets: [], css: [["/first.css", "/route.css"]] }]]),
+    );
+    expect(routeStyles).toBeDefined();
+    await Bun.write(join(root, "styles.ts"), routeStyles);
+    await Bun.write(
+      join(root, "entry.ts"),
+      `import { createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { createRootRoute, createRouter, Link, Outlet, RouterProvider } from "@tanstack/react-router";
+import { Route } from "./route";
+import { forgePrefetchStylesheet } from "./styles";
+const rootRoute = createRootRoute({ component: () => createElement("main", null, createElement("p", { className: "cascade-proof", id: "current" }, "Current"), createElement(Link, { to: "/", preload: false }, "Home"), createElement(Link, { to: "/reports", preload: false }, "Reports"), createElement(Outlet)) });
+Route.update({ id: "/reports", path: "/reports", getParentRoute: () => rootRoute });
+const router = createRouter({ routeTree: rootRoute.addChildren([Route]), defaultPreload: false });
+globalThis.testRouter = router;
+globalThis.prefetchStyle = forgePrefetchStylesheet;
+createRoot(document.getElementById("root")).render(createElement(RouterProvider, { router }));`,
+    );
+    const built = await Bun.build({
+      entrypoints: [join(root, "entry.ts")],
+      target: "browser",
+      splitting: true,
+      outdir: join(root, "output"),
+    });
+    expect(built.success).toBe(true);
+    const requests: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        requests.push(path);
+        if (path === "/first.css")
+          return new Response(".cascade-proof { color: rgb(0, 128, 0) }", {
+            headers: { "content-type": "text/css" },
+          });
+        if (path === "/route.css")
+          return new Response(".cascade-proof { color: rgb(255, 0, 0) }", {
+            headers: { "content-type": "text/css" },
+          });
+        const asset = built.outputs.find((output) => `/${basename(output.path)}` === path);
+        return asset
+          ? new Response(asset)
+          : new Response(
+              '<style nonce="route-nonce">.cascade-proof { color: rgb(0, 0, 255) }</style><div id="root"></div><script type="module" src="/entry.js"></script>',
+              {
+                headers: {
+                  "content-type": "text/html",
+                  "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+                },
+              },
+            );
+      },
+    });
+    try {
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(`http://localhost:${server.port}`);
+      await chrome.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector('#current')) return resolve(true); if (performance.now() > deadline) return reject(new Error('Router did not render')); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('#current')).color"),
+      ).toBe("rgb(0, 0, 255)");
+      await chrome.evaluate("globalThis.prefetchStyle('/route.css')");
+      await chrome.evaluate("globalThis.testRouter.preloadRoute({ to: '/reports' })");
+      expect(requests).toContain("/first.css");
+      expect(requests).toContain("/route.css");
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('#current')).color"),
+      ).toBe("rgb(0, 0, 255)");
+      await chrome.click('a[href="/reports"]');
+      const color = await chrome.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { const heading = document.querySelector('h1'); if (heading) return resolve(getComputedStyle(heading).color); if (performance.now() > deadline) return reject(new Error('Route did not render')); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(color).toBe("rgb(255, 0, 0)");
+      await chrome.evaluate("globalThis.prefetchStyle('/route.css')");
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('#current')).color"),
+      ).toBe("rgb(255, 0, 0)");
+      await chrome.click('a[href="/"]');
+      await chrome.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (location.pathname === '/' && !document.querySelector('h1')) return resolve(true); if (performance.now() > deadline) return reject(new Error('Home did not render')); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('#current')).color"),
+      ).toBe("rgb(0, 0, 255)");
+      await chrome.click('a[href="/reports"]');
+      const revisit = await chrome.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { const heading = document.querySelector('h1'); if (heading) return resolve(getComputedStyle(heading).color); if (performance.now() > deadline) return reject(new Error('Route did not render again')); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(revisit).toBe("rgb(255, 0, 0)");
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30000);
+
+test("rejects auto-route styles with conflicting cross-route cascade orders", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  expect(
+    autoRouteStyles(
+      new Map([
+        ["/first", { targets: [], css: [["/a.css", "/b.css"]] }],
+        ["/second", { targets: [], css: [["/b.css", "/a.css"]] }],
+      ]),
+    ),
+  ).toBeUndefined();
+  expect(
+    autoRouteStyles(new Map([["/single", { targets: [], css: [["/a.css", "/b.css"]] }]])),
+  ).toBeDefined();
+});
+
+test.each([
+  "style",
+  "script",
+  "conflict",
+  "different script",
+  "uncredentialed SSR",
+  "credentialed SSR",
+])(
+  "Chrome applies shared browser loader nonce policy with %s",
+  async (mode) => {
+    const markup =
+      mode === "script"
+        ? '<script nonce="allowed"></script>'
+        : mode === "conflict"
+          ? '<style nonce="allowed"></style><style nonce="other"></style>'
+          : mode === "different script"
+            ? '<style nonce="allowed"></style><script nonce="other"></script>'
+            : mode === "uncredentialed SSR"
+              ? '<style nonce="allowed"></style><link rel="stylesheet" href="/route.css">'
+              : mode === "credentialed SSR"
+                ? '<link rel="stylesheet" href="/route.css" nonce="allowed">'
+                : '<style nonce="allowed"></style>';
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/styles.js":
+            return new Response(`${browserStylesheetLoader}\nexport { forgeLoadStylesheet };`, {
+              headers: { "content-type": "text/javascript" },
+            });
+          case "/route.css":
+            return new Response(".cascade-proof { color: red }", {
+              headers: { "content-type": "text/css" },
+            });
+          default:
+            return new Response(`${markup}<p class="cascade-proof">Current</p>`, {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy":
+                  "default-src 'self'; style-src 'nonce-allowed' 'nonce-other'",
+              },
+            });
+        }
+      },
+    });
+    try {
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(`http://localhost:${server.port}`);
+      const result = await chrome.evaluate(
+        `(async () => { const { forgeLoadStylesheet } = await import('/styles.js'); try { await forgeLoadStylesheet('/route.css'); return [document.querySelector('link').nonce, getComputedStyle(document.querySelector('.cascade-proof')).color]; } catch (error) { return error.message; } })()`,
+      );
+      if (mode === "style" || mode === "different script" || mode === "credentialed SSR")
+        expect(result).toEqual(["allowed", "rgb(255, 0, 0)"]);
+      else expect(result).toContain("Start stylesheet failed: /route.css");
+    } finally {
+      server.stop(true);
+    }
+  },
+  10000,
+);
+
+test.each(["ssr", "dynamic"])(
+  "shared browser stylesheet loader recovers after %s failure",
+  async (mode) => {
+    let requests = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/styles.js":
+            return new Response(`${browserStylesheetLoader}\nexport { forgeLoadStylesheet };`, {
+              headers: { "content-type": "text/javascript" },
+            });
+          case "/route.css":
+            return ++requests === 1
+              ? new Response("missing", {
+                  status: 404,
+                  headers: {
+                    "cache-control": "no-store",
+                    "content-type": "text/plain",
+                    "x-content-type-options": "nosniff",
+                  },
+                })
+              : new Response(".cascade-proof { color: red }", {
+                  headers: { "cache-control": "no-store", "content-type": "text/css" },
+                });
+          default:
+            return new Response(
+              `${mode === "ssr" ? '<link rel="stylesheet" href="/route.css">' : ""}<p class="cascade-proof">Current</p>`,
+              { headers: { "content-type": "text/html" } },
+            );
+        }
+      },
+    });
+    try {
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(`http://localhost:${server.port}`);
+      if (mode === "ssr") {
+        await chrome.evaluate(
+          "new Promise(resolve => document.readyState === 'complete' ? resolve() : addEventListener('load', resolve, { once: true }))",
+        );
+        expect(await chrome.evaluate("document.querySelector('link').sheet !== null")).toBe(true);
+      } else {
+        const failure = await chrome.evaluate(
+          `(async () => { const { forgeLoadStylesheet } = await import('/styles.js'); try { await forgeLoadStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+        );
+        expect(failure).toContain("Start stylesheet failed: /route.css");
+      }
+      await chrome.evaluate(
+        `(async () => { const { forgeLoadStylesheet } = await import('/styles.js'); await forgeLoadStylesheet('/route.css'); })()`,
+      );
+      expect(requests).toBe(2);
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+      ).toBe("rgb(255, 0, 0)");
+    } finally {
+      server.stop(true);
+    }
+  },
+  30000,
+);
+
+test("Flight browser reference retries a failed stylesheet dependency", async () => {
+  const modules = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [
+      {
+        id: "route",
+        source: "route.tsx",
+        artifact: "route.js",
+        exports: ["default"],
+        deps: { js: [], css: ["/assets/route.css"] },
+      },
+    ],
+  });
+  const decoder = modules.source("browser", "virtual:tanstack-rsc-browser-decode");
+  const start = decoder.indexOf("const entries =");
+  const end =
+    decoder.indexOf("globalThis.parcelRequire = hook;") + "globalThis.parcelRequire = hook;".length;
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/decoder.js":
+          return new Response(decoder.slice(start, end), {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/assets/route.js":
+          return new Response("export default 42", {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/assets/route.css":
+          return ++requests === 1
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "cache-control": "no-store",
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                },
+              })
+            : new Response(".cascade-proof { color: red }", {
+                headers: { "cache-control": "no-store", "content-type": "text/css" },
+              });
+        default:
+          return new Response('<p class="cascade-proof">Current</p>', {
+            headers: { "content-type": "text/html" },
+          });
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    const failure = await chrome.evaluate(
+      `(async () => { await import('/decoder.js'); try { await parcelRequire.load('forge:route'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+    );
+    expect(failure).toContain("Start stylesheet failed: /assets/route.css");
+    await chrome.evaluate("parcelRequire.load('forge:route')");
+    expect(requests).toBe(2);
+    expect(await chrome.evaluate("parcelRequire('forge:route').default")).toBe(42);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("Chrome loads Flight stylesheet dependencies under nonce-only CSP", async () => {
+  const modules = createTanStackFlightModules({
+    root: import.meta.dir,
+    boundaries: [
+      {
+        id: "route",
+        source: "route.tsx",
+        artifact: "route.js",
+        exports: ["default"],
+        deps: { js: [], css: ["/assets/route.css"] },
+      },
+    ],
+  });
+  const decoder = modules.source("browser", "virtual:tanstack-rsc-browser-decode");
+  const start = decoder.indexOf("const entries =");
+  const end =
+    decoder.indexOf("globalThis.parcelRequire = hook;") + "globalThis.parcelRequire = hook;".length;
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/decoder.js":
+          return new Response(decoder.slice(start, end), {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/assets/route.js":
+          return new Response("export default 42", {
+            headers: { "content-type": "text/javascript" },
+          });
+        case "/assets/route.css":
+          return new Response(".cascade-proof { color: red }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response(
+            '<style nonce="allowed"></style><p class="cascade-proof">Current</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-allowed'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    expect(
+      await chrome.evaluate(
+        `(async () => { await import('/decoder.js'); await parcelRequire.load('forge:route'); return [parcelRequire('forge:route').default, document.querySelector('link').nonce, getComputedStyle(document.querySelector('.cascade-proof')).color]; })()`,
+      ),
+    ).toEqual([42, "allowed", "rgb(255, 0, 0)"]);
+  } finally {
+    server.stop(true);
+  }
+}, 10000);
+
+test("prefetching a shared stylesheet does not change the active cascade", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(
+    new Map([
+      ["/first", { targets: [], css: [["/a.css"]] }],
+      ["/second", { targets: [], css: [["/a.css"]] }],
+    ]),
+  );
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/a.css":
+          return new Response(".cascade-proof { color: rgb(255, 0, 0); }", {
+            headers: { "content-type": "text/css" },
+          });
+        case "/b.css":
+          return new Response(".cascade-proof { color: rgb(0, 0, 255); }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response('<!doctype html><div class="cascade-proof">Cascade</div>', {
+            headers: { "content-type": "text/html" },
+          });
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    await chrome.evaluate(`(async () => {
+      const { forgeLoadStylesheet } = await import('/styles.js');
+      await forgeLoadStylesheet('/a.css', '/first');
+    })()`);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate(`(async () => {
+      const { forgeLoadStylesheet } = await import('/styles.js');
+      await forgeLoadStylesheet('/a.css', '/second');
+    })()`);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate(`(async () => {
+      const { forgeLoadStylesheet } = await import('/styles.js');
+      await forgeLoadStylesheet('/a.css', '/first');
+    })()`);
+    expect(
+      await chrome.evaluate(`({
+      order: [...document.querySelectorAll('link[rel=stylesheet]')].map(link => new URL(link.href).pathname),
+      color: getComputedStyle(document.querySelector('.cascade-proof')).color,
+    })`),
+    ).toEqual({ order: ["/a.css"], color: "rgb(255, 0, 0)" });
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("loads a replacement stylesheet alongside a stale failed link", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/a.css"]] }]]));
+  let aRequests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/a.css":
+          return ++aRequests === 1
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "cache-control": "no-store",
+                  "content-type": "text/css",
+                },
+              })
+            : new Response(".cascade-proof { color: red }", {
+                headers: { "content-type": "text/css" },
+              });
+        case "/b.css":
+          return new Response(".cascade-proof { color: blue }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/a.css"><div class="cascade-proof">Cascade</div>',
+            {
+              headers: { "content-type": "text/html" },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    await chrome.evaluate(`new Promise(resolve => {
+      if (document.readyState === 'complete') resolve();
+      else addEventListener('load', resolve, { once: true });
+    })`);
+    expect(aRequests).toBe(1);
+    expect(await chrome.evaluate("document.querySelector('link').sheet !== null")).toBe(true);
+    await chrome.evaluate(`(async () => {
+      const { forgeLoadStylesheet } = await import('/styles.js');
+      await forgeLoadStylesheet('/b.css', '/route');
+      await forgeLoadStylesheet('/a.css', '/route');
+    })()`);
+    expect(aRequests).toBe(2);
+    expect(await chrome.evaluate("document.querySelectorAll('link[href=\"/a.css\"]').length")).toBe(
+      1,
+    );
+    expect(
+      await chrome.evaluate(`({
+      order: [...document.querySelectorAll('link[rel=stylesheet]')].filter(link => link.sheet).map(link => new URL(link.href).pathname),
+      color: getComputedStyle(document.querySelector('.cascade-proof')).color,
+    })`),
+    ).toEqual({ order: ["/a.css", "/b.css"], color: "rgb(0, 0, 255)" });
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test.each([
+  "print",
+  "script",
+  "ambiguous styles",
+  "uncredentialed SSR",
+  "style",
+  "different script",
+])(
+  "matched route CSS handles %s safely",
+  async (mode) => {
+    const generated = startRouteCssClient(new Map([["/route", ["/route.css"]]]));
+    const start = generated.indexOf("    const routes =");
+    const end = generated.indexOf("    hydrateStart().then", start);
+    const script = `const useRouterState = () => globalThis.matches; const useLayoutEffect = callback => callback();\n${generated.slice(start, end)}\nexport { load, MatchedStyles };`;
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/styles.js":
+            return new Response(script, { headers: { "content-type": "text/javascript" } });
+          case "/route.css":
+            return new Response(".cascade-proof { color: red }", {
+              headers: { "content-type": "text/css" },
+            });
+          default:
+            return new Response(
+              `${mode === "print" ? '<link rel="stylesheet" href="/route.css" media="print" nonce="allowed">' : mode === "script" ? '<script nonce="allowed"></script>' : mode === "uncredentialed SSR" ? '<style nonce="allowed"></style><link rel="stylesheet" href="/route.css">' : mode === "style" ? '<style nonce="allowed"></style>' : mode === "different script" ? '<style nonce="allowed"></style><script nonce="other"></script>' : '<style nonce="allowed"></style><style nonce="other"></style>'}<p class="cascade-proof">Current</p>`,
+              {
+                headers: {
+                  "content-type": "text/html",
+                  "content-security-policy":
+                    "default-src 'self'; style-src 'nonce-allowed' 'nonce-other'",
+                },
+              },
+            );
+        }
+      },
+    });
+    try {
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(`http://localhost:${server.port}`);
+      const result = await chrome.evaluate(
+        `(async () => { const styles = await import('/styles.js'); try { await styles.load('/route.css'); globalThis.matches = [{ routeId: '/route' }]; styles.MatchedStyles({}); return 'loaded'; } catch (error) { return error.message; } })()`,
+      );
+      if (mode === "print") {
+        expect(result).toBe("loaded");
+        expect(await chrome.evaluate("document.querySelector('link').media")).toBe("print");
+        expect(await chrome.evaluate("document.querySelector('link').nonce")).toBe("allowed");
+        expect(
+          await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+        ).toBe("rgb(0, 0, 0)");
+        await chrome.evaluate(
+          `(async () => { const styles = await import('/styles.js'); globalThis.matches = []; styles.MatchedStyles({}); globalThis.matches = [{ routeId: '/route' }]; styles.MatchedStyles({}); })()`,
+        );
+        expect(await chrome.evaluate("document.querySelector('link').media")).toBe("print");
+      } else if (mode === "style" || mode === "different script") {
+        expect(result).toBe("loaded");
+        expect(
+          await chrome.evaluate(
+            "[document.querySelector('link').nonce, getComputedStyle(document.querySelector('.cascade-proof')).color]",
+          ),
+        ).toEqual(["allowed", "rgb(255, 0, 0)"]);
+      } else {
+        expect(result).toContain("Start stylesheet failed: /route.css");
+        expect(
+          await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+        ).toBe("rgb(0, 0, 0)");
+      }
+    } finally {
+      server.stop(true);
+    }
+  },
+  30000,
+);
+
+test("preserves print media while prefetching and activating an SSR route stylesheet", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return new Response(".cascade-proof { color: red }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/route.css" media="print"><p class="cascade-proof">Current</p>',
+            { headers: { "content-type": "text/html" } },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgePrefetchStylesheet('/route.css'); })()`,
+    );
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 0)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
+    );
+    expect(await chrome.evaluate("document.querySelector('link').media")).toBe("print");
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 0)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test.each(["script", "ambiguous styles", "uncredentialed SSR"])(
+  "does not infer a new route stylesheet nonce from %s",
+  async (mode) => {
+    const source = await Bun.file(
+      resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    ).text();
+    const start = source.indexOf("function autoRouteStyles(");
+    const end = source.indexOf("\ntype MiddlewareSyntax", start);
+    const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+    const autoRouteStyles = new Function(
+      "browserStylesheetLoader",
+      "orderedAutoRouteStyles",
+      `${generator}\nreturn autoRouteStyles;`,
+    )(browserStylesheetLoader, orderedAutoRouteStyles);
+    const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/styles.js":
+            return new Response(styles, { headers: { "content-type": "text/javascript" } });
+          case "/route.css":
+            return new Response(".cascade-proof { color: red }", {
+              headers: { "content-type": "text/css" },
+            });
+          default:
+            return new Response(
+              `${mode === "script" ? '<script nonce="allowed"></script>' : mode === "uncredentialed SSR" ? '<style nonce="allowed"></style><link rel="stylesheet" href="/route.css">' : '<style nonce="allowed"></style><style nonce="other"></style>'}<p class="cascade-proof">Current</p>`,
+              {
+                headers: {
+                  "content-type": "text/html",
+                  "content-security-policy":
+                    "default-src 'self'; style-src 'nonce-allowed' 'nonce-other'",
+                },
+              },
+            );
+        }
+      },
+    });
+    try {
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(`http://localhost:${server.port}`);
+      const result = await chrome.evaluate(
+        `(async () => { const styles = await import('/styles.js'); try { await styles.forgeLoadStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+      );
+      expect(result).toContain("Start stylesheet failed: /route.css");
+      expect(
+        await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+      ).toBe("rgb(0, 0, 0)");
+    } finally {
+      server.stop(true);
+    }
+  },
+  30000,
+);
+
+test("preserves nonce-only CSP on a newly loaded route stylesheet", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return new Response(".cascade-proof { color: red }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response(
+            '<script nonce="script-nonce"></script><style nonce="route-nonce">.cascade-proof { color: blue }</style><p class="cascade-proof">Current</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
+    );
+    expect(await chrome.evaluate("document.querySelector('link').nonce")).toBe("route-nonce");
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("preserves SSR stylesheet security attributes and cascade position", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  const css = ".cascade-proof { color: red }";
+  const integrity = `sha256-${createHash("sha256").update(css).digest("base64")}`;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return new Response(css, {
+            headers: { "content-type": "text/css", "cache-control": "no-store" },
+          });
+        default:
+          return new Response(
+            `<link rel="stylesheet" href="/route.css" nonce="route-nonce" integrity="${integrity}" crossorigin="anonymous" referrerpolicy="no-referrer"><style nonce="route-nonce">.cascade-proof { color: blue }</style><p class="cascade-proof">SSR</p>`,
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 255)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
+    );
+    expect(
+      await chrome.evaluate(
+        `(() => { const link = document.querySelector('link'); return [link.nonce, link.integrity, link.getAttribute('crossorigin'), link.referrerPolicy, link.nextElementSibling.tagName]; })()`,
+      ),
+    ).toEqual(["route-nonce", integrity, "anonymous", "no-referrer", "STYLE"]);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 255)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("rejects an SSR replacement that fails integrity without changing the original", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  const css = ".cascade-proof { color: red }";
+  const integrity = `sha256-${createHash("sha256").update(css).digest("base64")}`;
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return new Response(++requests === 1 ? css : ".cascade-proof { color: green }", {
+            headers: { "content-type": "text/css", "cache-control": "no-store" },
+          });
+        default:
+          return new Response(
+            `<link rel="stylesheet" href="/route.css" integrity="${integrity}" crossorigin="anonymous"><p class="cascade-proof">SSR</p>`,
+            { headers: { "content-type": "text/html" } },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    await chrome.evaluate("globalThis.originalStylesheet = document.querySelector('link')");
+    const result = await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); try { await styles.forgePrefetchStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+    );
+    expect(result).toContain("Start stylesheet failed: /route.css");
+    expect(requests).toBe(2);
+    expect(
+      await chrome.evaluate("document.querySelector('link') === globalThis.originalStylesheet"),
+    ).toBe(true);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("preserves the SSR stylesheet nonce when replacing it under CSP", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return new Response(".cascade-proof { color: red }", {
+            headers: { "content-type": "text/css" },
+          });
+        default:
+          return new Response(
+            '<link rel="stylesheet" href="/route.css" nonce="route-nonce"><p class="cascade-proof">SSR</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
+    );
+    expect(await chrome.evaluate("document.querySelector('link').nonce")).toBe("route-nonce");
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    expect(
+      await chrome.evaluate("document.querySelectorAll('link[href=\"/route.css\"]').length"),
+    ).toBe(1);
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("failed SSR replacement does not leak inactive CSS and can recover", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return ++requests === 2
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "cache-control": "no-store",
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                },
+              })
+            : new Response(".cascade-proof { color: red }", {
+                headers: { "cache-control": "no-store", "content-type": "text/css" },
+              });
+        default:
+          return new Response(
+            '<style nonce="route-nonce">.cascade-proof { color: blue }</style><link rel="stylesheet" href="/route.css" nonce="route-nonce"><p class="cascade-proof">SSR</p>',
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": "default-src 'self'; style-src 'nonce-route-nonce'",
+              },
+            },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate("globalThis.originalStylesheet = document.querySelector('link')");
+    const failure = await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); try { await styles.forgePrefetchStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+    );
+    expect(failure).toContain("Start stylesheet failed: /route.css");
+    expect(
+      await chrome.evaluate("document.querySelector('link') === globalThis.originalStylesheet"),
+    ).toBe(true);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgePrefetchStylesheet('/route.css'); })()`,
+    );
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
+    );
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(255, 0, 0)");
+    expect(requests).toBe(3);
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("failed route stylesheet prefetch can be retried without changing the current page", async () => {
+  const source = await Bun.file(
+    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+  ).text();
+  const start = source.indexOf("function autoRouteStyles(");
+  const end = source.indexOf("\ntype MiddlewareSyntax", start);
+  const generator = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const autoRouteStyles = new Function(
+    "browserStylesheetLoader",
+    "orderedAutoRouteStyles",
+    `${generator}\nreturn autoRouteStyles;`,
+  )(browserStylesheetLoader, orderedAutoRouteStyles);
+  const styles = autoRouteStyles(new Map([["/route", { targets: [], css: [["/route.css"]] }]]));
+  let requests = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/styles.js":
+          return new Response(styles, { headers: { "content-type": "text/javascript" } });
+        case "/route.css":
+          return ++requests === 1
+            ? new Response("missing", {
+                status: 404,
+                headers: {
+                  "cache-control": "no-store",
+                  "content-type": "text/plain",
+                  "x-content-type-options": "nosniff",
+                },
+              })
+            : new Response(".cascade-proof { color: red }", {
+                headers: { "content-type": "text/css" },
+              });
+        default:
+          return new Response(
+            '<style>.cascade-proof { color: blue }</style><p class="cascade-proof">Current</p>',
+            { headers: { "content-type": "text/html" } },
+          );
+      }
+    },
+  });
+  try {
+    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await chrome.navigate(`http://localhost:${server.port}`);
+    const failure = await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); try { await styles.forgePrefetchStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
+    );
+    expect(failure).toContain("Start stylesheet failed: /route.css");
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 255)");
+    await chrome.evaluate(
+      `(async () => { const styles = await import('/styles.js'); await styles.forgePrefetchStylesheet('/route.css'); })()`,
+    );
+    expect(requests).toBe(2);
+    expect(
+      await chrome.evaluate("document.querySelectorAll('link[href=\"/route.css\"]').length"),
+    ).toBe(1);
+    expect(
+      await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
+    ).toBe("rgb(0, 0, 255)");
+  } finally {
+    server.stop(true);
+  }
+}, 30000);
+
+test("accepts ordered per-group CSS without mixing route assets", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { return null; }
+function ErrorView() { return null; }
+export const Route = createFileRoute("/")({
+  codeSplitGroupings: [["component"], ["errorComponent"]],
+  component: View, errorComponent: ErrorView,
+});`;
+  const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source, [
+    ["/first.css", "/common.css"],
+    ["/second.css", "/common.css"],
+  ]);
+  expect(result!.groups.map(({ css }) => css)).toEqual([
+    ["/first.css", "/common.css"],
+    ["/second.css", "/common.css"],
+  ]);
+  expect(result!.contents.indexOf('"/first.css"')).toBeLessThan(
+    result!.contents.indexOf('"/common.css"'),
+  );
+  expect(result!.contents.indexOf('"/second.css"')).toBeGreaterThan(
+    result!.contents.indexOf('"/common.css"'),
+  );
+});
+
 test("supports an explicit loader and component split group", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-loader-group-"));
   try {
@@ -435,13 +2122,15 @@ export const Route = createFileRoute("/")({
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
     expect(result?.virtualContents).toContain("function load()");
     expect(result?.virtualContents).toContain("function View()");
-    expect(result?.contents).toContain("function ErrorView()");
+    expect(result?.groups[1]?.virtualContents).toContain("function ErrorView()");
     await Bun.write(file, result!.contents);
-    await Bun.write(result!.target, result!.virtualContents!);
+    for (const group of result!.groups) await Bun.write(group.target, group.virtualContents);
     const route = await import(pathToFileURL(file).href);
     expect(await route.Route.options.loader()).toBe("loader-group-proof");
     await route.Route.options.component.preload();
-    expect(route.Route.options.errorComponent()).toBe("eager-boundary-proof");
+    await route.Route.options.errorComponent.preload();
+    const boundary = await import(pathToFileURL(result!.groups[1]!.target).href);
+    expect(boundary.errorComponent()).toBe("eager-boundary-proof");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -458,96 +2147,270 @@ export const Route = createFileRoute("/")({ codeSplitGroupings: [["loader", "com
   }
 });
 
-test("builds an explicit loader and component group with route CSS", async () => {
-  const root = await mkdtemp(join(import.meta.dir, ".native-auto-group-build-"));
+test("keeps all groups eager when a later group is unsupported or collides", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-group-fallback-"));
   try {
-    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
-    await Bun.write(join(root, "package.json"), '{"type":"module"}');
-    const rootRoute = join(root, "src/routes/__root.tsx");
-    await Bun.write(
-      rootRoute,
-      `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
-        .replace("createRootRoute,", "createRootRoute, Link,")
-        .replace("<body>", '<body><Ready /><Link to="/reports" preload={false}>Reports</Link>')}
-function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
-    );
-    await Bun.write(join(root, "src/group.css"), ".group-report { color: rgb(17, 83, 149); }");
-    await Bun.write(
-      join(root, "src/routes/reports.tsx"),
-      `import { createFileRoute } from "@tanstack/react-router";
-import "../group.css";
-function load() { globalThis.__forgeGroupLoaderCalled = (globalThis.__forgeGroupLoaderCalled ?? 0) + 1; return "group-loader-proof"; }
-function View() { return <h1 className="group-report">group-view-proof:{Route.useLoaderData()}</h1>; }
-export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["loader", "component"]], loader: load, component: View });`,
-    );
-    const { serverEntry } = await buildTanStackStart({
-      root,
-      outdir: "dist",
-      autoSplitRouteComponents: true,
-    });
-    const assetDir = join(root, "dist/public/_forge/start");
-    const assets = await Promise.all(
-      (await readdir(assetDir))
-        .filter((name) => /\.(?:js|css)$/.test(name))
-        .map(async (name) => ({
-          url: `/_forge/start/${name}`,
-          text: await Bun.file(join(assetDir, name)).text(),
-        })),
-    );
-    const entry = assets.find(({ text }) => text.includes("group-loader-proof"))!;
-    const style = assets.find(({ text }) => text.includes(".group-report"))!;
-    expect(entry).toBeDefined();
-    expect(entry.text).toContain("group-view-proof");
-    expect(style).toBeDefined();
-    const { default: handler } = await import(pathToFileURL(serverEntry).href);
-    const requests: string[] = [];
-    const server = Bun.serve({
-      port: 0,
-      fetch(request) {
-        requests.push(new URL(request.url).pathname);
-        return handler.fetch(request);
-      },
-    });
+    const file = join(root, "route.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { return null; }
+function ErrorView() { return null; }
+export const Route = createFileRoute("/")({
+  codeSplitGroupings: [["component"], ["errorComponent"]],
+  component: View, errorComponent: ErrorView,
+});`;
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    expect(
+      transform(
+        file,
+        "/",
+        source.replace("errorComponent: ErrorView", "errorComponent: () => null"),
+      ),
+    ).toBeUndefined();
+    const result = transform(file, "/", source);
+    expect(result!.groups).toHaveLength(2);
+    await Bun.write(result!.groups[1]!.target, "existing");
+    expect(transform(file, "/", source)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([false, true])(
+  "builds explicit split groups with route CSS (multiple: %s)",
+  async (multiple) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-auto-group-build-"));
     try {
-      const origin = `http://localhost:${server.port}`;
-      const home = await (await fetch(origin)).text();
-      const report = await (await fetch(`${origin}/reports`)).text();
-      expect(report).toContain("group-view-proof:");
-      expect(report).toContain("group-loader-proof");
-      expect(home).not.toContain(entry.url);
-      expect(home).not.toContain(style.url);
-      expect(report).toContain(`rel="modulepreload" href="${entry.url}"`);
-      expect(report).toContain(`rel="stylesheet" href="${style.url}"`);
-      requests.length = 0;
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
-      await chrome.navigate(origin);
-      const waitFor = (condition: string) =>
-        chrome.evaluate(`new Promise((resolve, reject) => {
+      await cp(join(import.meta.dir, "src"), join(root, "src"), {
+        recursive: true,
+      });
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      const rootRoute = join(root, "src/routes/__root.tsx");
+      await Bun.write(
+        rootRoute,
+        `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
+          .replace("createRootRoute,", "createRootRoute, Link,")
+          .replace(
+            "<body>",
+            '<body><Ready /><Link to="/" preload={false}>Home</Link><Link to="/reports" preload={false}>Reports</Link><Link to="/reports" search={{ fail: true }} preload={false}>Fail</Link>',
+          )}
+function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
+      );
+      await Bun.write(join(root, "src/group.css"), ".group-report { color: rgb(91, 23, 45); }");
+      await Bun.write(
+        join(root, "src/group-override.css"),
+        ".group-report { color: rgb(17, 83, 149); }",
+      );
+      await Bun.write(
+        join(root, "src/routes/reports.tsx"),
+        `import { createFileRoute } from "@tanstack/react-router";
+import "../group.css";
+import "../group-override.css";
+async function load({ deps }) {
+  globalThis.__forgeGroupLoaderCalled = (globalThis.__forgeGroupLoaderCalled ?? 0) + 1;
+  if (deps.fail) {
+    if (typeof document !== "undefined") await new Promise(resolve => { globalThis.__releaseGroupLoader = resolve; });
+    throw new Error("loader failed");
+  }
+  return "group-loader-proof";
+}
+function View() { return <h1 className="group-report">group-view-proof:{Route.useLoaderData()}</h1>; }
+function Pending() { return <p className="group-report">group-pending-proof</p>; }
+function Boundary() { return <p className="group-report">group-error-proof</p>; }
+export const Route = createFileRoute("/reports")({
+  codeSplitGroupings: ${multiple ? '[["loader", "component"], ["errorComponent", "pendingComponent"]]' : '[["loader", "component"]]'},
+  validateSearch: search => ({ fail: search.fail === true }), loaderDeps: ({ search }) => search,
+  pendingMs: 20, pendingMinMs: 20, loader: load, component: View,
+  ${multiple ? "errorComponent: Boundary, pendingComponent: Pending," : ""}
+});`,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        autoSplitRouteComponents: true,
+      });
+      const assetDir = join(root, "dist/public/_forge/start");
+      const assets = await Promise.all(
+        (await readdir(assetDir))
+          .filter((name) => /\.(?:js|css)$/.test(name))
+          .map(async (name) => ({
+            url: `/_forge/start/${name}`,
+            text: await Bun.file(join(assetDir, name)).text(),
+          })),
+      );
+      const entry = assets.find(({ text }) => text.includes("group-loader-proof"))!;
+      const style = assets.find(({ text }) => text.includes(".group-report"))!;
+      expect(entry).toBeDefined();
+      expect(entry.text).toContain("group-view-proof");
+      expect(style).toBeDefined();
+      const boundary = assets.find(({ text }) => text.includes("group-error-proof"));
+      if (multiple) {
+        expect(boundary).toBeDefined();
+        expect(boundary!.url).not.toBe(entry.url);
+        expect(boundary!.text).toContain("group-pending-proof");
+      }
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const requests: string[] = [];
+      const server = Bun.serve({
+        port: 0,
+        fetch(request) {
+          requests.push(new URL(request.url).pathname);
+          return handler.fetch(request);
+        },
+      });
+      try {
+        const origin = `http://localhost:${server.port}`;
+        const home = await (await fetch(origin)).text();
+        const report = await (await fetch(`${origin}/reports`)).text();
+        expect(report).toContain("group-view-proof:");
+        expect(report).toContain("group-loader-proof");
+        expect(home).not.toContain(entry.url);
+        expect(home).not.toContain(style.url);
+        expect(report).toContain(`rel="modulepreload" href="${entry.url}"`);
+        expect(report).toContain(`rel="stylesheet" href="${style.url}"`);
+        if (boundary) {
+          expect(home).not.toContain(boundary.url);
+          const preloads = [...report.matchAll(/rel="modulepreload" href="([^"]+)"/g)].map(
+            ([, href]) => href,
+          );
+          expect(preloads.indexOf(boundary.url)).toBeGreaterThan(preloads.indexOf(entry.url));
+          expect(new Set(preloads).size).toBe(preloads.length);
+          expect(report.split(`rel="stylesheet" href="${style.url}"`)).toHaveLength(2);
+          const failure = await (await fetch(`${origin}/reports?fail=true`)).text();
+          expect(failure).toContain('class="group-report">group-error-proof');
+        }
+        requests.length = 0;
+        await using chrome = new Bun.WebView({
+          backend: { type: "chrome", url: false },
+        });
+        await chrome.navigate(origin);
+        const waitFor = (condition: string) =>
+          chrome.evaluate(`new Promise((resolve, reject) => {
         const deadline = performance.now() + 5000;
         function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle')); requestAnimationFrame(check); }
         check();
       })`);
-      await waitFor("document.body.dataset.ready === 'true'");
-      expect(requests).not.toContain(entry.url);
-      expect(requests).not.toContain(style.url);
-      expect(await chrome.evaluate("globalThis.__forgeGroupLoaderCalled ?? 0")).toBe(0);
-      const timeOrigin = await chrome.evaluate("performance.timeOrigin");
-      await chrome.click('a[href="/reports"]');
-      await waitFor(
-        `(() => { const element = document.querySelector('.group-report'); return element?.textContent === 'group-view-proof:group-loader-proof' && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
-      );
-      expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
-      expect(await chrome.evaluate("globalThis.__forgeGroupLoaderCalled")).toBe(1);
-      expect(requests).toContain(entry.url);
-      expect(requests).toContain(style.url);
+        await waitFor("document.body.dataset.ready === 'true'");
+        expect(requests).not.toContain(entry.url);
+        expect(requests).not.toContain(style.url);
+        if (boundary) expect(requests).not.toContain(boundary.url);
+        expect(await chrome.evaluate("globalThis.__forgeGroupLoaderCalled ?? 0")).toBe(0);
+        const timeOrigin = await chrome.evaluate("performance.timeOrigin");
+        await chrome.click('a:not([href*="?"])[href^="/reports"]');
+        await waitFor(
+          `(() => { const element = document.querySelector('.group-report'); return element?.textContent === 'group-view-proof:group-loader-proof' && getComputedStyle(element).color === 'rgb(17, 83, 149)'; })()`,
+        );
+        expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+        expect(await chrome.evaluate("globalThis.__forgeGroupLoaderCalled")).toBe(1);
+        expect(requests).toContain(entry.url);
+        expect(requests).toContain(style.url);
+        if (boundary) {
+          await chrome.click('a[href="/"]');
+          await waitFor("location.pathname === '/' && !document.querySelector('.group-report')");
+          await chrome.click('a[href^="/reports?"]');
+          await waitFor(`(() => {
+          const element = document.querySelector('.group-report');
+          return element?.textContent === 'group-pending-proof' &&
+            getComputedStyle(element).color === 'rgb(17, 83, 149)' &&
+            typeof globalThis.__releaseGroupLoader === 'function';
+        })()`);
+          await chrome.evaluate("globalThis.__releaseGroupLoader()");
+          await waitFor(
+            "document.querySelector('.group-report')?.textContent === 'group-error-proof'",
+          );
+          expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+          expect(await chrome.evaluate("globalThis.__forgeGroupLoaderCalled")).toBe(2);
+          expect(requests).toContain(boundary.url);
+          expect(
+            await chrome.evaluate(
+              `getComputedStyle(document.querySelector('.group-report')).color`,
+            ),
+          ).toBe("rgb(17, 83, 149)");
+          expect(
+            await chrome.evaluate(`document.querySelectorAll('link[href="${style.url}"]').length`),
+          ).toBe(1);
+
+          await using reverseChrome = new Bun.WebView({
+            backend: { type: "chrome", url: false },
+          });
+          await reverseChrome.navigate(origin);
+          const waitForReverse = (condition: string) =>
+            reverseChrome.evaluate(`new Promise((resolve, reject) => {
+              const deadline = performance.now() + 5000;
+              function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle')); requestAnimationFrame(check); }
+              check();
+            })`);
+          await waitForReverse("document.body.dataset.ready === 'true'");
+          const reverseTimeOrigin = await reverseChrome.evaluate("performance.timeOrigin");
+          await reverseChrome.click('a[href^="/reports?"]');
+          await waitForReverse(`(() => {
+            const element = document.querySelector('.group-report');
+            return element?.textContent === 'group-pending-proof' &&
+              getComputedStyle(element).color === 'rgb(17, 83, 149)' &&
+              typeof globalThis.__releaseGroupLoader === 'function';
+          })()`);
+          await reverseChrome.evaluate("globalThis.__releaseGroupLoader()");
+          await waitForReverse(
+            "document.querySelector('.group-report')?.textContent === 'group-error-proof'",
+          );
+          await reverseChrome.click('a:not([href*="?"])[href^="/reports"]');
+          await waitForReverse(`(() => {
+            const element = document.querySelector('.group-report');
+            return element?.textContent === 'group-view-proof:group-loader-proof' &&
+              getComputedStyle(element).color === 'rgb(17, 83, 149)';
+          })()`);
+          expect(await reverseChrome.evaluate("performance.timeOrigin")).toBe(reverseTimeOrigin);
+          expect(
+            await reverseChrome.evaluate(
+              `document.querySelectorAll('link[href="${style.url}"]').length`,
+            ),
+          ).toBe(1);
+        }
+      } finally {
+        server.stop(true);
+      }
+      if (boundary) {
+        const rebuild = async (outdir: string) => {
+          const { serverEntry } = await buildTanStackStart({
+            root,
+            outdir,
+            autoSplitRouteComponents: true,
+          });
+          const { default: handler } = await import(pathToFileURL(serverEntry).href);
+          const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+          try {
+            const response = await fetch(`http://localhost:${server.port}/reports`);
+            expect(response.status).toBe(200);
+            return await response.text();
+          } finally {
+            server.stop(true);
+          }
+        };
+        const rebuilt = await rebuild("rebuilt");
+        for (const asset of [entry, boundary, style]) expect(rebuilt).toContain(asset.url);
+
+        const routeFile = join(root, "src/routes/reports.tsx");
+        const split = importedRouteComponent(root, { local: true })(
+          routeFile,
+          "/reports",
+          await Bun.file(routeFile).text(),
+        );
+        await Bun.write(
+          split!.groups[1]!.target,
+          "throw new Error('colliding target was loaded');",
+        );
+        const eager = await rebuild("collision");
+        expect(eager).toContain("group-view-proof:");
+        expect(eager).toContain("group-loader-proof");
+        expect(eager).not.toContain(entry.url);
+        expect(eager).not.toContain(boundary.url);
+      }
     } finally {
-      server.stop(true);
+      delete (globalThis as Record<string, unknown>).__forgeGroupLoaderCalled;
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    delete (globalThis as Record<string, unknown>).__forgeGroupLoaderCalled;
-    await rm(root, { recursive: true, force: true });
-  }
-}, 60000);
+  },
+  60000,
+);
 
 test("renders a deferred imported component in SSR and Chrome without a Start build", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-pure-runtime-"));
@@ -576,7 +2439,9 @@ import View from "./view";
     const { createElement }: { createElement(component: unknown): unknown } = require("react");
     const {
       renderToString,
-    }: { renderToString(element: unknown): string } = require("react-dom/server");
+    }: {
+      renderToString(element: unknown): string;
+    } = require("react-dom/server");
     expect(renderToString(createElement(route.Route.options.component))).toContain(
       "lazy-import-runtime-proof",
     );
@@ -627,7 +2492,9 @@ createRoot(document.getElementById("root")).render(createElement(RouterProvider,
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({
+        backend: { type: "chrome", url: false },
+      });
       await chrome.navigate(`http://localhost:${server.port}`);
       await chrome.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector('a[href="/reports"]')) return resolve(true); if (performance.now() > deadline) return reject(new Error('Link did not render')); requestAnimationFrame(check); } check(); })`,
@@ -674,7 +2541,9 @@ export default function View() { return createElement("h1", { className: "eager-
     const source = `import { createFileRoute } from "@tanstack/react-router";
 import View from "./view";
 export const Route = createFileRoute("/")({ component: View });`;
-    const transformed = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+    const transformed = importedRouteComponent(import.meta.dir, {
+      local: true,
+    })(file, "/", source);
     expect(transformed?.virtualContents).toBeDefined();
     await Bun.write(file, transformed!.contents);
     await Bun.write(transformed!.target, transformed!.virtualContents!);
@@ -683,7 +2552,9 @@ export const Route = createFileRoute("/")({ component: View });`;
     const { createElement }: { createElement(component: unknown): unknown } = require("react");
     const {
       renderToString,
-    }: { renderToString(element: unknown): string } = require("react-dom/server");
+    }: {
+      renderToString(element: unknown): string;
+    } = require("react-dom/server");
     expect((globalThis as Record<string, unknown>).__forgeAutoRuntimeEffect).toBe(1);
     await route.Route.options.component.preload();
     expect(renderToString(createElement(route.Route.options.component))).toContain(
@@ -899,7 +2770,9 @@ export const Route = createFileRoute("/")({ errorComponent: ErrorView });`;
 test("builds and renders grouped route boundaries with route CSS", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-boundaries-build-"));
   try {
-    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await cp(join(import.meta.dir, "src"), join(root, "src"), {
+      recursive: true,
+    });
     await Bun.write(join(root, "package.json"), '{"type":"module"}');
     const rootRoute = join(root, "src/routes/__root.tsx");
     await Bun.write(
@@ -983,7 +2856,9 @@ export const Route = createFileRoute("/cases/$case")({
       expect(error).toContain("boundary-error:");
       expect(missing).toContain("boundary-missing:");
       requests.length = 0;
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({
+        backend: { type: "chrome", url: false },
+      });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>
         chrome.evaluate(`new Promise((resolve, reject) => {
@@ -1130,13 +3005,12 @@ test("leaves a local component eager when its virtual path already exists", asyn
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-collision-"));
   try {
     const file = join(root, "route.tsx");
-    await Bun.write(`${file}.forge-auto-route.tsx`, "export default 'existing';");
     const source = `import { createFileRoute } from "@tanstack/react-router";
 function View() { return null; }
 export const Route = createFileRoute("/")({ component: View });`;
-    expect(
-      importedRouteComponent(import.meta.dir, { local: true })(file, "/", source),
-    ).toBeUndefined();
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    await Bun.write(transform(file, "/", source)!.target, "export default 'existing';");
+    expect(transform(file, "/", source)).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

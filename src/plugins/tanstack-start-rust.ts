@@ -1,4 +1,6 @@
 const abi = "FORGE_START_COMPILER 1";
+const unstablePredicateDiagnostic =
+  "Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks";
 
 export type StartFramework = "react" | "vue" | "solid";
 
@@ -23,7 +25,10 @@ export async function lowerRustStartFunctions(
     ],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
-  if (code !== 0) throw new Error(`Forge Rust compiler could not lower ${file} (exit ${code})`);
+  if (code !== 0)
+    throw new Error(
+      `Forge Rust compiler could not lower ${file} (exit ${code})${code === 5 ? `: ${unstablePredicateDiagnostic}` : ""}`,
+    );
 
   const bytes = Buffer.from(output);
   const invalid = () => new Error(`Invalid Forge Rust lowering frame for ${file}`);
@@ -208,7 +213,7 @@ export async function lowerRustStartFunction(
   );
   if (code !== 0)
     throw new Error(
-      `Forge Rust compiler could not lower ${file}; expected an isolated server function module (exit ${code})`,
+      `Forge Rust compiler could not lower ${file}; expected an isolated server function module (exit ${code})${code === 5 ? `: ${unstablePredicateDiagnostic}` : ""}`,
     );
   const header = /^FORGE_START_LOWER 1\n(\d+) (\d+) (\d+) (\d+)\n/.exec(output);
   if (!header) throw new Error(`Invalid Forge Rust lowering output for ${file}`);
