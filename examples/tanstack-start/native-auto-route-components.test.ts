@@ -201,11 +201,11 @@ function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []
       `import { createFileRoute } from "@tanstack/react-router";
     import "../report-view.css";
     const label = "local-closure-proof", getLabel = () => label;
-const shared = { count: 0 };
-shared.count++;
+let shared = { count: 0 };
+shared = { count: shared.count + 1 };
 function identity() { return shared; }
     function View() { return <h1 className="local-report">{getLabel()}:{identity() === shared ? shared.count : "wrong"}:{Route.useLoaderData()}</h1>; }
-export const Route = createFileRoute("/reports")({ loader: () => shared.count, component: View });`,
+export const Route = createFileRoute("/reports")({ loader: () => (shared = { count: shared.count }, shared.count), component: View });`,
     );
     await Bun.write(
       join(root, "src/routes/fallback.tsx"),
@@ -808,6 +808,29 @@ export const Route = createFileRoute("/")({ component: View });`;
       const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
       expect(result).toBeUndefined();
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("avoids collisions with existing shared export names", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-export-collision-"));
+  try {
+    const file = join(root, "route.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+let value = 0;
+export { value as _forgeShared_value };
+function View() { return value; }
+export const Route = createFileRoute("/")({ loader: () => ++value, component: View });`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+    expect(result).toBeDefined();
+    await Bun.write(file, result!.contents);
+    await Bun.write(result!.target, result!.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const entry = await import(pathToFileURL(result!.target).href);
+    expect(route.Route.options.loader()).toBe(1);
+    expect(route._forgeShared_value).toBe(1);
+    expect(entry.component()).toBe(1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -3221,6 +3244,39 @@ export const Route = createFileRoute("/")({ loader: () => shared, component: Vie
     expect(component.default()).toBe(value);
     await route.Route.options.component.preload();
     expect(value.count).toBe(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("shares a mutable eager binding with a lazy local component", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-live-binding-"));
+  try {
+    const file = join(root, "route.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+let shared = { count: 0 };
+function View() { return shared; }
+export const Route = createFileRoute("/")({ loader: () => shared = { count: shared.count + 1 }, component: View });`;
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    const result = transform(file, "/", source);
+    expect(result).toBeDefined();
+    await Bun.write(file, result!.contents);
+    await Bun.write(result!.target, result!.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const view = await import(pathToFileURL(result!.target).href);
+    const first = route.Route.options.loader();
+    await route.Route.options.component.preload();
+    expect(view.component()).toBe(first);
+    const second = route.Route.options.loader();
+    expect(view.component()).toBe(second);
+    expect(second.count).toBe(2);
+    expect(
+      transform(
+        join(root, "unsafe.tsx"),
+        "/",
+        source.replace("return shared;", "return shared = { count: 4 };"),
+      ),
+    ).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

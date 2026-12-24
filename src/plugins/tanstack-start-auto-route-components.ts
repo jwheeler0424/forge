@@ -522,6 +522,13 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               const shared: string[] = [];
               for (const [name, candidate] of bindings) {
                 if (
+                  !candidates.has(name) &&
+                  candidate.constantViolations.some((violation) =>
+                    moved.some((container) => inside(violation.node, container)),
+                  )
+                )
+                  return;
+                if (
                   candidates.has(name) ||
                   (candidate.path.parentPath &&
                     deferredImports.has(candidate.path.parentPath.node)) ||
@@ -533,7 +540,6 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                     ))
                 )
                   continue;
-                if (candidate.constantViolations.length) return;
                 shared.push(name);
               }
               const aliases = shared.map((name) => ({

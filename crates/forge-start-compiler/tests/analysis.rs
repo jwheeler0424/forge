@@ -1641,7 +1641,7 @@ fn rejects_eager_dynamic_aliases_in_short_circuited_predicates() {
 }
 
 #[test]
-fn rejects_dynamic_predicate_aliases_shared_by_action_providers() {
+fn shares_dynamic_predicate_aliases_only_for_matching_client_middleware_graphs() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
@@ -1672,10 +1672,7 @@ fn rejects_dynamic_predicate_aliases_shared_by_action_providers() {
                 lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts"),
                 Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
             );
-            assert_eq!(
-                lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts"),
-                Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
-            );
+            assert!(lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts").is_ok());
             continue;
         }
         assert!(lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts").is_ok());
@@ -1725,7 +1722,34 @@ fn rejects_shared_dynamic_predicates_in_distinct_action_guards() {
 }
 
 #[test]
-fn rejects_dynamic_selectors_in_shared_middleware() {
+fn shares_dynamic_middleware_provider_across_actions() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-value' } }));
+        const choice = globalThis.flip && true;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, server] : [server]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    assert_eq!(lowered.providers.len(), 2);
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(!caller.contains("private-"));
+        assert_eq!(caller.matches("globalThis.flip").count(), 1);
+    }
+    let canonical = &lowered.providers[0];
+    assert_eq!(canonical.provider.code.matches("globalThis.flip").count(), 1);
+    assert!(canonical.provider.code.contains("first_createServerFn_handler"));
+    assert!(canonical.provider.code.contains("second_createServerFn_handler"));
+    assert!(lowered.providers[1].provider.code.contains(&format!(
+        "forge-start:provider:{}",
+        canonical.id
+    )));
+}
+
+#[test]
+fn shares_dynamic_selectors_in_matching_middleware_graphs() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
@@ -1741,10 +1765,7 @@ fn rejects_dynamic_selectors_in_shared_middleware() {
         lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts"),
         Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
     );
-    assert_eq!(
-        lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts"),
-        Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
-    );
+    assert!(lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").is_ok());
     let stable = source.replace("globalThis.flip", "true");
     assert!(lower_many_server_functions_for_file(&stable, Syntax::Ts, "action.ts").is_ok());
 }
@@ -1794,10 +1815,7 @@ fn projects_slot_choices_inside_whole_array_choices() {
             "export const second = createServerFn().handler(",
             "export const second = createServerFn().middleware([group]).handler(",
         );
-        assert_eq!(
-            lower_many_server_functions_for_file(&shared, Syntax::Ts, "action.ts"),
-            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
-        );
+        assert!(lower_many_server_functions_for_file(&shared, Syntax::Ts, "action.ts").is_ok());
     }
     for rejected in [
         source.replace("client : server, tail", "client : tail, tail"),

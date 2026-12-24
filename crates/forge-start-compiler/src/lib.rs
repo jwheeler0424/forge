@@ -868,6 +868,35 @@ impl ManyModuleParts<'_, '_> {
         Ok(output)
     }
 
+    fn shares_provider(
+        &self,
+        semantic: &Semantic<'_>,
+    ) -> Result<bool, ServerFunctionLoweringError> {
+        use ServerFunctionLoweringError::UnsupportedModule;
+
+        let shared_dynamic = self.predicates.iter().any(|alias| alias.value.is_none())
+            || self.middleware.iter().any(|binding| {
+                binding
+                    .nested
+                    .as_ref()
+                    .is_some_and(|array| array.unstable_selector)
+            });
+        let shared_declarations = self
+            .exports
+            .first()
+            .map(|(span, _, _)| self.middleware_dependencies(semantic, *span).1)
+            .ok_or(UnsupportedModule)?;
+        Ok(shared_dynamic
+            && shared_declarations.len() == self.middleware.len() + self.predicates.len()
+            && self
+                .imports
+                .iter()
+                .all(|(span, _)| span.start < self.exports[0].0.start)
+            && self.exports.iter().all(|(span, _, _)| {
+                self.middleware_dependencies(semantic, *span).1 == shared_declarations
+            }))
+    }
+
     fn factory_name(&self) -> Option<&str> {
         self.start_import
             .specifiers
@@ -882,6 +911,17 @@ impl ManyModuleParts<'_, '_> {
                 _ => None,
             })
     }
+}
+
+#[derive(Default)]
+struct ManyModuleProgress {
+    used_imports: Vec<bool>,
+    client_bindings: HashSet<SymbolId>,
+    used_declarations: HashSet<u32>,
+    roots: usize,
+    actions: String,
+    providers: Vec<NamedServerProvider>,
+    shared_actions: String,
 }
 
 fn lower_many_with_middleware(
@@ -903,26 +943,26 @@ fn lower_many_with_middleware(
     let factory_import =
         format!("import {{ createServerFn as {factory} }} from \"{start_module}\";");
     let rpc = fresh_module_name(scoping, "__forgeCallerRpc");
-    let mut used_imports = vec![false; parts.imports.len()];
-    let mut client_bindings = HashSet::new();
-    let mut used_declarations = HashSet::new();
-    let mut roots = 0;
-    let mut actions = String::new();
-    let mut providers = Vec::new();
+    let mut progress = ManyModuleProgress {
+        used_imports: vec![false; parts.imports.len()],
+        ..ManyModuleProgress::default()
+    };
+    let share_provider = parts.shares_provider(semantic)?;
+    let rpc_factory = fresh_module_name(scoping, "__forgeSharedServerRpc");
     for (export_span, binding, _) in &parts.exports {
         let id = ids
             .iter()
             .find(|(name, _)| name == binding)
             .map(|(_, id)| *id)
             .ok_or(UnsupportedModule)?;
-        let (selected, declarations) = parts.middleware_dependencies(semantic, *export_span);
-        if parts.duplicates_unstable_declarations(&declarations, &used_declarations) {
-            return Err(UnsupportedModule);
-        }
-        used_declarations.extend(declarations.iter().copied().map(|span| span.start));
-        if declarations.is_empty() && symbol_used_in(semantic, middleware_factory, *export_span) {
-            return Err(UnsupportedModule);
-        }
+        let (selected, declarations) = prepare_many_declarations(
+            parts,
+            semantic,
+            *export_span,
+            &mut progress.used_declarations,
+            share_provider,
+            middleware_factory,
+        )?;
         let replacement = declarations
             .is_empty()
             .then_some((start_span, factory_import.as_str()));
@@ -930,7 +970,7 @@ fn lower_many_with_middleware(
             source,
             *export_span,
             &parts.imports,
-            &mut used_imports,
+            &mut progress.used_imports,
             semantic,
             &declarations,
             replacement,
@@ -943,49 +983,145 @@ fn lower_many_with_middleware(
             module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
         let plan =
             isolated_plan(&program, &isolated_semantic, start_module).ok_or(UnsupportedModule)?;
-        if let Some(client) = &plan.client_middleware {
-            client.validate_predicates()?;
-        }
-        roots += plan.middleware_root_count;
-        if let Some(client) = &plan.client_middleware {
-            client_bindings.extend(selected);
-            for alias in &client.predicates {
-                let name = isolated_semantic.scoping().symbol_name(alias.symbol);
-                client_bindings.insert(
-                    scoping
-                        .get_root_binding(name.into())
-                        .ok_or(UnsupportedModule)?,
-                );
-            }
-        }
+        validate_many_client_middleware(&plan, share_provider)?;
+        progress.roots += plan.middleware_root_count;
+        collect_many_client_bindings(
+            &mut progress.client_bindings,
+            selected,
+            &plan,
+            isolated_semantic.scoping(),
+            scoping,
+        )?;
         emit_many_action(
-            &mut actions,
+            &mut progress.actions,
             &isolated_source,
             &plan,
             factory,
             isolated_semantic.scoping(),
         )?;
-        writeln!(actions, ".handler({rpc}(\"{id}\"));").expect("writing to a string cannot fail");
-        providers.push(NamedServerProvider {
+        writeln!(progress.actions, ".handler({rpc}(\"{id}\"));")
+            .expect("writing to a string cannot fail");
+        let shared = share_provider.then_some((
+            &mut progress.shared_actions,
+            rpc_factory.as_str(),
+            scoping,
+            progress.providers.len(),
+        ));
+        let provider = lower_many_provider(
+            &isolated_source,
+            &plan,
+            syntax,
+            (binding, id, filename, start_module),
+            shared,
+        )?;
+        progress.providers.push(NamedServerProvider {
             binding: (*binding).into(),
             id: id.into(),
-            provider: lower_server_provider_ordered(
-                &isolated_source,
-                syntax,
-                id,
-                filename,
-                true,
-                start_module,
-            )?,
+            provider,
         });
     }
+    finish_many_module(
+        source,
+        parts,
+        scoping,
+        (start_span, start_module, &rpc, &rpc_factory),
+        share_provider,
+        progress,
+    )
+}
+
+fn finish_many_module(
+    source: &str,
+    parts: &ManyModuleParts<'_, '_>,
+    scoping: &Scoping,
+    (start_span, start_module, rpc, rpc_factory): (SourceSpan, &str, &str, &str),
+    share_provider: bool,
+    mut progress: ManyModuleProgress,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    validate_many_module(
+        parts,
+        &progress.used_imports,
+        &progress.used_declarations,
+        &progress.client_bindings,
+        scoping,
+        (progress.roots, share_provider),
+    )?;
+    if share_provider {
+        finalize_shared_providers(
+            source,
+            parts,
+            &mut progress.providers,
+            rpc_factory,
+            start_module,
+            &progress.shared_actions,
+        )?;
+    }
+    let declarations = parts.caller_declarations(source, scoping, &progress.client_bindings)?;
+    assemble_many_module(
+        source,
+        start_span,
+        start_module,
+        rpc,
+        &declarations,
+        &progress.actions,
+        progress.providers,
+    )
+}
+
+fn prepare_many_declarations(
+    parts: &ManyModuleParts<'_, '_>,
+    semantic: &Semantic<'_>,
+    export_span: SourceSpan,
+    used_declarations: &mut HashSet<u32>,
+    share_provider: bool,
+    middleware_factory: SymbolId,
+) -> Result<(HashSet<SymbolId>, Vec<SourceSpan>), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let (selected, declarations) = parts.middleware_dependencies(semantic, export_span);
+    if !share_provider && parts.duplicates_unstable_declarations(&declarations, used_declarations) {
+        return Err(UnsupportedModule);
+    }
+    used_declarations.extend(declarations.iter().copied().map(|span| span.start));
+    if declarations.is_empty() && symbol_used_in(semantic, middleware_factory, export_span) {
+        return Err(UnsupportedModule);
+    }
+    Ok((selected, declarations))
+}
+
+fn validate_many_module(
+    parts: &ManyModuleParts<'_, '_>,
+    used_imports: &[bool],
+    used_declarations: &HashSet<u32>,
+    client_bindings: &HashSet<SymbolId>,
+    scoping: &Scoping,
+    (roots, share_provider): (usize, bool),
+) -> Result<(), ServerFunctionLoweringError> {
     if used_imports.contains(&false)
         || used_declarations.len() != parts.middleware.len() + parts.predicates.len()
         || !parts.middleware_references_are_only_edges(scoping, roots)
+        || (share_provider
+            && parts
+                .predicates
+                .iter()
+                .any(|alias| !client_bindings.contains(&alias.symbol)))
     {
-        return Err(UnsupportedModule);
+        return Err(ServerFunctionLoweringError::UnsupportedModule);
     }
-    let declarations = parts.caller_declarations(source, scoping, &client_bindings)?;
+    Ok(())
+}
+
+fn assemble_many_module(
+    source: &str,
+    start_span: SourceSpan,
+    start_module: &str,
+    rpc: &str,
+    declarations: &str,
+    actions: &str,
+    providers: Vec<NamedServerProvider>,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
     let start_import = source_slice(source, start_span).ok_or(UnsupportedModule)?;
     let caller = |path, import| {
         format!(
@@ -997,6 +1133,117 @@ fn lower_many_with_middleware(
         ssr: caller("ssr-rpc", "createSsrRpc"),
         providers,
     })
+}
+
+fn validate_many_client_middleware(
+    plan: &IsolatedPlan,
+    share_provider: bool,
+) -> Result<(), ServerFunctionLoweringError> {
+    if let Some(client) = &plan.client_middleware {
+        if share_provider {
+            if client.roots.is_runtime() {
+                return Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate);
+            }
+        } else {
+            client.validate_predicates()?;
+        }
+    } else if share_provider {
+        return Err(ServerFunctionLoweringError::UnsupportedModule);
+    }
+    Ok(())
+}
+
+fn collect_many_client_bindings(
+    client_bindings: &mut HashSet<SymbolId>,
+    selected: HashSet<SymbolId>,
+    plan: &IsolatedPlan,
+    isolated_scoping: &Scoping,
+    scoping: &Scoping,
+) -> Result<(), ServerFunctionLoweringError> {
+    if let Some(client) = &plan.client_middleware {
+        client_bindings.extend(selected);
+        for alias in &client.predicates {
+            let name = isolated_scoping.symbol_name(alias.symbol);
+            client_bindings.insert(
+                scoping
+                    .get_root_binding(name.into())
+                    .ok_or(ServerFunctionLoweringError::UnsupportedModule)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn emit_shared_provider(
+    shared_actions: &mut String,
+    isolated_source: &str,
+    plan: &IsolatedPlan,
+    (rpc_name, rpc_factory): (&str, &str),
+    (binding, id): (&str, &str),
+    filename: &str,
+) -> Result<ServerProvider, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let handler = plan.function.handler_span;
+    let declaration = plan.declaration_span;
+    let before = isolated_source
+        .get(declaration.start as usize..handler.start as usize)
+        .ok_or(UnsupportedModule)?;
+    let after = isolated_source
+        .get(handler.start as usize..declaration.end as usize)
+        .ok_or(UnsupportedModule)?;
+    writeln!(shared_actions, "const {rpc_name} = {rpc_factory}({{ id: \"{id}\", name: {}, filename: {} }}, (options) => {binding}.__executeServer(options));\n{before}{rpc_name}, {after}\nexport {{ {rpc_name} as {binding}_createServerFn_handler }};", js_string(binding), js_string(filename)).expect("writing to a string cannot fail");
+    Ok(ServerProvider {
+        code: String::new(),
+        export_name: format!("{binding}_createServerFn_handler"),
+    })
+}
+
+fn lower_many_provider(
+    isolated_source: &str,
+    plan: &IsolatedPlan,
+    syntax: Syntax,
+    (binding, id, filename, start_module): (&str, &str, &str, &str),
+    shared: Option<(&mut String, &str, &Scoping, usize)>,
+) -> Result<ServerProvider, ServerFunctionLoweringError> {
+    if let Some((shared_actions, rpc_factory, scoping, index)) = shared {
+        let rpc_name = fresh_module_name(scoping, &format!("__forgeSharedRpc{index}"));
+        emit_shared_provider(
+            shared_actions,
+            isolated_source,
+            plan,
+            (&rpc_name, rpc_factory),
+            (binding, id),
+            filename,
+        )
+    } else {
+        lower_server_provider_ordered(isolated_source, syntax, id, filename, true, start_module)
+    }
+}
+
+fn finalize_shared_providers(
+    source: &str,
+    parts: &ManyModuleParts<'_, '_>,
+    providers: &mut [NamedServerProvider],
+    rpc_factory: &str,
+    start_module: &str,
+    shared_actions: &str,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let first = parts.exports.first().ok_or(UnsupportedModule)?.0.start as usize;
+    let prefix = source.get(..first).ok_or(UnsupportedModule)?;
+    providers[0].provider.code = format!(
+        "{prefix}\nimport {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\n{shared_actions}"
+    );
+    let canonical = providers[0].id.clone();
+    for provider in providers.iter_mut().skip(1) {
+        provider.provider.code = format!(
+            "export {{ {} }} from \"forge-start:provider:{canonical}\";\n",
+            provider.provider.export_name
+        );
+    }
+    Ok(())
 }
 
 fn emit_many_action(

@@ -954,6 +954,61 @@ test("React gives the form encoder indistinguishable stateful and ordinary bound
   ]);
 });
 
+test("Flight decoding cannot selectively encode stateful references or recover File metadata", async () => {
+  const flight = await run(
+    `import { registerServerReference, renderToReadableStream } from "react-server-dom-parcel/server.node";
+    const file = new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
+    const action = registerServerReference(async () => {}, "forge:action", "submit");
+    const stream = renderToReadableStream({ action, initial: { file, alias: file } }, { onError: () => {} });
+    console.log(JSON.stringify(Buffer.from(await new Response(stream).arrayBuffer()).toString("base64")));`,
+    true,
+  );
+  const result = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createFromReadableStream } from "react-server-dom-parcel/client.node";
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const calls = [];
+    const model = await createFromReadableStream(new Response(Buffer.from(${JSON.stringify(flight)}, "base64")).body, {
+      encodeFormAction(id, bound) {
+        calls.push(Promise.resolve(bound).then(args => ({ id, length: args.length, same: args[0] === model.initial })));
+        return { name: "$ACTION_REF_probe", method: "POST", encType: "multipart/form-data", data: new FormData() };
+      },
+    });
+    function Stateful() {
+      const [, submit] = useActionState(model.action, model.initial, "/form");
+      return React.createElement("form", { action: submit });
+    }
+    function Ordinary() {
+      return React.createElement("form", { action: model.action.bind(null, model.initial) });
+    }
+    const html = [];
+    for (const component of [Stateful, Ordinary]) html.push(await new Response(await renderToReadableStream(React.createElement(component))).text());
+    console.log(JSON.stringify({
+      calls: await Promise.all(calls),
+      keys: html.map(value => value.includes('$ACTION_KEY')),
+      file: { blob: model.initial.file instanceof Blob, file: model.initial.file instanceof File,
+        name: model.initial.file.name ?? null, alias: model.initial.file === model.initial.alias,
+        type: model.initial.file.type, contents: await model.initial.file.text() },
+    }));
+  `);
+  expect(result).toEqual({
+    calls: [
+      { id: "forge:action#submit", length: 1, same: true },
+      { id: "forge:action#submit", length: 1, same: true },
+    ],
+    keys: [true, false],
+    file: {
+      blob: true,
+      file: false,
+      name: null,
+      alias: true,
+      type: "text/plain",
+      contents: "data",
+    },
+  });
+});
+
 test("React custom form encoder can render binary state as string-only metadata", async () => {
   const generated = createTanStackFlightModules({ root, boundaries: [] })
     .source("rsc", "forge-start:flight-functions")
