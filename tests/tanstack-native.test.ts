@@ -1223,13 +1223,24 @@ test.skipIf(!hasReactRouter)(
       for (const [, id, piece] of pieces) {
         const component = Reflect.get(router.routesById[id].options, piece);
         const marker = id + ":" + piece;
-        if (typeof component?.preload !== "function") throw new Error("Missing lazy option: " + marker);
-        await component.preload();
+        if (typeof component !== "function") throw new Error("Missing lazy option: " + marker);
+        const preload = Reflect.get(component, "preload");
+        if (typeof preload !== "function") throw new Error("Missing lazy option: " + marker);
+        await Reflect.apply(preload, component, []);
         if (renderToStaticMarkup(createElement(component)) !== marker) {
           throw new Error("Unexpected rendered companion: " + marker);
         }
       }
     `;
+      await Bun.write(
+        join(root, "src/virtual-contract.ts"),
+        `/// <reference path="../../src/virtual-route-tree.d.ts" />
+        import { forgePlugin, forgeRoutes, routeTree } from "virtual:tanstack-route-tree";
+        const plugin: "tanstack-router" = forgePlugin;
+        const routes: string[] = forgeRoutes;
+        const tree: import("@tanstack/react-router").AnyRoute = routeTree;
+        void [plugin, routes, tree];`,
+      );
       const check = () =>
         Bun.spawnSync({
           cmd: [
@@ -1248,6 +1259,7 @@ test.skipIf(!hasReactRouter)(
             "--jsx",
             "react-jsx",
             "src/router.ts",
+            "src/virtual-contract.ts",
           ],
           cwd: root,
           stderr: "pipe",

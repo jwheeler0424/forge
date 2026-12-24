@@ -70,7 +70,7 @@ An example qualifies only when a real app exercises the supported framework vers
 | Production and release     | Build, start or serve the emitted output, assert HTTP and asset behavior, and use packed Forge in an isolated install. Run supported runtime ranges on Linux and Windows before promotion.                               |
 | Regression and performance | Retain a test for each fixed failure. Track representative startup, rebuild and resource budgets; add concurrency, repeated-edit and artifact-isolation cases where applicable.                                          |
 
-Start with Router and Start before promoting the remaining frameworks. The [Router app](../examples/tanstack-router/README.md) has an explicit `bun run test:conformance` command for browser bundle output and real Router memory-history scenarios. Missing dependencies fail the command rather than silently skipping coverage. It is not a browser E2E suite. Start remains a contract fixture until a real app can pass the required gates.
+Start with Router and Start before promoting the remaining frameworks. The [Router app](../examples/tanstack-router/README.md) has an explicit `bun run test:conformance` command for browser bundle output and real Router memory-history scenarios. Missing dependencies fail the command rather than silently skipping coverage. It is not a browser E2E suite. The [Start app](../examples/tanstack-start/README.md) has real build-and-serve coverage, but has not passed every qualification gate.
 
 ### Selected Linux Gates
 
