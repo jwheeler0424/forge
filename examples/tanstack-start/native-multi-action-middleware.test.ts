@@ -318,78 +318,82 @@ test("compares upstream and Forge shared selector initialization", async () => {
   }
 }, 15_000);
 
-test("shares dynamic middleware across provider calls in SSR and the browser", async () => {
-  const root = await mkdtemp(join(import.meta.dir, ".native-shared-provider-"));
-  const names = [
-    "__forgeSharedChoice",
-    "__forgeSharedReads",
-    "__forgeSharedValue",
-    "__forgeSharedEvents",
-  ] as const;
-  const descriptors = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-  const reads: boolean[] = [];
-  const events: string[] = [];
-  let value = true;
-  const setup = `
+test.each([false, true])(
+  "shares dynamic middleware across provider calls in SSR and the browser (cyclic: %s)",
+  async (cyclic) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-provider-"));
+    const names = [
+      "__forgeSharedChoice",
+      "__forgeSharedReads",
+      "__forgeSharedValue",
+      "__forgeSharedEvents",
+    ] as const;
+    const descriptors = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+    const reads: boolean[] = [];
+    const events: string[] = [];
+    let value = true;
+    const setup = `
     globalThis.__forgeSharedReads = [];
     globalThis.__forgeSharedValue = true;
     Object.defineProperty(globalThis, "__forgeSharedChoice", { configurable: true, get() { globalThis.__forgeSharedReads.push(globalThis.__forgeSharedValue); return globalThis.__forgeSharedValue; } });
   `;
-  try {
-    Object.defineProperty(globalThis, names[0], {
-      configurable: true,
-      get() {
-        const selected = reads.length === 0 ? false : value;
-        reads.push(selected);
-        events.push(`selector:${selected}`);
-        return selected;
-      },
-    });
-    Object.defineProperty(globalThis, names[2], {
-      configurable: true,
-      get: () => value,
-      set: (next) => {
-        value = next;
-      },
-    });
-    Object.defineProperty(globalThis, names[3], { configurable: true, value: events });
-    await Bun.write(join(root, "package.json"), '{"type":"module"}');
-    await Bun.write(
-      join(root, "src/router.ts"),
-      `
+    try {
+      Object.defineProperty(globalThis, names[0], {
+        configurable: true,
+        get() {
+          const selected = reads.length === 0 ? false : value;
+          reads.push(selected);
+          events.push(`selector:${selected}`);
+          return selected;
+        },
+      });
+      Object.defineProperty(globalThis, names[2], {
+        configurable: true,
+        get: () => value,
+        set: (next) => {
+          value = next;
+        },
+      });
+      Object.defineProperty(globalThis, names[3], { configurable: true, value: events });
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `
       import { createRouter } from "@tanstack/react-router";
       import { routeTree } from "virtual:tanstack-route-tree";
       export const getRouter = () => createRouter({ routeTree });
     `,
-    );
-    await Bun.write(
-      join(root, "src/routes/__root.tsx"),
-      `
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        `
       import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
       export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: ${JSON.stringify(setup)} }}/></head><body><Outlet/><Scripts/></body></html> });
     `,
-    );
-    await Bun.write(
-      join(root, "src/sentinel.server.ts"),
-      `globalThis.__forgeSharedEvents.push("import"); export const marker = () => "";`,
-    );
-    await Bun.write(
-      join(root, "src/actions.ts"),
-      `
+      );
+      await Bun.write(
+        join(root, "src/sentinel.server.ts"),
+        cyclic
+          ? `import { first } from "./actions"; globalThis.__forgeSharedEvents.push("import"); export const marker = (value) => String(value === first);`
+          : `globalThis.__forgeSharedEvents.push("import"); export const marker = () => "";`,
+      );
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `
       import { createServerFn, createMiddleware } from "@tanstack/react-start";
-      import { marker } from "./sentinel.server";
+      ${cyclic ? 'import { marker } from "./sentinel.server";' : ""}
       const client = createMiddleware({ type: "function" }).client(({ next }) => next());
       const selected = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { selected: "private-selected" } }));
       const alternate = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { selected: "private-alternate" } }));
       const choice = globalThis.__forgeSharedChoice;
       const group = createMiddleware({ type: "function" }).middleware(choice ? [client, selected] : [alternate]);
-      export const first = createServerFn().middleware([group]).handler(({ context }) => { globalThis.__forgeSharedValue = false; return context.selected + marker() + ":first"; });
-      export const second = createServerFn().middleware([group]).handler(({ context }) => context.selected + marker() + ":second");
+      export const first = createServerFn().middleware([group]).handler(({ context }) => { globalThis.__forgeSharedValue = false; return context.selected + ${cyclic ? '":" + marker(first)' : '""'} + ":first"; });
+      export const second = createServerFn().middleware([group]).handler(({ context }) => context.selected + ":second");
     `,
-    );
-    await Bun.write(
-      join(root, "src/routes/index.tsx"),
-      `
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `
       import { useEffect, useState } from "react";
       import { createFileRoute } from "@tanstack/react-router";
       import { first, second } from "../actions";
@@ -401,61 +405,70 @@ test("shares dynamic middleware across provider calls in SSR and the browser", a
         return <><p id="ssr">{data.first}|{data.second}</p><button id="run" onClick={async () => { const one = await first(); globalThis.__forgeSharedValue = false; const two = await second(); setResult(one + "|" + two); }}>Run</button><output>{result}</output></>;
       }
     `,
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
-    const result = await buildTanStackStart({
-      root,
-      outdir: "dist",
-      rustCompiler,
-      serverFunctionModules: ["src/actions.ts"],
-    });
-    for await (const asset of new Bun.Glob("**/*.js").scan({ cwd: join(root, "dist/public") })) {
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain("private-");
-    }
-    expect(reads).toEqual([]);
-    expect(events).toEqual([]);
-    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
-    const response = await handler.fetch(new Request("http://localhost/"));
-    if (response.status !== 200) throw new Error(await response.text());
-    expect(response.status).toBe(200);
-    const html = await response.text();
-    expect(html).toContain("private-selected:first");
-    expect(html).toContain("private-selected:second");
-    expect(reads).toEqual([false, true]);
-    expect(events).toEqual(["selector:false", "import", "selector:true"]);
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
-    try {
-      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
-      await browser.navigate(server.url.href);
-      await browser.evaluate(
-        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
       );
-      expect(await browser.evaluate("globalThis.__forgeSharedReads")).toEqual([true]);
-      await browser.click("#run");
-      await browser.evaluate(
-        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent !== "waiting") return resolve(true); if (performance.now() > deadline) return reject(new Error("Actions did not finish")); requestAnimationFrame(check); } check(); })`,
+      const suffix = process.platform === "win32" ? ".exe" : "";
+      const rustCompiler = join(
+        import.meta.dir,
+        `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
       );
-      expect(await browser.evaluate("document.querySelector('output').textContent")).toBe(
-        "private-selected:first|private-selected:second",
-      );
-      expect(await browser.evaluate("globalThis.__forgeSharedReads")).toEqual([true]);
+      const build = buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      });
+      if (cyclic) {
+        await expect(build).rejects.toThrow("shared dynamic middleware cannot use runtime imports");
+        expect(reads).toEqual([]);
+        expect(events).toEqual([]);
+        return;
+      }
+      const result = await build;
+      for await (const asset of new Bun.Glob("**/*.js").scan({ cwd: join(root, "dist/public") })) {
+        expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain("private-");
+      }
+      expect(reads).toEqual([]);
+      expect(events).toEqual([]);
+      const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+      const response = await handler.fetch(new Request("http://localhost/"));
+      if (response.status !== 200) throw new Error(await response.text());
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("private-selected:first");
+      expect(html).toContain("private-selected:second");
       expect(reads).toEqual([false, true]);
+      expect(events).toEqual(["selector:false", "selector:true"]);
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+      try {
+        await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await browser.navigate(server.url.href);
+        await browser.evaluate(
+          `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
+        );
+        expect(await browser.evaluate("globalThis.__forgeSharedReads")).toEqual([true]);
+        await browser.click("#run");
+        await browser.evaluate(
+          `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent !== "waiting") return resolve(true); if (performance.now() > deadline) return reject(new Error("Actions did not finish")); requestAnimationFrame(check); } check(); })`,
+        );
+        expect(await browser.evaluate("document.querySelector('output').textContent")).toBe(
+          "private-selected:first|private-selected:second",
+        );
+        expect(await browser.evaluate("globalThis.__forgeSharedReads")).toEqual([true]);
+        expect(reads).toEqual([false, true]);
+      } finally {
+        await server.stop(true);
+      }
     } finally {
-      await server.stop(true);
+      names.forEach((name, index) => {
+        const descriptor = descriptors[index];
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      });
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    names.forEach((name, index) => {
-      const descriptor = descriptors[index];
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else Reflect.deleteProperty(globalThis, name);
-    });
-    await rm(root, { recursive: true, force: true });
-  }
-}, 30_000);
+  },
+  30_000,
+);
 
 for (const shared of [false, true]) {
   test(`calls an action named options through ${shared ? "shared dynamic" : "non-shared"} providers in SSR and browser RPC`, async () => {

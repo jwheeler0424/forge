@@ -197,6 +197,8 @@ pub enum ServerFunctionLoweringError {
     UnsupportedModule,
     /// A middleware predicate cannot safely be evaluated in multiple modules.
     UnstableMiddlewarePredicate,
+    /// A shared dynamic provider has an unproven runtime import.
+    SharedDynamicMiddlewareRuntimeImport,
     /// The ID is empty or contains bytes outside `[A-Za-z0-9_-]`.
     InvalidFunctionId,
 }
@@ -210,6 +212,9 @@ impl fmt::Display for ServerFunctionLoweringError {
             }
             Self::UnstableMiddlewarePredicate => formatter.write_str(
                 "Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks",
+            ),
+            Self::SharedDynamicMiddlewareRuntimeImport => formatter.write_str(
+                "shared dynamic middleware cannot use runtime imports until their module graph is proven safe; remove the import or move the decision into middleware callbacks",
             ),
             Self::InvalidFunctionId => {
                 formatter.write_str("Server function ID must match [A-Za-z0-9_-]+")
@@ -431,11 +436,12 @@ pub fn lower_imported_middleware_action(
         .ok_or(UnsupportedModule)?;
     let rpc_factory = fresh_module_name(scoping, "__forgeServerRpc");
     let rpc = fresh_module_name(scoping, "__forgeExtractedRpc");
+    let callback_options = fresh_module_name(scoping, "options");
     let name = js_string(export_name);
     let filename = js_string(filename);
     let provider_export = format!("{export_name}_createServerFn_handler");
     let provider = format!(
-        "{start_import}\n{original_import}\nimport {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\nconst {rpc} = {rpc_factory}({{ id: \"{id}\", name: {name}, filename: {filename} }}, (options) => {export_name}.__executeServer(options));\n{before_handler}{rpc}, {after_handler}\nexport {{ {rpc} as {provider_export} }};\n"
+        "{start_import}\n{original_import}\nimport {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\nconst {rpc} = {rpc_factory}({{ id: \"{id}\", name: {name}, filename: {filename} }}, ({callback_options}) => {export_name}.__executeServer({callback_options}));\n{before_handler}{rpc}, {after_handler}\nexport {{ {rpc} as {provider_export} }};\n"
     );
     Ok(ServerFunctionModule {
         browser: caller(
@@ -948,6 +954,9 @@ fn lower_many_with_middleware(
         ..ManyModuleProgress::default()
     };
     let share_provider = parts.shares_provider(semantic)?;
+    if share_provider && parts.imports.iter().any(|(_, symbol)| symbol.is_some()) {
+        return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
+    }
     let rpc_factory = fresh_module_name(scoping, "__forgeSharedServerRpc");
     for (export_span, binding, _) in &parts.exports {
         let id = ids
@@ -1181,6 +1190,7 @@ fn emit_shared_provider(
     (rpc_name, rpc_factory): (&str, &str),
     (binding, id): (&str, &str),
     filename: &str,
+    scoping: &Scoping,
 ) -> Result<ServerProvider, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
@@ -1192,7 +1202,8 @@ fn emit_shared_provider(
     let after = isolated_source
         .get(handler.start as usize..declaration.end as usize)
         .ok_or(UnsupportedModule)?;
-    writeln!(shared_actions, "const {rpc_name} = {rpc_factory}({{ id: \"{id}\", name: {}, filename: {} }}, (options) => {binding}.__executeServer(options));\n{before}{rpc_name}, {after}\nexport {{ {rpc_name} as {binding}_createServerFn_handler }};", js_string(binding), js_string(filename)).expect("writing to a string cannot fail");
+    let callback_options = fresh_module_name(scoping, "options");
+    writeln!(shared_actions, "const {rpc_name} = {rpc_factory}({{ id: \"{id}\", name: {}, filename: {} }}, ({callback_options}) => {binding}.__executeServer({callback_options}));\n{before}{rpc_name}, {after}\nexport {{ {rpc_name} as {binding}_createServerFn_handler }};", js_string(binding), js_string(filename)).expect("writing to a string cannot fail");
     Ok(ServerProvider {
         code: String::new(),
         export_name: format!("{binding}_createServerFn_handler"),
@@ -1215,6 +1226,7 @@ fn lower_many_provider(
             (&rpc_name, rpc_factory),
             (binding, id),
             filename,
+            scoping,
         )
     } else {
         lower_server_provider_ordered(isolated_source, syntax, id, filename, true, start_module)
@@ -1542,6 +1554,7 @@ fn lower_server_provider_ordered(
     let export_name = format!("{function_name}_createServerFn_handler");
     let rpc_factory = fresh_module_name(scoping, "__forgeServerRpc");
     let rpc = fresh_module_name(scoping, "__forgeExtractedRpc");
+    let callback_options = fresh_module_name(scoping, "options");
     let name = js_string(&function_name);
     let filename = js_string(filename);
     let code = format!(
@@ -1549,7 +1562,7 @@ fn lower_server_provider_ordered(
          import {{ createServerRpc as {rpc_factory} }} from \"{start_module}/server-rpc\";\n\
          {private_declarations}\
          const {rpc} = {rpc_factory}({{ id: \"{function_id}\", name: {name}, filename: {filename} }}, \
-         (options) => {function_name}.__executeServer(options));\n\
+         ({callback_options}) => {function_name}.__executeServer({callback_options}));\n\
          {before_handler}{rpc}, {after_handler}\n\
          export {{ {rpc} as {export_name} }};\n"
     );

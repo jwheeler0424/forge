@@ -23,6 +23,7 @@ interface Node {
   computed?: boolean;
   shorthand?: boolean;
   imported?: Node;
+  exported?: Node;
   local?: Node;
   source?: Node;
   specifiers?: Node[];
@@ -408,6 +409,128 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
               const moved = [...new Set(candidates.values())];
               if (moved.some(containsMetaProperty)) return;
               if (
+                views.some(
+                  ({ binding, name }) =>
+                    name !== "loader" &&
+                    binding.referencePaths.some((reference) =>
+                      moved.some((container) => inside(reference.node, container)),
+                    ),
+                )
+              )
+                return;
+              const visited = new Set<string>();
+              const independent = (dependency: string, importer: string): boolean => {
+                if (!dependency.startsWith("./") && !dependency.startsWith("../")) return false;
+                if (/\.(?:css|json)$/.test(dependency)) return true;
+                const base = resolve(dirname(importer), dependency);
+                const paths = [
+                  base,
+                  ...[".ts", ".tsx", ".js", ".jsx"].map((suffix) => base + suffix),
+                  ...["index.ts", "index.tsx", "index.js", "index.jsx"].map((name) =>
+                    resolve(base, name),
+                  ),
+                ];
+                if (paths.includes(resolve(file))) return false;
+                const existing = paths.filter((path) => lstatSync(path, { throwIfNoEntry: false }));
+                if (existing.length !== 1 || !lstatSync(existing[0]!).isFile()) return false;
+                const path = existing[0]!;
+                if (!/\.[jt]sx?$/.test(path)) return false;
+                if (visited.has(path)) return true;
+                visited.add(path);
+                const ast = parse(readFileSync(path, "utf8"), {
+                  sourceType: "module",
+                  plugins: [
+                    ...(/\.tsx?$/.test(path) ? ["typescript"] : []),
+                    ...(/\.[jt]sx$/.test(path) ? ["jsx"] : []),
+                  ],
+                });
+                let safe = true;
+                traverse(ast, {
+                  TSImportEqualsDeclaration() {
+                    safe = false;
+                  },
+                  ImportDeclaration({ node }) {
+                    if (
+                      typeof node.source?.value !== "string" ||
+                      !independent(node.source.value, path)
+                    )
+                      safe = false;
+                  },
+                  ExportNamedDeclaration({ node }) {
+                    if (
+                      typeof node.source?.value === "string" &&
+                      !independent(node.source.value, path)
+                    )
+                      safe = false;
+                  },
+                  ExportAllDeclaration({ node }) {
+                    if (
+                      typeof node.source?.value !== "string" ||
+                      !independent(node.source.value, path)
+                    )
+                      safe = false;
+                  },
+                  CallExpression({ node }) {
+                    if (
+                      node.callee?.type === "Import" ||
+                      (node.callee?.type === "Identifier" &&
+                        ["require", "eval"].includes(node.callee.name ?? ""))
+                    )
+                      safe = false;
+                  },
+                  ImportExpression() {
+                    safe = false;
+                  },
+                  ReferencedIdentifier(path) {
+                    const name = path.node.name;
+                    if (
+                      name &&
+                      !["undefined", "NaN", "Infinity"].includes(name) &&
+                      !path.scope.getBinding(name)
+                    )
+                      safe = false;
+                  },
+                });
+                return safe;
+              };
+              const dependencies = new Set(
+                bindings
+                  .filter(([, binding]) =>
+                    binding.referencePaths.some((reference) =>
+                      moved.some((container) => inside(reference.node, container)),
+                    ),
+                  )
+                  .map(([name]) => name),
+              );
+              for (const name of dependencies) {
+                if (name === "Route") continue;
+                const binding = program.bindings[name]!;
+                const declaration = binding.path.parentPath?.node;
+                if (declaration?.type === "ImportDeclaration") {
+                  const specifier = declaration.source?.value;
+                  if (
+                    typeof specifier !== "string" ||
+                    (specifier !== "react" &&
+                      (specifier === routerPackage
+                        ? binding.path.node.imported?.name !== "Outlet"
+                        : !independent(specifier, file)))
+                  )
+                    return;
+                  continue;
+                }
+                binding.path.traverse({
+                  ReferencedIdentifier(path) {
+                    const identifier = path.node.name;
+                    if (
+                      identifier &&
+                      program.bindings[identifier] &&
+                      path.scope.getBinding(identifier) === program.bindings[identifier]
+                    )
+                      dependencies.add(identifier);
+                  },
+                });
+              }
+              if (
                 program.path.node.body?.some(
                   (node) =>
                     node.type === "ImportDeclaration" &&
@@ -542,12 +665,24 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   continue;
                 shared.push(name);
               }
-              const aliases = shared.map((name) => ({
-                name,
-                alias: scope.generateUid(
-                  `forgeShared_${targetIndex ? `${targetIndex}_` : ""}${name}`,
+              const exportedNames = new Set(
+                program.path.node.body?.flatMap((node) =>
+                  node.type === "ExportNamedDeclaration"
+                    ? (node.specifiers ?? []).map((specifier) =>
+                        String(specifier.exported?.name ?? specifier.exported?.value),
+                      )
+                    : [],
                 ),
-              }));
+              );
+              const aliases = shared.map((name) => {
+                let alias: string;
+                do {
+                  alias = scope.generateUid(
+                    `forgeShared_${targetIndex ? `${targetIndex}_` : ""}${name}`,
+                  );
+                } while (exportedNames.has(alias));
+                return { name, alias };
+              });
               const target = resolve(
                 dirname(file),
                 `.${basename(file)}.forge-auto-route${targetIndex ? `-${targetIndex}` : ""}${extname(file)}`,

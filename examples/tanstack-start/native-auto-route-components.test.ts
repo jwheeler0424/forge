@@ -302,7 +302,7 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
       expect(effectAsset).toBeDefined();
       expect(effectStyleAsset).toBeDefined();
       for (const asset of [effectAsset, effectStyleAsset]) {
-        expect(home).not.toContain(asset.url);
+        expect(home).toContain(asset.url);
         expect(effects).toContain(asset.url);
       }
       for (const asset of [viewAsset, styleAsset]) {
@@ -325,8 +325,8 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
       expect(await chrome.evaluate("globalThis.__forgeMultiBindingEffect")).toBe(1);
       expect(requests).not.toContain(viewAsset.url);
       expect(requests).not.toContain(styleAsset.url);
-      expect(requests).not.toContain(effectAsset.url);
-      expect(requests).not.toContain(effectStyleAsset.url);
+      expect(requests).toContain(effectAsset.url);
+      expect(requests).toContain(effectStyleAsset.url);
       const currentColor = await chrome.evaluate(
         "getComputedStyle(document.querySelector('#current-style')).color",
       );
@@ -820,6 +820,7 @@ test("avoids collisions with existing shared export names", async () => {
     const source = `import { createFileRoute } from "@tanstack/react-router";
 let value = 0;
 export { value as _forgeShared_value };
+export { value as _forgeShared_value2 };
 function View() { return value; }
 export const Route = createFileRoute("/")({ loader: () => ++value, component: View });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
@@ -830,6 +831,7 @@ export const Route = createFileRoute("/")({ loader: () => ++value, component: Vi
     const entry = await import(pathToFileURL(result!.target).href);
     expect(route.Route.options.loader()).toBe(1);
     expect(route._forgeShared_value).toBe(1);
+    expect(route._forgeShared_value2).toBe(1);
     expect(entry.component()).toBe(1);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -2801,6 +2803,223 @@ export const Route = createFileRoute("/")({ component: View });`;
   }
 });
 
+test("keeps route-observing dependencies eager while splitting independent imports", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-dependency-identity-"));
+  try {
+    const file = join(root, "route.tsx");
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { getLabel } from "./helper";
+function View() { return getLabel(); }
+export const Route = createFileRoute("/")({ component: View });`;
+    await Bun.write(join(root, "helper.ts"), 'export { getLabel } from "./inner";');
+    await Bun.write(join(root, "inner.ts"), 'export function getLabel() { return "safe"; }');
+    expect(transform(file, "/", source)).toBeDefined();
+    await Bun.write(
+      join(root, "inner.ts"),
+      'const globalThis = { value: "safe" }; export function getLabel() { return globalThis.value; }',
+    );
+    expect(transform(file, "/", source)).toBeDefined();
+    await Bun.write(
+      join(root, "inner.ts"),
+      'const value = { globalThis: "safe" }; export function getLabel() { return value.globalThis; }',
+    );
+    expect(transform(file, "/", source)).toBeDefined();
+    await Bun.write(
+      join(root, "inner.ts"),
+      "export function getLabel() { return [undefined, NaN, Infinity]; }",
+    );
+    expect(transform(file, "/", source)).toBeDefined();
+    for (const name of [
+      "globalThis",
+      "window",
+      "document",
+      "self",
+      "global",
+      "top",
+      "parent",
+      "frames",
+      "router",
+      "applicationGlobal",
+    ]) {
+      await Bun.write(
+        join(root, "inner.ts"),
+        `export default ${name}; export function getLabel() { return "safe"; }`,
+      );
+      expect(transform(file, "/", source)).toBeUndefined();
+      await Bun.write(
+        join(root, "inner.ts"),
+        `${name}; export function getLabel() { return "safe"; }`,
+      );
+      expect(transform(file, "/", source)).toBeUndefined();
+    }
+    await Bun.write(
+      join(root, "inner.ts"),
+      'namespace Values { export const value = "safe"; } import value = Values.value; export function getLabel() { return value; }',
+    );
+    expect(transform(file, "/", source)).toBeUndefined();
+    await Bun.write(
+      join(root, "inner.ts"),
+      'import { Route } from "./route"; export function getLabel() { return Route.options.component.name; }',
+    );
+    expect(transform(file, "/", source)).toBeUndefined();
+    await Bun.write(join(root, "helper.ts"), 'export { getLabel } from "./missing";');
+    expect(transform(file, "/", source)).toBeUndefined();
+    await Bun.write(
+      join(root, "helper.ts"),
+      'export function getLabel() { return globalThis.router.routesById["/"].options.component.name; }',
+    );
+    expect(transform(file, "/", source)).toBeUndefined();
+    const routerSource = `import { createFileRoute, useRouter } from "@tanstack/react-router";
+function View() { return useRouter().routesById["/"].options.component.name; }
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(transform(file, "/", routerSource)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const indirectIdentityCases = [
+  [
+    "TypeScript import equals",
+    'import route = require("./routes/reports"); export function componentName() { return route.Route.options.component.name; }',
+    'import { componentName } from "../identity";',
+    "componentName()",
+  ],
+  [
+    "exported global alias",
+    "export default globalThis;",
+    'import env from "../identity";',
+    'env.router.routesById["/reports"].options.component.name',
+  ],
+] as const;
+
+test.each(indirectIdentityCases)(
+  "keeps %s dependency eager in the transform",
+  async (_, helper, imported, expression) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-auto-indirect-transform-"));
+    try {
+      const file = join(root, "routes/reports.tsx");
+      await Bun.write(join(root, "identity.ts"), helper);
+      const source = `import { createFileRoute } from "@tanstack/react-router";
+${imported}
+function View() { return ${expression}; }
+export const Route = createFileRoute("/reports")({ component: View });`;
+      expect(
+        importedRouteComponent(import.meta.dir, { local: true })(file, "/reports", source),
+      ).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each(indirectIdentityCases)(
+  "preserves %s dependency identity in SSR and Chrome hydration",
+  async (_, helper, imported, expression) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-auto-indirect-runtime-"));
+    const previousRouter = Object.getOwnPropertyDescriptor(globalThis, "router");
+    try {
+      await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      await Bun.write(join(root, "src/identity.ts"), helper);
+      await Bun.write(
+        join(root, "src/router.tsx"),
+        `import { createRouter } from "@tanstack/react-router";
+import { routeTree } from "virtual:tanstack-route-tree";
+export function getRouter() { return globalThis.router = createRouter({ routeTree }); }`,
+      );
+      await Bun.write(
+        join(root, "src/routes/reports.tsx"),
+        `import { useEffect } from "react";
+import { createFileRoute } from "@tanstack/react-router";
+${imported}
+function View() { useEffect(() => { document.body.dataset.indirectHydrated = 'true'; }, []); return <h1 id="indirect-identity">{String(${expression})}</h1>; }
+export const Route = createFileRoute("/reports")({ component: View });`,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        autoSplitRouteComponents: true,
+      });
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+      try {
+        const url = `http://localhost:${server.port}/reports`;
+        const html = await (await fetch(url)).text();
+        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await chrome.navigate(url);
+        const identity = await chrome.evaluate(`new Promise((resolve, reject) => {
+          const deadline = performance.now() + 5000;
+          function check() {
+            if (document.body.dataset.indirectHydrated === 'true') return resolve(document.querySelector('#indirect-identity')?.textContent);
+            if (performance.now() > deadline) return reject(new Error('Hydration did not settle: ' + document.body.innerHTML));
+            requestAnimationFrame(check);
+          }
+          check();
+        })`);
+        expect(html).toContain('<h1 id="indirect-identity">View</h1>');
+        expect(identity).toBe("View");
+      } finally {
+        server.stop(true);
+      }
+    } finally {
+      if (previousRouter) Object.defineProperty(globalThis, "router", previousRouter);
+      else delete (globalThis as Record<string, unknown>).router;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60000,
+);
+
+test("preserves imported helper component identity through SSR and Chrome hydration", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-helper-identity-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(
+      join(root, "src/identity.ts"),
+      'import { Route } from "./routes/reports"; export function sameComponent(view) { return Route.options.component === view; }',
+    );
+    await Bun.write(
+      join(root, "src/routes/reports.tsx"),
+      `import { useEffect } from "react";
+    import { createFileRoute } from "@tanstack/react-router";
+import { sameComponent } from "../identity";
+    function View() { useEffect(() => { document.body.dataset.identityHydrated = 'true'; }, []); return <h1 id="helper-identity">{String(sameComponent(View))}</h1>; }
+export const Route = createFileRoute("/reports")({ component: View });`,
+    );
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      autoSplitRouteComponents: true,
+    });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+    try {
+      const url = `http://localhost:${server.port}/reports`;
+      const html = await (await fetch(url)).text();
+      expect(html).toContain('<h1 id="helper-identity">true</h1>');
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(url);
+      const identity = await chrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() {
+          if (document.body.dataset.identityHydrated === 'true') return resolve(document.querySelector('#helper-identity')?.textContent);
+          if (performance.now() > deadline) return reject(new Error('Hydration did not settle: ' + document.body.innerHTML));
+          requestAnimationFrame(check);
+        }
+        check();
+      })`);
+      expect(identity).toBe("true");
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
 test("still splits route components using loader hooks", () => {
   const file = join(import.meta.dir, "src/routes/index.tsx");
   const transform = importedRouteComponent(import.meta.dir, { local: true });
@@ -3191,35 +3410,41 @@ export const Route = createFileRoute("/cases/$case")({
   }
 }, 60000);
 
-test("shares imported dependencies with local route closures through the eager module", () => {
-  const file = join(import.meta.dir, "src/routes/index.tsx");
-  const transform = importedRouteComponent(import.meta.dir, { local: true });
-  for (const [declaration, expression] of [
-    ['import value from "../effect";', "value"],
-    ['import { value } from "../effect";', "value"],
-    ['import * as effect from "../effect";', "effect.value"],
-  ] as const) {
-    const source = `import { createFileRoute } from "@tanstack/react-router";
+test("shares imported dependencies with local route closures through the eager module", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-shared-import-"));
+  try {
+    await Bun.write(join(root, "effect.ts"), 'export const value = "safe"; export default value;');
+    const file = join(root, "routes/index.tsx");
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    for (const [declaration, expression] of [
+      ['import value from "../effect";', "value"],
+      ['import { value } from "../effect";', "value"],
+      ['import * as effect from "../effect";', "effect.value"],
+    ] as const) {
+      const source = `import { createFileRoute } from "@tanstack/react-router";
 ${declaration}
 function helper() { return ${expression}; }
 function View() { return helper(); }
 export const Route = createFileRoute("/")({ loader: () => "eager", component: View });`;
-    const result = transform(file, "/", source, ["/view.css"]);
-    expect(result).toBeDefined();
-    expect(result!.contents).toContain(declaration);
-    expect(result!.contents).toMatch(/export \{ .* as _forgeShared_/);
-    expect(result!.virtualContents).toContain('from "./index.tsx"');
-    expect(result!.virtualContents).not.toContain(declaration);
-  }
-  for (const declaration of [
-    'import type { Value } from "../effect";',
-    'import { type Value } from "../effect";',
-  ]) {
-    const source = `import { createFileRoute } from "@tanstack/react-router";
+      const result = transform(file, "/", source, ["/view.css"]);
+      expect(result).toBeDefined();
+      expect(result!.contents).toContain(declaration);
+      expect(result!.contents).toMatch(/export \{ .* as _forgeShared_/);
+      expect(result!.virtualContents).toContain('from "./index.tsx"');
+      expect(result!.virtualContents).not.toContain(declaration);
+    }
+    for (const declaration of [
+      'import type { Value } from "../effect";',
+      'import { type Value } from "../effect";',
+    ]) {
+      const source = `import { createFileRoute } from "@tanstack/react-router";
 ${declaration}
 function View(value: Value) { return value; }
 export const Route = createFileRoute("/")({ component: View });`;
-    expect(transform(file, "/", source)).toBeUndefined();
+      expect(transform(file, "/", source)).toBeUndefined();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

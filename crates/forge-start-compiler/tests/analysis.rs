@@ -1749,6 +1749,41 @@ fn shares_dynamic_middleware_provider_across_actions() {
 }
 
 #[test]
+fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_modules() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 1);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let runtime = source
+        .replace("const client =", "import { value } from './benign';\nconst client =")
+        .replace("handler(() => 1)", "handler(() => value)");
+    let error = lower_many_server_functions_for_file(&runtime, Syntax::Ts, "action.ts")
+        .expect_err("shared provider with runtime import must be rejected");
+    assert!(error.to_string().contains("shared dynamic middleware cannot use runtime imports"));
+
+    let inline_type = source.replace("const client =", "import { type Payload } from './types';\nconst client =");
+    let error = lower_many_server_functions_for_file(&inline_type, Syntax::Ts, "action.ts")
+        .expect_err("inline type import is conservatively treated as a runtime import");
+    assert!(error.to_string().contains("shared dynamic middleware cannot use runtime imports"));
+
+    let type_only = source.replace("const client =", "import type { Payload } from './types';\nconst client =");
+    assert!(lower_many_server_functions_for_file(&type_only, Syntax::Ts, "action.ts").is_ok());
+    let nonshared = r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { value } from './benign.server';
+        export const first = createServerFn().handler(() => value());
+        export const second = createServerFn().handler(() => value());
+    ";
+    let nonshared_result = lower_many_server_functions_for_file(nonshared, Syntax::Ts, "action.ts");
+    assert!(nonshared_result.is_ok(), "{nonshared_result:?}");
+    let isolated = "import { createServerFn } from '@tanstack/react-start'; import { value } from './benign.server'; export const first = createServerFn().handler(() => value());";
+    assert!(lower_many_server_functions_for_file(isolated, Syntax::Ts, "action.ts").is_ok());
+}
+
+#[test]
 fn shares_dynamic_selectors_in_matching_middleware_graphs() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
@@ -2339,6 +2374,52 @@ fn server_targets_provider_avoids_name_capture_and_quotes_metadata() {
             .contains(r"return [__forgeServerRpc, \u005f_forgeExtractedRpc, lookup];")
     );
     analyze_server_functions(&provider.code, Syntax::Ts).unwrap();
+}
+
+#[test]
+fn provider_callback_options_avoids_bindings_and_user_references() {
+    let isolated = r"
+        import { createServerFn as options_ } from '@tanstack/react-start';
+        export const options = options_().handler(() => options__);
+    ";
+    let provider = lower_server_provider(isolated, Syntax::Ts, "id", "actions.ts").unwrap();
+    assert!(
+        provider
+            .code
+            .contains("(options___) => options.__executeServer(options___)")
+    );
+
+    let imported = r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { layer as options_ } from './layers';
+        export const options = createServerFn().middleware([options_]).handler(() => options__);
+    ";
+    let lowered = forge_start_compiler::lower_imported_middleware_action(
+        imported,
+        Syntax::Ts,
+        "actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(
+        lowered.providers[0]
+            .provider
+            .code
+            .contains("(options___) => options.__executeServer(options___)")
+    );
+
+    let shared = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.choice ? [client] : []);
+        export const options = createServerFn().middleware([group]).handler(() => options__);
+        export const options_ = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let lowered = lower_many_server_functions_for_file(shared, Syntax::Ts, "actions.ts").unwrap();
+    let provider = &lowered.providers[0].provider.code;
+    assert!(provider.contains("(options___) => options.__executeServer(options___)"));
+    assert!(provider.contains("(options___) => options_.__executeServer(options___)"));
 }
 
 #[test]

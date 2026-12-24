@@ -1,6 +1,10 @@
 const abi = "FORGE_START_COMPILER 1";
 const unstablePredicateDiagnostic =
   "Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks";
+const sharedDynamicImportDiagnostic =
+  "shared dynamic middleware cannot use runtime imports until their module graph is proven safe; remove the import or move the decision into middleware callbacks";
+
+export class SharedDynamicMiddlewareImportError extends Error {}
 
 export type StartFramework = "react" | "vue" | "solid";
 
@@ -25,6 +29,10 @@ export async function lowerRustStartFunctions(
     ],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
+  if (code === 6)
+    throw new SharedDynamicMiddlewareImportError(
+      `Forge Rust compiler could not lower ${file} (exit ${code}): ${sharedDynamicImportDiagnostic}`,
+    );
   if (code !== 0)
     throw new Error(
       `Forge Rust compiler could not lower ${file} (exit ${code})${code === 5 ? `: ${unstablePredicateDiagnostic}` : ""}`,

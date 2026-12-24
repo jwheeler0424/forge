@@ -502,13 +502,10 @@ fn write_many_result(
 }
 
 fn lowering_failure(error: &forge_start_compiler::ServerFunctionLoweringError) -> ExitCode {
-    let code = if matches!(
-        error,
-        forge_start_compiler::ServerFunctionLoweringError::UnstableMiddlewarePredicate
-    ) {
-        5
-    } else {
-        1
+    let code = match error {
+        forge_start_compiler::ServerFunctionLoweringError::UnstableMiddlewarePredicate => 5,
+        forge_start_compiler::ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport => 6,
+        _ => 1,
     };
     fail(code, &error.to_string())
 }

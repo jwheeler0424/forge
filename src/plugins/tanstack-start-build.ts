@@ -14,6 +14,7 @@ import {
   startRefreshGraph,
 } from "../dev/start-react-refresh.ts";
 import {
+  SharedDynamicMiddlewareImportError,
   createRustStartAnalyzer,
   invokeRustStartCompiler,
   lowerRustStartFunctions,
@@ -2384,6 +2385,7 @@ export async function buildTanStackStart({
           runtime,
         );
       } catch (originalError) {
+        if (originalError instanceof SharedDynamicMiddlewareImportError) throw originalError;
         const app = createRequire(resolve(root, "package.json"));
         const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
         const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
