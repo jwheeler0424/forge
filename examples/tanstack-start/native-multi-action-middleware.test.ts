@@ -250,11 +250,11 @@ test("compares upstream and Forge shared selector initialization", async () => {
   const reads: string[] = [];
   const source = `
     import { createServerFn, createMiddleware } from "@tanstack/react-start";
-    const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+    const client = createMiddleware({ type: "function" }).client((args) => ({ result: typeof args.middleware[0].options.middleware[1].options.server + ":" + typeof args.validator }));
     const server = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { secret: "private-upstream" } }));
     const choice = globalThis.__forgeUpstreamFirst && globalThis.__forgeUpstreamSecond;
     const group = createMiddleware({ type: "function" }).middleware(choice ? [client, server] : [server]);
-    export const first = createServerFn().middleware([group]).handler(() => "private-first");
+    export const first = createServerFn().middleware([group]).validator((value) => value).handler(() => "private-first");
     export const second = createServerFn().middleware([group]).handler(() => "private-second");
   `;
   try {
@@ -350,12 +350,15 @@ test("compares upstream and Forge shared selector initialization", async () => {
         expect(typeof loaded.first_createServerFn_handler).toBe("function");
         expect(typeof loaded.second_createServerFn_handler).toBe("function");
       } else {
+        const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+        expect(await storage.run({ startOptions: {} }, () => loaded.first())).toBe(
+          name.endsWith("ssr") ? "function:function" : "undefined:undefined",
+        );
         const calls: string[] = [];
         loaded.client.options.client = async () => {
           calls.push("original");
           return { result: "shared middleware" };
         };
-        const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
         await storage.run({ startOptions: {} }, async () => {
           expect(await loaded.first()).toBe("shared middleware");
           loaded.client.options.client = async () => {
@@ -393,6 +396,90 @@ test("compares upstream and Forge shared selector initialization", async () => {
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("preserves shared middleware observations in SSR and browser RPC", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-observation-"));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeParityChoice");
+  try {
+    Object.defineProperty(globalThis, "__forgeParityChoice", { configurable: true, value: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `import { createRouter } from "@tanstack/react-router";
+       import { routeTree } from "virtual:tanstack-route-tree";
+       export const getRouter = () => createRouter({ routeTree });`,
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      `import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
+       export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeParityChoice = true" }}/></head><body><Outlet/><Scripts/></body></html> });`,
+    );
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+       const client = createMiddleware({ type: "function" }).client((args) => args.next({ sendContext: { observation: typeof args.middleware[0].options.middleware[1].options.server + ":" + typeof args.validator } }));
+       const server = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { value: "private-observation" } }));
+       const choice = globalThis.__forgeParityChoice;
+       const group = createMiddleware({ type: "function" }).middleware(choice ? [client, server] : [server]);
+       export const first = createServerFn().middleware([group]).validator((value) => value).handler(({ context }) => context.observation + ":" + context.value);
+       export const second = createServerFn().middleware([group]).validator((value) => value).handler(({ context }) => context.observation + ":" + context.value);`,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      `import { useEffect, useState } from "react";
+       import { createFileRoute } from "@tanstack/react-router";
+       import { first, second } from "../actions";
+       export const Route = createFileRoute("/")({ loader: async () => await first(), component: Page });
+       function Page() {
+         const value = Route.useLoaderData();
+         const [result, setResult] = useState("waiting");
+         useEffect(() => { document.body.dataset.ready = "true"; }, []);
+         return <><p id="ssr">{value}</p><button id="run" onClick={async () => setResult(await second())}>Run</button><output>{result}</output></>;
+       }`,
+    );
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    const result = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      rustCompiler,
+      serverFunctionModules: ["src/actions.ts"],
+    });
+    for await (const asset of new Bun.Glob("**/*.js").scan({ cwd: join(root, "dist/public") })) {
+      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
+        "private-observation",
+      );
+    }
+    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+    const response = await handler.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("function:function:private-observation");
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+    try {
+      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await browser.navigate(server.url.href);
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
+      );
+      await browser.click("#run");
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent !== "waiting") return resolve(true); if (performance.now() > deadline) return reject(new Error("Action did not finish")); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(await browser.evaluate("document.querySelector('output').textContent")).toBe(
+        "undefined:undefined:private-observation",
+      );
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "__forgeParityChoice", descriptor);
+    else Reflect.deleteProperty(globalThis, "__forgeParityChoice");
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("matches upstream shared-provider identity through a global loader", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-upstream-identity-"));

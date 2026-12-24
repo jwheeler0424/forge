@@ -1694,6 +1694,35 @@ fn shares_dynamic_predicate_aliases_only_for_matching_client_middleware_graphs()
 }
 
 #[test]
+fn shared_dynamic_ssr_retains_middleware_and_validator_without_browser_leaks() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, server] : [server]);
+        export const first = createServerFn().middleware([group]).validator((value) => 'private-validator:' + value).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    assert!(!lowered.browser.contains("private-"));
+    assert!(lowered.ssr.contains("private-middleware"));
+    assert!(lowered.ssr.contains("private-validator"));
+    assert!(!lowered.ssr.contains("private-first"));
+    assert!(!lowered.ssr.contains("private-second"));
+    let imported = source
+        .replace(
+            "const client =",
+            "import { secret } from './private.server';\n        const client =",
+        )
+        .replace("'private-middleware'", "secret");
+    assert_eq!(
+        lower_many_server_functions_for_file(&imported, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+    );
+}
+
+#[test]
 fn rejects_shared_dynamic_predicates_in_distinct_action_guards() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
@@ -1734,18 +1763,36 @@ fn shares_dynamic_middleware_provider_across_actions() {
     ";
     let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
     assert_eq!(lowered.providers.len(), 2);
+    assert!(!lowered.browser.contains("private-"));
+    assert!(lowered.ssr.contains("private-value"));
+    assert!(!lowered.ssr.contains("private-first"));
+    assert!(!lowered.ssr.contains("private-second"));
     for caller in [&lowered.browser, &lowered.ssr] {
-        assert!(!caller.contains("private-"));
         assert_eq!(caller.matches("globalThis.flip").count(), 1);
     }
     let canonical = &lowered.providers[0];
-    assert_eq!(canonical.provider.code.matches("globalThis.flip").count(), 1);
-    assert!(canonical.provider.code.contains("first_createServerFn_handler"));
-    assert!(canonical.provider.code.contains("second_createServerFn_handler"));
-    assert!(lowered.providers[1].provider.code.contains(&format!(
-        "forge-start:provider:{}",
-        canonical.id
-    )));
+    assert_eq!(
+        canonical.provider.code.matches("globalThis.flip").count(),
+        1
+    );
+    assert!(
+        canonical
+            .provider
+            .code
+            .contains("first_createServerFn_handler")
+    );
+    assert!(
+        canonical
+            .provider
+            .code
+            .contains("second_createServerFn_handler")
+    );
+    assert!(
+        lowered.providers[1]
+            .provider
+            .code
+            .contains(&format!("forge-start:provider:{}", canonical.id))
+    );
 }
 
 #[test]

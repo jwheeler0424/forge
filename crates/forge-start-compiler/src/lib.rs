@@ -926,6 +926,7 @@ struct ManyModuleProgress {
     used_declarations: HashSet<u32>,
     roots: usize,
     actions: String,
+    ssr_actions: String,
     providers: Vec<NamedServerProvider>,
     shared_actions: String,
 }
@@ -1068,6 +1069,9 @@ fn lower_many_with_middleware(
         )?;
         writeln!(progress.actions, ".handler({rpc}(\"{id}\"));")
             .expect("writing to a string cannot fail");
+        if share_provider {
+            emit_shared_ssr_action(&mut progress.ssr_actions, &isolated_source, &plan, &rpc, id)?;
+        }
         let shared = share_provider.then_some((
             &mut progress.shared_actions,
             rpc_factory.as_str(),
@@ -1095,6 +1099,24 @@ fn lower_many_with_middleware(
         share_provider,
         progress,
     )
+}
+
+fn emit_shared_ssr_action(
+    output: &mut String,
+    source: &str,
+    plan: &IsolatedPlan,
+    rpc: &str,
+    id: &str,
+) -> Result<(), ServerFunctionLoweringError> {
+    let before = source
+        .get(plan.declaration_span.start as usize..plan.function.handler_span.start as usize)
+        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+    let after = source
+        .get(plan.function.handler_span.end as usize..plan.declaration_span.end as usize)
+        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+    writeln!(output, "export {before}{rpc}(\"{id}\"){after}")
+        .expect("writing to a string cannot fail");
+    Ok(())
 }
 
 fn finish_many_module(
@@ -1127,7 +1149,7 @@ fn finish_many_module(
         )?;
     }
     let declarations = parts.caller_declarations(source, scoping, &progress.client_bindings)?;
-    assemble_many_module(
+    let mut module = assemble_many_module(
         source,
         start_span,
         start_module,
@@ -1135,7 +1157,23 @@ fn finish_many_module(
         &declarations,
         &progress.actions,
         progress.providers,
-    )
+    )?;
+    if share_provider {
+        let first = parts
+            .exports
+            .first()
+            .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
+            .0
+            .start as usize;
+        let prefix = source
+            .get(..first)
+            .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+        module.ssr = format!(
+            "{prefix}\nimport {{ createSsrRpc as {rpc} }} from \"{start_module}/ssr-rpc\";\n{}",
+            progress.ssr_actions
+        );
+    }
+    Ok(module)
 }
 
 fn prepare_many_declarations(

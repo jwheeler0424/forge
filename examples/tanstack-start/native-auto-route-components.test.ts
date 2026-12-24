@@ -2877,6 +2877,37 @@ export const Route = createFileRoute("/")({ component: View });`;
   ).toBeUndefined();
 });
 
+test.each(["||=", "&&=", "??=", "+=", "-="] as const)(
+  "keeps global property %s assignment reads eager",
+  (operator) => {
+    const file = join(import.meta.dir, "src/routes/index.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+function View() { return (globalThis.router ${operator} {}).routesById["/"].options.component.name; }
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(
+      importedRouteComponent(import.meta.dir, { local: true })(file, "/", source),
+    ).toBeUndefined();
+  },
+);
+
+test("still splits a plain global property assignment with TypeScript types", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View(): typeof globalThis { globalThis.result = 1; return null; }
+export const Route = createFileRoute("/")({ component: View });`;
+  expect(importedRouteComponent(import.meta.dir, { local: true })(file, "/", source)).toBeDefined();
+});
+
+test("keeps global reads in a plain assignment and TypeScript assertions eager", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+function View(): typeof globalThis { return globalThis.result = (globalThis.router as any).routesById["/"].options.component.name; }
+export const Route = createFileRoute("/")({ component: View });`;
+  expect(
+    importedRouteComponent(import.meta.dir, { local: true })(file, "/", source),
+  ).toBeUndefined();
+});
+
 test("splits a route closure with shadowed global names", () => {
   const file = join(import.meta.dir, "src/routes/index.tsx");
   const source = `import { createFileRoute } from "@tanstack/react-router";
@@ -2996,6 +3027,12 @@ export const Route = createFileRoute("/")({ component: View });`;
 const indirectIdentityCases = [
   ["route-local global", "", "", 'globalThis.router.routesById["/reports"].options.component.name'],
   [
+    "route-local logical assignment",
+    "",
+    "",
+    '(globalThis.router ||= {}).routesById["/reports"].options.component.name',
+  ],
+  [
     "route-level TypeScript import equals",
     "",
     'import route = require("./reports");',
@@ -3061,7 +3098,7 @@ export function getRouter() { return globalThis.router = createRouter({ routeTre
         `import { useEffect } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 ${imported}
-function View() { useEffect(() => { document.body.dataset.indirectHydrated = 'true'; }, []); return <h1 id="indirect-identity">{String(${expression})}</h1>; }
+function View() { useEffect(() => { globalThis.indirectHydrated = true; }, []); return <h1 id="indirect-identity">{String(${expression})}</h1>; }
 export const Route = createFileRoute("/reports")({ component: View });`,
       );
       const { serverEntry } = await buildTanStackStart({
@@ -3079,7 +3116,7 @@ export const Route = createFileRoute("/reports")({ component: View });`,
         const identity = await chrome.evaluate(`new Promise((resolve, reject) => {
           const deadline = performance.now() + 5000;
           function check() {
-            if (document.body.dataset.indirectHydrated === 'true') return resolve(document.querySelector('#indirect-identity')?.textContent);
+            if (globalThis.indirectHydrated === true) return resolve(document.querySelector('#indirect-identity')?.textContent);
             if (performance.now() > deadline) return reject(new Error('Hydration did not settle: ' + document.body.innerHTML));
             requestAnimationFrame(check);
           }

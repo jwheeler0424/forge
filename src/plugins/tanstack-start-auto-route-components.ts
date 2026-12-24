@@ -520,7 +520,12 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                       !member.computed &&
                       member.property?.type === "Identifier"
                     ) {
-                      if (use?.type === "AssignmentExpression" && use.left === member) return;
+                      if (
+                        use?.type === "AssignmentExpression" &&
+                        use.operator === "=" &&
+                        use.left === member
+                      )
+                        return;
                       const addition = path.parentPath?.parentPath?.parentPath?.node;
                       const assignment = path.parentPath?.parentPath?.parentPath?.parentPath?.node;
                       if (
