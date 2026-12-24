@@ -1079,7 +1079,7 @@ function compatibleModel(model, captures) {
     if (typeof value === "string") {
       return !value.startsWith("$") || value.startsWith("$$") || completed.has(value) ||
         ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) ||
-        (value.startsWith("$n") && value.length <= 302 && /^(?:0|-?[1-9][0-9]*)$/.test(value.slice(2)));
+        (value.startsWith("$n") && /^(?:0|[1-9][0-9]{0,299}|-[1-9][0-9]{0,298})$/.test(value.slice(2)));
     }
     if (scalar(value)) return true;
     if (!value || typeof value !== "object" || depth > 260) return false;
@@ -1093,7 +1093,7 @@ function compatibleModel(model, captures) {
   return model.every((value, index) => index < captures
     ? visit(value, "$0:" + index, 0)
     : scalar(value) && (typeof value !== "string" || !value.startsWith("$") || value.startsWith("$$") ||
-      ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) || /^\\$n(?:0|-?[1-9][0-9]{0,299})$/.test(value)));
+      ["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value) || /^\\$n(?:0|[1-9][0-9]{0,299}|-[1-9][0-9]{0,298})$/.test(value)));
 }
 let sealed = false;
 let ownedNamespaces;

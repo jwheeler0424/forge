@@ -707,7 +707,7 @@ test("special scalar multipart arguments use ordinary Flight responses", async (
     });
     sealFlightServerFunctions();
     const responses = [];
-    for (const scalar of ["$-0", "$NaN", "$Infinity", "$-Infinity", "$n42"]) {
+    for (const scalar of ["$-0", "$NaN", "$Infinity", "$-Infinity", "$n42", "$n" + "9".repeat(300), "$n-" + "9".repeat(299), "$n-" + "9".repeat(300)]) {
       const body = new FormData();
       body.set("0", JSON.stringify([scalar, "$K1"]));
       body.set("_1_field", "value");
@@ -721,8 +721,16 @@ test("special scalar multipart arguments use ordinary Flight responses", async (
     true,
   );
   expect(result).toEqual({
-    seen: ["-0", "NaN", "Infinity", "-Infinity", "42n"],
-    responses: Array.from({ length: 5 }, () => [200, null]),
+    seen: [
+      "-0",
+      "NaN",
+      "Infinity",
+      "-Infinity",
+      "42n",
+      "9".repeat(300) + "n",
+      "-" + "9".repeat(299) + "n",
+    ],
+    responses: [...Array.from({ length: 7 }, () => [200, null]), [400, null]],
   });
 });
 
