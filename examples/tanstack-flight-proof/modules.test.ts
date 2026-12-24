@@ -1088,10 +1088,26 @@ test("captured references remain unavailable to native form dispatch", async () 
     nativeForms: new Map([["/form", id]]),
   }).source("rsc", "forge-start:flight-functions");
   const script = `${generated}
-    async function action() {}
+    let calls = 0;
+    async function action() { calls++; }
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);
+    sealFlightServerFunctions();
     const response = await dispatchNativeForm(new Request("https://example.test/form", { method: "POST" }));
-    console.log(response.status);`;
+    const body = new FormData();
+    body.set("$ACTION_REF_forge", "");
+    body.set("$ACTION_forge:0", JSON.stringify({ id: ${JSON.stringify(id)}, bound: "$@1" }));
+    body.set("$ACTION_forge:1", "[0]");
+    body.set("$ACTION_KEY", "p/form");
+    const explicit = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body,
+    }));
+    const marked = new FormData();
+    marked.set("0", '[0,"$K1"]');
+    marked.set("$ACTION_FORGE_PROJECTION", "1");
+    const crossOrigin = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://evil.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body: marked,
+    }));
+    console.log(JSON.stringify({ native: response.status, explicit: explicit.status, crossOrigin: crossOrigin.status, calls }));`;
   const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
@@ -1099,7 +1115,7 @@ test("captured references remain unavailable to native form dispatch", async () 
     process.exited,
   ]);
   expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
-  expect(output.trim()).toBe("404");
+  expect(JSON.parse(output)).toEqual({ native: 404, explicit: 404, crossOrigin: 403, calls: 0 });
 });
 
 test("dispatches ordinary actions and native forms from the same registry", async () => {
@@ -1219,9 +1235,9 @@ test("validates native form state and opaque keys before invoking either dispatc
     const results = {};
     for (const kind of ["registered", "configured"]) {
       const valid = [];
-      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
+      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '["$n0"]', '["$n-42"]', '["$D2024-02-29T00:00:00.000Z"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
       const invalid = [];
-      for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,2]']) invalid.push(await submit(kind, bound));
+      for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,2]', '["$D2024-02-31T00:00:00.000Z"]', '["$n-0"]', '[{"nested":"$D2024-02-31T00:00:00.000Z"}]', '[{"nested":"$n-0"}]']) invalid.push(await submit(kind, bound));
       const keys = [];
       for (const key of ["", "ordinary", "k" + "1".repeat(33), "p" + "x".repeat(2048)]) keys.push(await submit(kind, '[0]', key));
       results[kind] = { valid, invalid, keys, crossOrigin: await submit(kind, '[0]', 'k1234567890123456789', 'https://other.test'), unknown: await submit(kind, '[0]', 'k1234567890123456789', 'https://example.test', 'forge:action#missing') };
@@ -1253,10 +1269,13 @@ test("validates native form state and opaque keys before invoking either dispatc
       "-Infinity",
       "NaN",
       "42",
+      "0",
+      "-42",
+      '"2024-02-29T00:00:00.000Z"',
       "{}",
       "[]",
     ],
-    invalid: Array(4).fill(400),
+    invalid: Array(8).fill(400),
     keys: Array(4).fill(400),
     crossOrigin: 403,
   };
@@ -1265,7 +1284,7 @@ test("validates native form state and opaque keys before invoking either dispatc
       registered: { ...expected, unknown: 404 },
       configured: { ...expected, unknown: 400 },
     },
-    calls: 24,
+    calls: 30,
   });
 });
 

@@ -188,6 +188,14 @@ the structured form-state codec supports it. Native validation applies graph
 limits to React's form-state tuple, including its metadata, not just the
 application value.
 
+An experimental [graph encoder proof](./native-form-codec.test.ts) explicitly
+installs `createFlightFormActionEncoder` on a React server reference. Its
+isolated Chrome harness submits bounded File, Blob, and typed-array state without
+JavaScript, resumes it, and submits again after hydration, including shared
+references. Production does not automatically select this encoder; the
+progressive binary restrictions above still apply to the automatic form path.
+This proof is not a supported automatic configuration or general parity claim.
+
 For hydrated Flight calls with two arguments ending in `FormData`, Forge marks
 the request for bounded form-state projection, even when previous state is
 scalar. Unmapped calls use the Flight action endpoint; a matching explicitly
@@ -305,11 +313,12 @@ for the proven dynamic handler and static middleware shapes. The
 [imported middleware fixture](../tanstack-start/native-imported-middleware.test.ts)
 also verifies isolated actions with target-specific browser and SSR resolution
 across React, Vue, and Solid; the provider keeps the original server import.
-The React browser-mapping case also verifies an acyclic side-effect import graph
-through the middleware and barrel, preserving target-specific effect order and
-identity. Opaque or mutable middleware, cyclic side-effect imports, ambiguous or
-cyclic re-exports, duplicate references, and unproven private server import
-graphs remain rejected. These proofs do not establish support for opaque mixed
+The React browser-mapping case also verifies a bounded cyclic side-effect graph
+through the middleware, barrel, and effect module, preserving target-specific
+effect order and identity. Opaque or mutable middleware, unresolved or
+ambiguous re-export cycles, duplicate references, and unproven private server
+import graphs remain rejected. These proofs do not establish support for arbitrary
+cycles or opaque mixed
 client/server graphs. Dev watches resolved graph dependencies and relevant
 package manifests, retains the last good generation on failure, and can recover
 when a missing candidate within the admitted app or package boundary appears.
@@ -322,10 +331,20 @@ assets, as well as targeted retry, cascade, and nonce-only CSP cases. An unknown
 or ambiguous style nonce cannot be inferred from a script nonce, and stylesheet
 loading can fail under CSP. Unprovable asset graphs or stylesheet order fall
 back to eager output.
-Eligible pure imported components have separate transform and runtime coverage;
-ambiguous or unsupported closures remain eager. Arbitrary route-property
+Transform and runtime cases also cover explicit loader/component groups, a
+separate loader group with local component closures, and a private pure
+multi-binding declaration owned entirely by one split closure. Effectful,
+unused, eager-shared, or cross-group siblings prevent that declaration from
+moving as a unit; separately shared declarations and imports can stay eager
+to preserve effects and identity. Imported route components stay eager to
+preserve their identity and preload behavior. TypeScript enums or namespaces,
+and `Route` uses other than supported hook calls, force conservative fallback
+for local splitting. Ambiguous or unsupported closures remain eager; a failed
+explicit group keeps all groups eager. Arbitrary route-property
 splitting is not supported. The [compiler tests](../../crates/forge-start-compiler/tests/analysis.rs)
-cover supported stable middleware selectors and reject unstable predicates or
-opaque shapes with diagnostics. The mixed middleware fixture checks that a
-getter-based unstable predicate is rejected before it or application code runs;
-arbitrary dynamic middleware is not supported.
+cover stable middleware selectors, including proven short-circuits such as
+`true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`. An eagerly
+evaluated dynamic alias remains unstable despite a later short-circuit. The
+mixed middleware fixture checks that a getter-based unstable predicate is
+rejected before it or application code runs; arbitrary dynamic middleware is
+not supported.

@@ -76,20 +76,20 @@ function intrinsicFlightPrototype(prototype, name) {
   return typeof constructor === "function" && Object.getOwnPropertyDescriptor(constructor, "prototype")?.value === prototype &&
     Function.prototype.toString.call(constructor) === "function " + name + "() { [native code] }";
 }
-function projectFlightValues(values, allowViews = false, projectBlob, rejectBinary = false) {
+function projectFlightValues(values, allowViews = false, projectBlob, rejectBinary = false, depthLimit = allowViews ? 260 : 64) {
   const seen = new WeakMap();
   const heights = new WeakMap();
   const active = new WeakSet();
   const buffers = new WeakSet();
   let count = 0;
   function project(value, depth) {
-    if (++count > 16_384 || depth > (allowViews ? 260 : 64)) throw new Error("Forge Flight capture graph exceeds limits");
+    if (++count > 16_384 || depth > depthLimit) throw new Error("Forge Flight capture graph exceeds limits");
     if (projectBlob && (typeof value === "function" || typeof value === "symbol")) throw new Error("Invalid Flight form state");
     if (projectBlob && value === undefined) return { $forge: ["Undefined", null] };
     if (value === null || typeof value !== "object") return value;
     if (active.has(value)) throw new Error("Forge Flight does not support cyclic captures");
     if (seen.has(value)) {
-      if (depth + heights.get(value) > (allowViews ? 260 : 64)) throw new Error("Forge Flight capture graph exceeds limits");
+      if (depth + heights.get(value) > depthLimit) throw new Error("Forge Flight capture graph exceeds limits");
       return seen.get(value);
     }
     active.add(value);
@@ -213,7 +213,7 @@ function restoreFlightValues(values, allowBlobs = false) {
   }
   return values.map(restore);
 }
-async function projectFlightFormValue(value) {
+async function projectFlightFormValue(value, depthLimit = 64) {
   const pending = [];
   let binarySize = 0;
   const [projected] = projectFlightValues([value], false, blob => {
@@ -226,7 +226,7 @@ async function projectFlightFormValue(value) {
     const tag = [file ? "File" : "Blob", null];
     pending.push({ blob, file, tag });
     return { $forge: tag };
-  });
+  }, false, depthLimit);
   await Promise.all(pending.map(async ({ blob, file, tag }) => {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     tag[1] = [btoa(String.fromCharCode(...bytes)), blob.type, ...(file ? [blob.name, blob.lastModified] : [])];
@@ -974,9 +974,10 @@ ${
   codec.setServerCallback(async (id, args) => {
   const form = args.at(-1) instanceof FormData;
   const projectedForm = form && args.length === 2;
+  const fileAction = id.startsWith(${literal(fileNamespace + "#")});
   let values;
   if (projectedForm) {
-    const projected = await projectFlightFormValue(args[0]);
+    const projected = await projectFlightFormValue(args[0], fileAction ? 260 : 64);
     encodeProjectedFlightFormState(projected);
     values = [projected];
   } else values = projectFlightValues(form ? args.slice(0, -1) : args, true);
@@ -1237,8 +1238,12 @@ async function decodeFormBound(metadata, prefix, key, id) {
     if (typeof value === "string" && value.startsWith("$") && !value.startsWith("$$")) {
       if (value === "$undefined" && path === "$1:0" && root[0] === value) return;
       if (["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value)) return;
-      if (/^\\$n-?(?:0|[1-9]\\d{0,299})$/.test(value)) return;
-      if (/^\\$D(?:\\d{4}|[+-]\\d{6})-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$/.test(value)) return;
+      if (/^\\$n(?:0|-?[1-9]\\d{0,299})$/.test(value)) return;
+      if (/^\\$D(?:\\d{4}|[+-]\\d{6})-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$/.test(value)) {
+        const date = new Date(value.slice(2));
+        if (Number.isFinite(date.getTime()) && date.toISOString() === value.slice(2)) return;
+        throw new Error("Invalid form date");
+      }
       const match = /^\\$([QWBOoULlSsGgMm]?)([0-9a-f]{1,5})(:.*)?$/s.exec(value);
       if (!match) throw new Error("Invalid form reference");
       const part = String(parseInt(match[2], 16));
@@ -1429,7 +1434,7 @@ export async function dispatchNativeForm(request) {
   const url = new URL(request.url);
   const id = forms.get(url.pathname);
   const entry = actions.get(id);
-  if (!entry || entry.captures || !ownsFlightAction(id)) return formError(404);
+  if (!entry || !ownsFlightAction(id) || (entry.captures && request.headers.get("x-forge-flight-action") !== id)) return formError(404);
   const { action } = entry;
   if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return formError(403);
   const type = request.headers.get("content-type") ?? "";
@@ -1451,6 +1456,7 @@ export async function dispatchNativeForm(request) {
       method: "POST", headers, body: body.bytes, signal: request.signal,
     }));
   }
+  if (entry.captures) return formError(404);
   let reference;
   let count = 0;
   const metadata = new Map();
@@ -1523,14 +1529,14 @@ export async function dispatchFlightServerFunction(request) {
       const projection = body.getAll("$ACTION_FORGE_PROJECTION");
       if (projection.length > 1 || (projection.length && projection[0] !== "1")) return new Response(null, { status: 400 });
       projectedForm = projection.length === 1;
-      if (projectedForm && captures) return new Response(null, { status: 400 });
+      if (projectedForm && captures > 1) return new Response(null, { status: 400 });
       let count = 0;
       for (const [name] of body) {
         if (++count > 128 || (name !== "0" && name !== "$ACTION_FORGE_PROJECTION" && (!name.startsWith("_1_") || name.slice(3).startsWith("$ACTION_") || name.length > 259))) return new Response(null, { status: 400 });
       }
     } else model = JSON.parse(body);
     const ordinaryModel = multipart ? model.slice(0, -1) : model;
-    if (captures && Array.isArray(model)) {
+    if (captures && !projectedForm && Array.isArray(model)) {
       const encoder = new TextEncoder();
       if (encoder.encode(JSON.stringify(ordinaryModel.slice(0, captures))).byteLength > 16_384 ||
           encoder.encode(JSON.stringify(ordinaryModel.slice(captures))).byteLength > 16_384) {
@@ -1544,7 +1550,11 @@ export async function dispatchFlightServerFunction(request) {
     args = await decodeReply(body);
     const projectedCount = projectedForm ? 1 : captures;
     args = [...restoreFlightValues(args.slice(0, projectedCount), projectedForm), ...args.slice(projectedCount)];
-    if (projectedForm) await encodeFlightFormState(args[0]);
+    if (projectedForm && captures) {
+      if (!compatibleCaptures(args.slice(0, captures))) return new Response(null, { status: 400 });
+      args = [...restoreFlightValues(args.slice(0, captures)), ...args.slice(captures)];
+      projectedForm = false;
+    } else if (projectedForm) await encodeFlightFormState(args[0]);
     if (captures) projectFlightValues(args.slice(0, captures));
   } catch { return new Response(null, { status: 400 }); }
   try {
@@ -1552,7 +1562,12 @@ export async function dispatchFlightServerFunction(request) {
     const result = await action(...args);
     let encoded;
     if (projectedForm) {
-      try { encoded = await encodeFlightFormState(result); } catch {}
+      try { encoded = await encodeFlightFormState(result); }
+      catch {
+        if (!(result === null || ["undefined", "string", "number", "boolean", "bigint"].includes(typeof result) ||
+          (result instanceof FormData && Object.getPrototypeOf(result) === FormData.prototype && Reflect.ownKeys(result).length === 0 &&
+            [...FormData.prototype.values.call(result)].every(value => typeof value === "string")))) throw new Error("Unsupported Flight form result");
+      }
     }
     const stream = renderToReadableStream(encoded === undefined ? result : encoded, { signal: request.signal, onError: () => {} });
     return new Response(stream, { headers: { "content-type": "text/x-component", "cache-control": "no-store",

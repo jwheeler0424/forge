@@ -2273,13 +2273,14 @@ impl PredicateScope<'_> {
     fn value(self, test: &Expression<'_>) -> Option<bool> {
         match test.without_parentheses() {
             Expression::BooleanLiteral(literal) => Some(literal.value),
-            Expression::Identifier(reference) => resolved_symbol(self.scoping, reference)
-                .and_then(|symbol| {
+            Expression::Identifier(reference) => {
+                resolved_symbol(self.scoping, reference).and_then(|symbol| {
                     self.aliases
                         .iter()
                         .find(|alias| alias.symbol == symbol)
                         .and_then(|alias| alias.value)
-                }),
+                })
+            }
             Expression::UnaryExpression(unary) if unary.operator.as_str() == "!" => {
                 self.value(&unary.argument).map(|value| !value)
             }

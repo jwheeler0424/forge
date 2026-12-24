@@ -246,6 +246,7 @@ test("preserves logical predicate short-circuiting across SSR and browser caller
     const unstableActions = await Bun.file(actionsPath).text();
     let stableActions = unstableActions;
     for (const [index, name] of names.entries()) {
+      if (name === "__forgeLogicalSkipped") continue;
       stableActions = stableActions.replaceAll(`globalThis.${name}`, JSON.stringify(values[index]));
     }
     stableActions = stableActions.replace("null ?? true", "true ?? false");

@@ -139,12 +139,20 @@ Cross-action references, opaque middleware graphs, and other private declaration
 are rejected. App modules can import or re-export generated callers; arbitrary
 package graph lowering is not implemented.
 
+The [compiler tests](./tests/analysis.rs) cover stable conditional selectors,
+including `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`
+when the dynamic operand cannot execute. An eagerly evaluated dynamic alias
+remains unstable even if a later expression short-circuits. The
+[multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
+checks that a getter-based unstable predicate is rejected before it or application
+code executes. Other opaque selector shapes can be rejected as unsupported.
+
 The [imported middleware fixture](../../examples/tanstack-start/native-imported-middleware.test.ts)
 also exercises isolated actions with named imported middleware, static
 re-exports, browser mappings, and conditional package exports across React,
-Vue, and Solid. Its React browser-mapping case includes an acyclic side-effect
-import graph through the middleware module and barrel, with target-specific
-effects in order and shared middleware identity. The Rust graph planner also
+Vue, and Solid. Its React browser-mapping case includes a bounded cyclic
+side-effect graph through the middleware, barrel, and effect module, with
+target-specific effects in order and shared middleware identity. The Rust graph planner also
 accepts cyclic side-effect imports and single named re-exports when each
 re-export chain resolves to a supported middleware declaration. Initialization
 modules may themselves have one supported middleware export. Unresolved export
@@ -163,7 +171,8 @@ canonical target, and loads one projected ESM module per identity. It must not
 concatenate or execute modules in the returned vector order; the ESM loader
 preserves cyclic binding identity and initialization order. SSR and providers
 continue to use original server-resolved modules. Rust tests verify the cyclic
-protocol and native ESM behavior; the Start build fixture above remains acyclic.
+protocol and native ESM behavior; the Start fixture verifies the bounded graph
+described above, not arbitrary cyclic graphs.
 
 `route-v1` handles statically proven server options on file routes from the
 selected Router package, including supported local aliases for route options,
@@ -177,13 +186,21 @@ guard check; it is not the server bundle input. The server build retains the
 original route for Start to dispatch. Opaque options are rejected.
 
 Separately, Forge's opt-in ordinary React Start route splitting groups eligible
-local `component`, `errorComponent`, `pendingComponent`, and
-`notFoundComponent` closures into one lazy entry per route while keeping
-loaders and shared imports eager. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
-checks matched SSR entry preloads and stylesheets, and styled main, error,
-pending, and not-found views during Chrome navigation. Directly imported components and
-ambiguous or unsupported closures remain eager; arbitrary route properties are
-not split.
+`component`, `errorComponent`, `pendingComponent`, and `notFoundComponent`
+closures into one lazy entry per route by default, keeping the loader eager.
+Static `codeSplitGroupings` can create multiple entries and include eligible named
+loaders. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
+checks matched SSR entry preloads and stylesheets, styled browser navigation,
+and explicit loader/component build groups. Transform and runtime cases cover a
+separate loader group with local component closures, as well as a private
+pure multi-binding declaration owned entirely by one split closure. Effectful,
+unused, eager-shared, or cross-group siblings prevent that declaration from
+moving as a unit; separately shared declarations and imports can stay eager to
+preserve effects and identity. Imported route components stay eager to preserve
+their identity and preload behavior. TypeScript enums or namespaces, and `Route`
+uses other than supported hook calls, force conservative fallback for local
+splitting. Ambiguous or unsupported closures remain eager, and a failed explicit
+group keeps all groups eager. Arbitrary route properties are not split.
 
 ## Environment Projection
 

@@ -18,6 +18,8 @@ interface Node {
   elements?: Node[];
   properties?: Node[];
   key?: Node;
+  object?: Node;
+  property?: Node;
   computed?: boolean;
   shorthand?: boolean;
   imported?: Node;
@@ -267,6 +269,36 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
             if (views.length) {
               if (!capabilities?.local) return;
               const program = scope.getProgramParent();
+              if (
+                program.path.node.body?.some((node) =>
+                  ["TSEnumDeclaration", "TSModuleDeclaration"].includes(
+                    node.declaration?.type ?? node.type,
+                  ),
+                ) ||
+                (targetIndex === 0 &&
+                  program.bindings.Route?.referencePaths.some((reference) => {
+                    if (reference.node === parentPath?.parentPath?.node) return false;
+                    const member = reference.parentPath?.node;
+                    const call = reference.parentPath?.parentPath?.node;
+                    return !(
+                      member?.type === "MemberExpression" &&
+                      member.object === reference.node &&
+                      !member.computed &&
+                      [
+                        "useMatch",
+                        "useRouteContext",
+                        "useSearch",
+                        "useParams",
+                        "useLoaderDeps",
+                        "useLoaderData",
+                        "useNavigate",
+                      ].includes(member.property?.name ?? "") &&
+                      call?.type === "CallExpression" &&
+                      call.callee === member
+                    );
+                  }))
+              )
+                return;
               const bindings = Object.entries(program.bindings);
               const statement = (candidate: Binding) => {
                 const path = candidate.path;
@@ -299,9 +331,10 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   return parent.node;
               };
               const candidates = new Map<string, Node>();
-              for (const { view, binding } of views) {
+              for (const { view, binding, name } of views) {
                 if (binding.path.parentPath?.node.type === "ImportDeclaration") {
                   if (
+                    name !== "loader" ||
                     binding.constantViolations.length ||
                     binding.path.node.importKind === "type" ||
                     !["ImportSpecifier", "ImportDefaultSpecifier"].includes(binding.path.node.type)

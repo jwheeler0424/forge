@@ -26,9 +26,13 @@ test("keeps an imported file route view and its loader eager", async () => {
     const rootRoute = join(root, "src/routes/__root.tsx");
     await Bun.write(
       rootRoute,
-      `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
+      `import { useEffect } from "react";
+import { sameComponent } from "../identity";\n${(await Bun.file(rootRoute).text())
         .replace("createRootRoute,", "createRootRoute, Link,")
-        .replace("<body>", '<body><Ready /><Link to="/reports" preload={false}>Reports</Link>')}
+        .replace(
+          "<body>",
+          '<body><Ready /><span id="identity">{String(sameComponent())}</span><Link to="/reports" preload={false}>Reports</Link>',
+        )}
 function Ready() {
   useEffect(() => { document.body.dataset.ready = 'true'; }, []);
   return null;
@@ -39,7 +43,7 @@ function Ready() {
       `import { createFileRoute as fileRoute } from "@tanstack/react-router";
 import { Report as ReportView } from "../report-view";
 export const Route = fileRoute("/reports")({
-  loader: () => ({ title: "eager-report-loader-proof" }),
+  loader: async () => { await Route.options.component.preload(); return { title: globalThis.__forgeReportPreloaded }; },
   component: ReportView,
 });`,
     );
@@ -50,7 +54,12 @@ import "./report-view.css";
 const route = getRouteApi("/reports");
 export function Report() {
   return <h1 className="auto-report">auto-report-view-proof:{route.useLoaderData().title}</h1>;
-}`,
+}
+Report.preload = async () => { globalThis.__forgeReportPreloaded = "eager-report-loader-proof"; };`,
+    );
+    await Bun.write(
+      join(root, "src/identity.ts"),
+      'import { Route } from "./routes/reports"; import { Report } from "./report-view"; export const sameComponent = () => Route.options.component === Report;',
     );
     await Bun.write(join(root, "src/report-view.css"), ".auto-report { color: rgb(17, 83, 149); }");
     const plugin = pathToFileURL(
@@ -90,12 +99,14 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
       const report = await (await fetch(`${origin}/reports`)).text();
       expect(report).toContain('class="auto-report">auto-report-view-proof:');
       expect(report).toContain("eager-report-loader-proof");
+      expect(home).toContain('<span id="identity">true</span>');
+      expect(report).toContain('<span id="identity">true</span>');
       const viewAsset = assets.find(({ text }) => text.includes("auto-report-view-proof"))!;
       const loaderAsset = assets.find(({ text }) => text.includes("eager-report-loader-proof"))!;
       const styleAsset = assets.find(({ text }) => text.includes(".auto-report"))!;
       expect(home).toContain(loaderAsset.url);
       expect(home).toContain(viewAsset.url);
-      expect(home).not.toContain(styleAsset.url);
+      expect(home).toContain(styleAsset.url);
       expect(report).toContain(viewAsset.url);
       expect(report).toContain(styleAsset.url);
       expect(report).toContain(`rel="modulepreload" href="${viewAsset.url}"`);
@@ -118,7 +129,7 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
       })`);
       await waitFor("document.body.dataset.ready === 'true'");
       expect(requests).toContain(viewAsset.url);
-      expect(requests).not.toContain(styleAsset.url);
+      expect(requests).toContain(styleAsset.url);
       const timeOrigin = await chrome.evaluate("performance.timeOrigin");
       await chrome.click('a[href="/reports"]');
       await waitFor(`(() => {
@@ -162,6 +173,7 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
     );
     expect(await eagerView("shared", true)).toContain("auto-report-view-proof");
   } finally {
+    delete (globalThis as Record<string, unknown>).__forgeReportPreloaded;
     await rm(root, { recursive: true, force: true });
   }
 }, 30000);
@@ -616,6 +628,61 @@ export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["compon
   }
 }, 60000);
 
+test("preserves imported component preload behavior", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-import-preload-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(
+      join(root, "view.ts"),
+      'export function View() { return globalThis.__forgePreloadedData; } View.preload = () => globalThis.__forgePreloadPromise ??= Promise.resolve().then(() => { globalThis.__forgePreloadCount = (globalThis.__forgePreloadCount ?? 0) + 1; globalThis.__forgePreloadedData = "required-data"; });',
+    );
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { View } from "./view";
+export const Route = createFileRoute("/")({ component: View });`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+    expect(result).toBeUndefined();
+    await Bun.write(file, result?.contents ?? source);
+    if (result) await Bun.write(result.target, result.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const view = await import(pathToFileURL(join(root, "view.ts")).href);
+    expect(route.Route.options.component.preload).toBe(view.View.preload);
+    const first = route.Route.options.component.preload?.();
+    const second = route.Route.options.component.preload?.();
+    expect(first).toBe(second);
+    await Promise.all([first, second]);
+    expect((globalThis as Record<string, unknown>).__forgePreloadedData).toBe("required-data");
+    expect((globalThis as Record<string, unknown>).__forgePreloadCount).toBe(1);
+  } finally {
+    delete (globalThis as Record<string, unknown>).__forgePreloadedData;
+    delete (globalThis as Record<string, unknown>).__forgePreloadPromise;
+    delete (globalThis as Record<string, unknown>).__forgePreloadCount;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("preserves imported component identity for an external caller", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-import-identity-"));
+  try {
+    const file = join(root, "route.tsx");
+    await Bun.write(join(root, "view.ts"), 'export function View() { return "view"; }');
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { View } from "./view";
+export const Route = createFileRoute("/")({ component: View });`;
+    const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
+    expect(result).toBeUndefined();
+    await Bun.write(file, result?.contents ?? source);
+    if (result) await Bun.write(result.target, result.virtualContents);
+    await Bun.write(
+      join(root, "consumer.ts"),
+      'import { Route } from "./route"; import { View } from "./view"; export const same = Route.options.component === View;',
+    );
+    const consumer = await import(pathToFileURL(join(root, "consumer.ts")).href);
+    expect(consumer.same).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("keeps imported component module effects eager before preload", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-effects-"));
   try {
@@ -637,7 +704,7 @@ export const Route = createFileRoute("/")({ loader: () => globalThis.__forgeAuto
   }
 });
 
-test("splits direct imported boundaries without delaying their module effects", async () => {
+test("keeps direct imported boundaries and their module effects eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-imported-boundaries-"));
   try {
     const file = join(root, "route.tsx");
@@ -649,17 +716,14 @@ test("splits direct imported boundaries without delaying their module effects", 
 import View, { ErrorView as Boundary } from "./view";
 export const Route = createFileRoute("/")({ loader: () => [globalThis.__forgeImportedEffect, View], component: View, errorComponent: Boundary });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-    expect(result?.virtualContents).toBeDefined();
-    await Bun.write(file, result!.contents);
-    await Bun.write(result!.target, result!.virtualContents!);
+    expect(result).toBeUndefined();
+    await Bun.write(file, source);
     const route = await import(pathToFileURL(file).href);
-    const entry = await import(pathToFileURL(result!.target).href);
     const [effect, view] = route.Route.options.loader();
     expect(effect).toBe(1);
-    expect(entry.component).toBe(view);
-    expect(entry.errorComponent()).toBe("error");
-    await route.Route.options.component.preload();
-    await route.Route.options.errorComponent.preload();
+    expect(route.Route.options.component).toBe(view);
+    expect(route.Route.options.errorComponent()).toBe("error");
+    expect(route.Route.options.component.preload).toBeUndefined();
     expect((globalThis as Record<string, unknown>).__forgeImportedEffect).toBe(1);
   } finally {
     delete (globalThis as Record<string, unknown>).__forgeImportedEffect;
@@ -667,7 +731,7 @@ export const Route = createFileRoute("/")({ loader: () => [globalThis.__forgeImp
   }
 });
 
-test("defers lexically pure imported component modules", async () => {
+test("keeps lexically pure imported component modules eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-pure-import-"));
   try {
     const file = join(root, "route.tsx");
@@ -676,20 +740,18 @@ test("defers lexically pure imported component modules", async () => {
 import View from "./view";
 export const Route = createFileRoute("/")({ component: View });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-    expect(result?.contents).not.toContain('import View from "./view"');
-    expect(result?.virtualContents).toContain('import View from "./view"');
-    await Bun.write(file, result!.contents);
-    await Bun.write(result!.target, result!.virtualContents!);
+    expect(result).toBeUndefined();
+    await Bun.write(file, source);
     const route = await import(pathToFileURL(file).href);
-    const entry = await import(pathToFileURL(result!.target).href);
-    await route.Route.options.component.preload();
-    expect(entry.component()).toBe("view");
+    const view = await import(pathToFileURL(join(root, "view.ts")).href);
+    expect(route.Route.options.component).toBe(view.default);
+    expect(route.Route.options.component()).toBe("view");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("defers imported const function route components without delaying effects", async () => {
+test("keeps imported const function route components eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-pure-const-"));
   try {
     const file = join(root, "route.tsx");
@@ -701,15 +763,14 @@ test("defers imported const function route components without delaying effects",
 import { View, Boundary } from "./view";
 export const Route = createFileRoute("/")({ codeSplitGroupings: [["component", "errorComponent"]], component: View, errorComponent: Boundary });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-    expect(result?.contents).not.toContain('import { View, Boundary } from "./view"');
-    expect(result?.virtualContents).toContain('import { View, Boundary } from "./view"');
-    await Bun.write(file, result!.contents);
-    await Bun.write(result!.target, result!.virtualContents);
+    expect(result).toBeUndefined();
+    await Bun.write(file, source);
     const route = await import(pathToFileURL(file).href);
-    const entry = await import(pathToFileURL(result!.target).href);
-    await route.Route.options.component.preload();
-    expect(entry.component()).toBe("const-view");
-    expect(entry.errorComponent()).toBe("const-boundary");
+    const view = await import(pathToFileURL(join(root, "view.ts")).href);
+    expect(route.Route.options.component).toBe(view.View);
+    expect(route.Route.options.errorComponent).toBe(view.Boundary);
+    expect(route.Route.options.component()).toBe("const-view");
+    expect(route.Route.options.errorComponent()).toBe("const-boundary");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -724,7 +785,7 @@ test("keeps unresolved imported exports eager", async () => {
 import { Missing as View } from "./view";
 export const Route = createFileRoute("/")({ component: View });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-    expect(result?.contents).toContain('import { Missing as View } from "./view"');
+    expect(result).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -745,7 +806,7 @@ export const Route = createFileRoute("/")({ component: View });`;
     ]) {
       await Bun.write(join(root, "view.ts"), contents);
       const result = importedRouteComponent(import.meta.dir, { local: true })(file, "/", source);
-      expect(result?.contents).toContain('import View from "./view"');
+      expect(result).toBeUndefined();
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -901,15 +962,11 @@ test("records loader and deferred import group dependencies", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-group-dependencies-"));
   try {
     const file = join(root, "route.tsx");
-    await Bun.write(
-      join(root, "error.ts"),
-      'export default function ErrorView() { return "error"; }',
-    );
-    await Bun.write(join(root, "view.ts"), 'export default function View() { return "view"; }');
+    await Bun.write(join(root, "loader.ts"), 'export default function load() { return "loader"; }');
     const source = `import { createFileRoute } from "@tanstack/react-router";
-import ErrorView from "./error";
-import View from "./view";
-function load() { return "loader"; }
+    import load from "./loader";
+    function View() { return "view"; }
+    function ErrorView() { return "error"; }
 export const Route = createFileRoute("/")({
   codeSplitGroupings: [["loader"], ["component", "errorComponent"]],
   loader: load, component: View, errorComponent: ErrorView,
@@ -924,14 +981,14 @@ export const Route = createFileRoute("/")({
         dependencies,
       })),
     ).toEqual([
-      { names: ["loader"], css: [], dependencies: [] },
+      { names: ["loader"], css: [], dependencies: ["./loader"] },
       {
         names: ["component", "errorComponent"],
         css: ["/route.css"],
-        dependencies: ["./error", "./view"],
+        dependencies: [],
       },
     ]);
-    expect(result!.contents).not.toContain('import View from "./view"');
+    expect(result!.contents).not.toContain('import load from "./loader"');
     await Bun.write(
       file,
       result!.contents.replaceAll('"forge-start:auto-route-styles"', '"./styles.ts"'),
@@ -2425,16 +2482,12 @@ export const Route = createFileRoute("/reports")({
   60000,
 );
 
-test("renders a deferred imported component in SSR and Chrome without a Start build", async () => {
+test("renders a deferred local component in SSR and Chrome without a Start build", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-pure-runtime-"));
   try {
     const file = join(root, "route.ts");
-    await Bun.write(
-      join(root, "view.ts"),
-      'export default function View() { return "lazy-import-runtime-proof"; }',
-    );
     const source = `import { createFileRoute } from "@tanstack/react-router";
-import View from "./view";
+function View() { return "lazy-import-runtime-proof"; }
   function load() { globalThis.__forgeLazyLoaderCalled = (globalThis.__forgeLazyLoaderCalled ?? 0) + 1; return "loader-runtime-proof"; }
   export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["loader", "component"]], loader: load, component: View });`;
     const result = importedRouteComponent(import.meta.dir, { local: true })(
@@ -2557,9 +2610,8 @@ export const Route = createFileRoute("/")({ component: View });`;
     const transformed = importedRouteComponent(import.meta.dir, {
       local: true,
     })(file, "/", source);
-    expect(transformed?.virtualContents).toBeDefined();
-    await Bun.write(file, transformed!.contents);
-    await Bun.write(transformed!.target, transformed!.virtualContents!);
+    expect(transformed).toBeUndefined();
+    await Bun.write(file, source);
     const route = await import(pathToFileURL(file).href);
     const require = createRequire(join(import.meta.dir, "package.json"));
     const { createElement }: { createElement(component: unknown): unknown } = require("react");
@@ -2569,7 +2621,7 @@ export const Route = createFileRoute("/")({ component: View });`;
       renderToString(element: unknown): string;
     } = require("react-dom/server");
     expect((globalThis as Record<string, unknown>).__forgeAutoRuntimeEffect).toBe(1);
-    await route.Route.options.component.preload();
+    expect(route.Route.options.component.preload).toBeUndefined();
     expect(renderToString(createElement(route.Route.options.component))).toContain(
       '<h1 class="eager-view">eager-view-proof</h1>',
     );
@@ -2653,6 +2705,124 @@ test("keeps imported components eager regardless of import shape", () => {
     expect(transform(file, "/", unsupported)).toBeUndefined();
   }
 });
+
+const runtimeBindingCases = [
+  ["enum", 'enum Status { Ready = "ready" }', "Status.Ready", "ready"],
+  ["namespace", 'namespace Status { export const Ready = "ready"; }', "Status.Ready", "ready"],
+  ["identity", "", "String(Route.options.component === View)", "true"],
+] as const;
+
+test.each(runtimeBindingCases)(
+  "keeps %s route component behavior safe in the compiler",
+  (_, declaration, expression) => {
+    const file = join(import.meta.dir, "src/routes/index.tsx");
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+const View = () => ${expression};
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(transform(file, "/", source)).toBeUndefined();
+  },
+);
+
+test("keeps exported runtime declarations and indirect route identity access eager", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const transform = importedRouteComponent(import.meta.dir, { local: true });
+  for (const [declaration, expression] of [
+    ['export enum Status { Ready = "ready" }', "Status.Ready"],
+    ['export namespace Status { export const Ready = "ready"; }', "Status.Ready"],
+    ["", 'Route["options"].component === View'],
+    ["const getOptions = () => Route.options;", "getOptions().component === View"],
+    ["const getRoute = () => Route;", "getRoute().options.component === View"],
+  ]) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+const View = () => ${expression};
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(transform(file, "/", source)).toBeUndefined();
+  }
+});
+
+test("still splits route components using loader hooks", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const transform = importedRouteComponent(import.meta.dir, { local: true });
+  const ordinary = `import { createFileRoute } from "@tanstack/react-router";
+const View = () => Route.useLoaderData();
+export const Route = createFileRoute("/")({ loader: () => "ready", component: View });`;
+  expect(transform(file, "/", ordinary)).toBeDefined();
+});
+
+test("still splits multiple groups when a component uses a route hook", () => {
+  const file = join(import.meta.dir, "src/routes/index.tsx");
+  const source = `import { createFileRoute } from "@tanstack/react-router";
+const View = () => Route.useLoaderData();
+const Boundary = () => null;
+export const Route = createFileRoute("/")({
+  codeSplitGroupings: [["component"], ["errorComponent"]],
+  component: View, errorComponent: Boundary,
+});`;
+  expect(
+    importedRouteComponent(import.meta.dir, { local: true })(file, "/", source)?.groups,
+  ).toHaveLength(2);
+});
+
+test.each(runtimeBindingCases)(
+  "preserves %s route component behavior in SSR and Chrome navigation",
+  async (_, declaration, expression, expected) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-auto-runtime-"));
+    try {
+      await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      const rootRoute = join(root, "src/routes/__root.tsx");
+      await Bun.write(
+        rootRoute,
+        `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
+          .replace("createRootRoute,", "createRootRoute, Link,")
+          .replace("<body>", '<body><Ready /><Link to="/reports" preload={false}>Reports</Link>')}
+function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
+      );
+      await Bun.write(
+        join(root, "src/routes/reports.tsx"),
+        `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+const View = () => <h1 id="runtime-proof">{${expression}}</h1>;
+export const Route = createFileRoute("/reports")({ component: View });`,
+      );
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        autoSplitRouteComponents: true,
+      });
+      const { default: handler } = await import(pathToFileURL(serverEntry).href);
+      const server = Bun.serve({ port: 0, fetch: (request) => handler.fetch(request) });
+      try {
+        const origin = `http://localhost:${server.port}`;
+        const html = await (await fetch(`${origin}/reports`)).text();
+        expect(html).toContain(`<h1 id="runtime-proof">${expected}</h1>`);
+        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await chrome.navigate(origin);
+        const waitFor = (condition: string) =>
+          chrome.evaluate(`new Promise((resolve, reject) => {
+            const deadline = performance.now() + 5000;
+            function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle: ' + document.body.innerHTML)); requestAnimationFrame(check); }
+            check();
+          })`);
+        await waitFor("document.body.dataset.ready === 'true'");
+        const timeOrigin = await chrome.evaluate("performance.timeOrigin");
+        await chrome.click('a[href="/reports"]');
+        await waitFor(
+          `document.querySelector('#runtime-proof')?.textContent === ${JSON.stringify(expected)}`,
+        );
+        expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      } finally {
+        server.stop(true);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60000,
+);
 
 test("splits a local route component closure while keeping its loader eager", () => {
   const file = join(import.meta.dir, "src/routes/index.tsx");

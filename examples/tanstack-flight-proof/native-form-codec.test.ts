@@ -71,6 +71,95 @@ test("ordinary object and FormData actions return FormData without a second muta
   }
 });
 
+test("generated client returns ordinary File-containing FormData after one mutation", async () => {
+  const modules = createTanStackFlightModules({ root, boundaries: [], actionEndpoint: "/action" });
+  const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
+    const ordinary = codec.createServerReference("forge:action", "ordinary");
+    globalThis.invokeOrdinary = async () => {
+      try {
+        const fields = new FormData(); fields.set("field", "value");
+        const result = await ordinary({ label: "ordinary" }, fields);
+        const file = result.get("upload");
+        return { form: result instanceof FormData, name: file.name, type: file.type, contents: await file.text() };
+      } catch (error) { return { error: error.message }; }
+    };`;
+  const build = await Bun.build({
+    entrypoints: ["ordinary-file-entry"],
+    target: "browser",
+    plugins: [
+      {
+        name: "ordinary-file-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^ordinary-file-entry$/ }, () => ({
+            path: "ordinary-file-entry",
+            namespace: "flight",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "flight" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browserCode = await build.outputs[0]!.text();
+  const serverSource = `${modules.source("rsc", "forge-start:flight-functions")}
+    let calls = 0;
+    registerFlightServerFunction("ordinary", async (value, fields) => {
+      calls++;
+      if (value.label !== "ordinary" || fields.get("field") !== "value") throw Error("Incorrect arguments");
+      const result = new FormData();
+      result.set("upload", new File(["file contents"], "result.txt", { type: "text/plain", lastModified: 123 }));
+      return result;
+    });
+    sealFlightServerFunctions();
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/action") return dispatchFlightServerFunction(request);
+      if (path === "/counts") return Response.json({ calls });
+      if (path === "/browser.js") return new Response(${JSON.stringify(browserCode)}, { headers: { "content-type": "text/javascript" } });
+      return new Response('<script type="module" src="/browser.js"></script>', { headers: { "content-type": "text/html" } });
+    } });
+    console.log(server.url.href);`;
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--conditions=react-server", "-"], {
+    cwd: root,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  child.stdin.write(serverSource);
+  child.stdin.end();
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    const output = await child.stdout.getReader().read();
+    const url = new TextDecoder().decode(output.value).trim();
+    expect(url).toMatch(/^http:\/\//);
+    browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const page = await browser.newPage();
+    await page.goto(url);
+    await page.waitForFunction(
+      () => typeof Reflect.get(globalThis, "invokeOrdinary") === "function",
+    );
+    const response = page.waitForResponse((response) => response.request().method() === "POST");
+    const result = await page.evaluate(() => Reflect.get(globalThis, "invokeOrdinary")());
+    const status = (await response).status();
+    expect(await (await fetch(new URL("/counts", url))).json()).toEqual({ calls: 1 });
+    expect(status).toBe(200);
+    expect(result).toEqual({
+      form: true,
+      name: "result.txt",
+      type: "text/plain",
+      contents: "file contents",
+    });
+  } finally {
+    await browser?.close();
+    child.kill();
+    await child.exited;
+  }
+}, 25_000);
+
 test("Chrome preserves ordinary FormData and rich scalar action state through Parcel", async () => {
   const modules = createTanStackFlightModules({
     root,
@@ -79,6 +168,8 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     nativeForms: new Map([
       ["/", "forge:action#ordinary"],
       ["/state", "forge:action#stateful"],
+      ["/captured-form", "forge:file#0123456789abcdef01234567"],
+      ["/file-state", "forge:file#111111111111111111111111"],
     ]),
   });
   const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
@@ -86,9 +177,11 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     import { createRoot } from "react-dom/client";
     const ordinary = codec.createServerReference("forge:action", "ordinary");
     const stateful = codec.createServerReference("forge:action", "stateful");
-    const fileAction = codec.createServerReference("forge:action", "file");
+    const fileAction = codec.createServerReference("forge:file", "111111111111111111111111");
+    const captured = await createFromFetch(fetch("/captured"));
     function App() {
       const [ordinaryResult, setOrdinaryResult] = useState("pending");
+      const [capturedResult, setCapturedResult] = useState("pending");
       const [state, submit] = useActionState(stateful, 0);
       const [file, submitFile] = useActionState(fileAction, 0);
       globalThis.__flightState = state;
@@ -104,6 +197,15 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
           } catch (error) { setOrdinaryResult("error: " + error.message); }
         } }, "Ordinary"),
         React.createElement("output", { id: "ordinary-result" }, ordinaryResult),
+        React.createElement("button", { id: "captured", onClick: async () => {
+          try {
+            const fields = new FormData(); fields.set("field", "value");
+            const results = [];
+            for (const action of captured) results.push(await action(fields));
+            setCapturedResult(results.join(","));
+          } catch (error) { setCapturedResult("error: " + error.message); }
+        } }, "Captured"),
+        React.createElement("output", { id: "captured-result" }, capturedResult),
         React.createElement("form", { action: submit },
           React.createElement("input", { name: "field", value: "value", readOnly: true }),
           React.createElement("button", { id: "stateful" }, "Stateful")),
@@ -136,7 +238,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
   expect(build.success).toBe(true);
   const browserCode = await build.outputs[0]!.text();
   const serverSource = `${modules.source("rsc", "forge-start:flight-functions")}
-    const calls = { ordinary: 0, stateful: 0, file: 0 };
+    const calls = { ordinary: 0, stateful: 0, file: 0, captured: 0 };
     registerFlightServerFunction("ordinary", async (value, fields) => {
       calls.ordinary++;
       if (value.label !== "ordinary" || fields.get("field") !== "value") throw Error("Incorrect ordinary arguments");
@@ -148,16 +250,37 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       const file = new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
       return { file, alias: file, version: calls.stateful };
     });
-    registerFlightServerFunction("file", async (previous) => {
+    registerFlightFileFunction("111111111111111111111111", async (previous) => {
       calls.file++;
       if (previous !== 0) throw Error("Incorrect scalar state");
       return new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
     });
+    async function capturedAction(capture, fields) {
+      calls.captured++;
+      let nested = capture;
+      for (let index = 0; index < 61 && Array.isArray(nested); index++) nested = nested[0];
+      if (!(capture === 42 || capture?.$forge === "ordinary" || nested instanceof Map && (nested.get("key") === "value" || nested.get("key") === "x".repeat(16_330) || nested.get("key") === "x".repeat(low))) || fields.get("field") !== "value") throw Error("Incorrect captured arguments");
+      return "captured done";
+    }
+    registerFlightFileFunction("0123456789abcdef01234567", capturedAction, 1);
+    let deep = new Map([["key", "value"]]);
+    for (let index = 0; index < 61; index++) deep = [deep];
+    let low = 16_330, high = 16_384;
+    while (low < high) {
+      const length = Math.ceil((low + high) / 2);
+      if (compatibleCaptures(projectFlightValues([new Map([["key", "x".repeat(length)]])]))) low = length;
+      else high = length - 1;
+    }
+    let rejected = false;
+    try { bindFlightFileFunction(capturedAction, new Map([["key", "x".repeat(low + 1)]])); } catch { rejected = true; }
+    if (!rejected) throw Error("Oversized capture was accepted");
+    const captured = [new Map([["key", "value"]]), 42, { $forge: "ordinary" }, deep, new Map([["key", "x".repeat(16_330)]]), new Map([["key", "x".repeat(low)]])].map(value => bindFlightFileFunction(capturedAction, value));
     sealFlightServerFunctions();
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/action") return dispatchFlightServerFunction(request);
-      if ((path === "/" || path === "/state") && request.method === "POST") return dispatchNativeForm(request);
+      if (path === "/captured") return new Response(renderToReadableStream(captured, { onError: () => {} }), { headers: { "content-type": "text/x-component" } });
+      if ((path === "/" || path === "/state" || path === "/captured-form" || path === "/file-state") && request.method === "POST") return dispatchNativeForm(request);
       if (path === "/counts") return Response.json(calls);
       if (path === "/browser.js") return new Response(${JSON.stringify(browserCode)}, { headers: { "content-type": "text/javascript" } });
       return new Response('<div id="root"></div><script type="module" src="/browser.js"></script>', { headers: { "content-type": "text/html" } });
@@ -189,6 +312,33 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       () => document.querySelector("#ordinary-result")?.textContent !== "pending",
     );
     expect(await page.locator("#ordinary-result").textContent()).toBe("done");
+    const directResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#captured").click();
+    const directPost = await directResponse;
+    expect(directPost.status()).toBe(200);
+    expect(new URL(directPost.url()).pathname).toBe("/action");
+    await page.waitForFunction(
+      () => document.querySelector("#captured-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#captured-result").textContent()).toBe(
+      "captured done,captured done,captured done,captured done,captured done,captured done",
+    );
+    await page.goto(new URL("/captured-form", url).href);
+    const capturedResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#captured").click();
+    const capturedPost = await capturedResponse;
+    expect(capturedPost.status()).toBe(200);
+    expect(new URL(capturedPost.url()).pathname).toBe("/captured-form");
+    await page.waitForFunction(
+      () => document.querySelector("#captured-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#captured-result").textContent()).toBe(
+      "captured done,captured done,captured done,captured done,captured done,captured done",
+    );
     await page.goto(new URL("/state", url).href);
     const stateResponse = page.waitForResponse(
       (response) => response.request().method() === "POST",
@@ -204,21 +354,22 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       () => document.querySelector("#state-result")?.textContent !== "valid 1",
     );
     expect(await page.locator("#state-result").textContent()).toBe("valid 2");
+    await page.goto(new URL("/file-state", url).href);
+    const fileResponse = page.waitForResponse((response) => response.request().method() === "POST");
     await page.locator("#file").click();
+    expect(new URL((await fileResponse).url()).pathname).toBe("/file-state");
     await page.waitForFunction(
       () => document.querySelector("#file-result")?.textContent !== "pending",
     );
     expect(await page.locator("#file-result").textContent()).toBe("valid");
     expect(
-      await page.evaluate(async () => [
-        await Reflect.get(globalThis, "__flightState").file.text(),
-        await Reflect.get(globalThis, "__flightFile").text(),
-      ]),
-    ).toEqual(["data", "data"]);
+      await page.evaluate(async () => await Reflect.get(globalThis, "__flightFile").text()),
+    ).toBe("data");
     expect(await (await fetch(new URL("/counts", url))).json()).toEqual({
       ordinary: 1,
       stateful: 2,
       file: 1,
+      captured: 12,
     });
   } finally {
     await browser?.close();
@@ -253,6 +404,109 @@ test("validates projection markers and origin before action mutation", async () 
     true,
   );
   expect(result).toEqual({ statuses: [200, 400, 400, 400, 403], calls: 1 });
+});
+
+test("rejects oversized marked captured forms before mutation on both routes", async () => {
+  const id = "forge:file#0123456789abcdef01234567";
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    async function action(capture) { calls++; return capture.get("key").length; }
+    registerFlightFileFunction("0123456789abcdef01234567", action, 1);
+    let low = 16_330, high = 16_384;
+    while (low < high) {
+      const length = Math.ceil((low + high) / 2);
+      if (compatibleCaptures(projectFlightValues([new Map([["key", "x".repeat(length)]])]))) low = length;
+      else high = length - 1;
+    }
+    let rejected = false;
+    try { bindFlightFileFunction(action, new Map([["key", "x".repeat(low + 1)]])); } catch { rejected = true; }
+    const sizes = [];
+    for (const length of [low, low + 1]) {
+      const encoded = await encodeReply(projectFlightValues([new Map([["key", "x".repeat(length)]])]));
+      if (typeof encoded !== "string") throw Error("Expected text capture encoding");
+      sizes.push(new TextEncoder().encode(encoded).byteLength);
+    }
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const statuses = [];
+    for (const kind of ["action", "mapped"]) {
+      for (const length of [low, low + 1]) {
+        const [capture] = projectFlightValues([new Map([["key", "x".repeat(length)]])]);
+        const body = await encodeReply([await projectFlightFormValue(capture), new BrowserFormData()]);
+        body.set("$ACTION_FORGE_PROJECTION", "1");
+        const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+          method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body,
+        });
+        const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+        statuses.push(response.status);
+        await response.text();
+      }
+    }
+    console.log(JSON.stringify({ rejected, sizes, statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    rejected: true,
+    sizes: [16_384, 16_385],
+    statuses: [200, 400, 200, 400],
+    calls: 2,
+  });
+});
+
+test("marked results fail closed on unsupported File state without breaking text FormData", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (previous, fields) => {
+      calls++;
+      if (fields.get("kind") === "form") { const result = new FormData(); result.set("answer", "done"); return result; }
+      if (fields.get("kind") === "disguised") {
+        class DisguisedFormData extends FormData { *values() {} }
+        const result = new DisguisedFormData();
+        result.set("file", new File(["data"], "state.txt", { lastModified: 123 }));
+        return result;
+      }
+      if (fields.get("kind") === "override") {
+        const result = new FormData();
+        result.toJSON = () => new File(["data"], "state.txt", { lastModified: 123 });
+        return result;
+      }
+      const file = new File(["x".repeat(16_385)], "state.txt", { lastModified: 123 });
+      return { file };
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["file", "disguised", "override", "form"]) {
+      const body = new FormData();
+      body.set("0", '[0,"$K1"]');
+      body.set("_1_kind", kind);
+      body.set("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit" }, body,
+      }));
+      results.push([response.status, response.headers.get("x-forge-flight-form-state"), await response.text()]);
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result.calls).toBe(4);
+  expect(result.results.map((entry: unknown[]) => entry.slice(0, 2))).toEqual([
+    [500, null],
+    [500, null],
+    [500, null],
+    [200, null],
+  ]);
 });
 
 test("rejects noncanonical binary state metadata before action mutation", async () => {
