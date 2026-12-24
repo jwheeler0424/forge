@@ -931,16 +931,58 @@ struct ManyModuleProgress {
 }
 
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    let is_global_object = |expression: &Expression<'_>| {
+        matches!(expression.get_inner_expression(), Expression::Identifier(reference)
+            if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+    };
+    let is_function_literal = |expression: &Expression<'_>| {
+        matches!(
+            expression.get_inner_expression(),
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        )
+    };
     semantic.nodes().iter().any(|node| match node.kind() {
         AstKind::ImportExpression(_) => true,
         AstKind::IdentifierReference(reference) => {
-            reference.name == "require"
-                || (reference.name == "module"
-                    && resolved_symbol(semantic.scoping(), reference).is_none())
+            let Some(reference_id) = reference.reference_id.get() else {
+                return false;
+            };
+            let reference_info = scoping.get_reference(reference_id);
+            if reference_info.flags().is_value_as_type()
+                || !reference_info.is_value()
+                || reference_info.symbol_id().is_some()
+            {
+                return false;
+            }
+            match reference.name.as_str() {
+                "require" | "module" | "eval" | "Function" => true,
+                "globalThis" => !matches!(semantic.nodes().parent_kind(node.id()),
+                    AstKind::StaticMemberExpression(member) if member.object.span() == reference.span
+                ) && !matches!(semantic.nodes().parent_kind(node.id()),
+                    AstKind::ComputedMemberExpression(member) if member.object.span() == reference.span
+                ),
+                _ => false,
+            }
         }
-        AstKind::StaticMemberExpression(member) => member.property.name == "require",
+        AstKind::StaticMemberExpression(member) => {
+            matches!(member.property.name.as_str(), "require" | "createRequire")
+                || (member.property.name == "constructor" && is_function_literal(&member.object))
+                || (is_global_object(&member.object)
+                    && matches!(member.property.name.as_str(), "module" | "eval" | "Function"))
+        }
         AstKind::ComputedMemberExpression(member) => {
-            matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "require")
+            match member.expression.get_inner_expression() {
+                Expression::StringLiteral(name) => {
+                    (name.value == "require" || name.value == "createRequire")
+                        || (name.value == "constructor" && is_function_literal(&member.object))
+                        || (is_global_object(&member.object)
+                            && (name.value == "module"
+                                || name.value == "eval"
+                                || name.value == "Function"))
+                }
+                _ => is_global_object(&member.object) || is_function_literal(&member.object),
+            }
         }
         _ => false,
     })
