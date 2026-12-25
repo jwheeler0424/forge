@@ -997,7 +997,7 @@ ${
     if (typeof body === "string") throw new Error("Forge Flight requires multipart form encoding");
     body.append("$ACTION_FORGE_ARGUMENTS", "1");
   }
-  const response = await fetch(${nativeForms?.size ? `projectedForm && forms.get(location.pathname) === id ? location.pathname : ${literal(actionEndpoint)}` : literal(actionEndpoint)}, {
+  const response = await fetch(${nativeForms?.size ? `form && forms.get(location.pathname) === id ? location.pathname : ${literal(actionEndpoint)}` : literal(actionEndpoint)}, {
     method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
     headers: { ...(typeof body === "string" ? { "content-type": "text/plain" } : {}), "x-forge-flight-action": id }, body,
   });
@@ -1233,7 +1233,7 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
     else if (part === "0" || value.size > 16_384) throw new Error("Invalid form binary");
   }
   const root = models.get("1");
-  if (!Array.isArray(root) || (direct ? root.length < 1 || root.length > 32 : root.length !== 1)) throw new Error("Invalid form state");
+  if (!Array.isArray(root) || (direct ? root.length > 32 : root.length !== 1)) throw new Error("Invalid form state");
   if (!direct && root[0] === "$undefined" && [...parts.keys()].some(part => part !== "0" && part !== "1")) throw new Error("Invalid form state");
   const active = new Set();
   const complete = new Set();
@@ -1280,10 +1280,40 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
     complete.add(path);
   }
   for (const [part, model] of models) if (part !== "0") visit(model, "$" + part, 0);
+  let marker = "forge-undefined";
+  const serialized = JSON.stringify([...models.values()]);
+  while (serialized.includes(marker)) marker += "_";
+  function preserveUndefined(value) {
+    if (value === "$undefined") return marker;
+    if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) value[key] = preserveUndefined(value[key]);
+    }
+    return value;
+  }
+  for (const [part, model] of models) if (part !== "0") parts.set(part, JSON.stringify(preserveUndefined(model)));
   parts.set("0", '["$@1"]');
   const decoded = await decodeReply(parts);
   const bound = await decoded[0];
   if (!Array.isArray(bound) || bound.length !== root.length) throw new Error("Invalid form state");
+  const restored = new WeakSet();
+  function restoreUndefined(value) {
+    if (value === marker) return undefined;
+    if (!value || typeof value !== "object" || restored.has(value)) return value;
+    restored.add(value);
+    if (value instanceof Map) {
+      const entries = [...value];
+      value.clear();
+      for (const [key, item] of entries) value.set(restoreUndefined(key), restoreUndefined(item));
+    } else if (value instanceof Set) {
+      const entries = [...value];
+      value.clear();
+      for (const item of entries) value.add(restoreUndefined(item));
+    } else if (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype) {
+      for (const key of Object.keys(value)) value[key] = restoreUndefined(value[key]);
+    }
+    return value;
+  }
+  restoreUndefined(bound);
   if (direct) {
     projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in bound forms"); }, true);
     await encodeFlightFormState(bound);
@@ -1456,6 +1486,7 @@ export async function dispatchNativeForm(request) {
   if (!entry || !ownsFlightAction(id) || (entry.captures && request.headers.get("x-forge-flight-action") !== id)) return formError(404);
   const { action } = entry;
   if (request.headers.get("origin") !== url.origin || request.headers.get("sec-fetch-site") === "cross-site") return formError(403);
+  const actionId = request.headers.get("x-forge-flight-action");
   const type = request.headers.get("content-type") ?? "";
   if (!/^multipart\\/form-data\\s*;\\s*boundary=(?:"[\\w'+.()-]{1,70}"|[\\w'+.()-]{1,70})$/i.test(type) || !request.body) return formError(415);
   const length = request.headers.get("content-length");
@@ -1468,7 +1499,7 @@ export async function dispatchNativeForm(request) {
     if (length !== null && Number(length) !== body.bytes.byteLength) return formError(400);
     submitted = await new Response(body.bytes, { headers: { "content-type": type } }).formData();
   } catch { return formError(400); }
-  if (submitted.has("$ACTION_FORGE_PROJECTION")) {
+  if (actionId === id || submitted.has("$ACTION_FORGE_PROJECTION") || submitted.has("$ACTION_FORGE_ARGUMENTS")) {
     const headers = new Headers(request.headers);
     headers.set("x-forge-flight-action", id);
     return dispatchFlightServerFunction(new Request(request.url, {
@@ -1567,7 +1598,7 @@ export async function dispatchFlightServerFunction(request) {
       }
     } else model = JSON.parse(body);
     const ordinaryModel = multipart ? model.slice(0, -1) : model;
-    if (captures && !projectedForm && Array.isArray(model)) {
+    if (captures && !projectedForm && !projectedArgs && Array.isArray(model)) {
       const encoder = new TextEncoder();
       if (encoder.encode(JSON.stringify(ordinaryModel.slice(0, captures))).byteLength > 16_384 ||
           encoder.encode(JSON.stringify(ordinaryModel.slice(captures))).byteLength > 16_384) {
@@ -1583,6 +1614,8 @@ export async function dispatchFlightServerFunction(request) {
     if (projectedArgs) {
       const values = restoreFlightValues([args[0]], true)[0];
       if (!Array.isArray(values) || values.length < 2 || values.length < captures || values.length > captures + 32) return new Response(null, { status: 400 });
+      if (captures && (new TextEncoder().encode(JSON.stringify(ordinaryModel)).byteLength > 32_767 ||
+          !compatibleCaptures(values.slice(0, captures)) || !compatibleCaptures(args[0].slice(captures)))) return new Response(null, { status: 413 });
       await encodeFlightFormState(values);
       args = [...values, args[1]];
     }
@@ -1594,7 +1627,7 @@ export async function dispatchFlightServerFunction(request) {
       projectedForm = false;
     } else if (projectedForm) await encodeFlightFormState(args[0]);
     if (captures) projectFlightValues(args.slice(0, captures));
-    if (multipart && !projectedForm) projectFlightValues(args.slice(0, -1), true);
+    if (multipart && !projectedForm && !projectedArgs) projectFlightValues(args.slice(0, -1), true);
   } catch { return new Response(null, { status: 400 }); }
   try {
     request.signal.throwIfAborted();

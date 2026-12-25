@@ -127,7 +127,7 @@ test.each([false, true])(
           ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
           : flight,
       });
-      child = Bun.spawn(
+      const serverProcess = Bun.spawn(
         [
           process.execPath,
           "--no-install",
@@ -143,7 +143,8 @@ test.each([false, true])(
         ],
         { stdout: "pipe", stderr: "inherit" },
       );
-      const output = await child.stdout.getReader().read();
+      child = serverProcess;
+      const output = await serverProcess.stdout.getReader().read();
       const url = new TextDecoder().decode(output.value).trim();
       const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
       try {
@@ -173,7 +174,11 @@ test.each([false, true])(
             headers: { origin: new URL(url).origin, ...headers },
           });
         expect((await send(makeBody(), { "x-terminal": "yes" })).status).toBe(202);
-        const invalid = [
+        const invalid: {
+          status: number;
+          headers?: Record<string, string>;
+          mutate?: (body: FormData) => void;
+        }[] = [
           { status: 403, headers: { origin: "https://invalid.example" } },
           { status: 403, headers: { "sec-fetch-site": "cross-site" } },
           { status: 400, mutate: (body: FormData) => body.append(reference, "") },
@@ -214,13 +219,11 @@ test.each([false, true])(
           expect((await send(body, probe.headers)).status).toBe(probe.status);
           expect(await (await fetch(new URL("/calls", url))).json()).toBe(0);
         }
-        await page
-          .locator('input[type="file"]')
-          .setInputFiles({
-            name: "bound.txt",
-            mimeType: "text/plain",
-            buffer: Buffer.from("contents"),
-          });
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "bound.txt",
+          mimeType: "text/plain",
+          buffer: Buffer.from("contents"),
+        });
         const posted = page.waitForResponse((response) => response.request().method() === "POST");
         await page.getByRole("button", { name: "Submit bound" }).click();
         const response = await posted;
@@ -228,17 +231,20 @@ test.each([false, true])(
         expect(await response.text()).not.toContain("globalThis.__forgeNativeFormState=");
         expect(await (await fetch(new URL("/calls", url))).json()).toBe(1);
         await context.close();
+        const json = await send(makeBody(), { accept: "application/json" });
+        expect(json.status).toBe(200);
+        expect(json.headers.get("cache-control")).toBe("no-store");
+        expect(await json.json()).toBeNull();
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
         const tampered = await browser.newPage();
         tampered.setDefaultTimeout(8_000);
         await tampered.goto(url);
         await tampered.locator('button[data-hydrated="true"]').waitFor();
-        await tampered
-          .locator('input[type="file"]')
-          .setInputFiles({
-            name: "bound.txt",
-            mimeType: "text/plain",
-            buffer: Buffer.from("contents"),
-          });
+        await tampered.locator('input[type="file"]').setInputFiles({
+          name: "bound.txt",
+          mimeType: "text/plain",
+          buffer: Buffer.from("contents"),
+        });
         let changed = false;
         await tampered.route("**/*", async (route) => {
           const request = route.request();
@@ -252,8 +258,33 @@ test.each([false, true])(
         await tampered.getByRole("button", { name: "Submit bound" }).click();
         expect((await rejected).status()).toBe(400);
         expect(changed).toBe(true);
-        expect(await (await fetch(new URL("/calls", url))).json()).toBe(1);
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
         await tampered.close();
+        if (mapped) {
+          const terminal = await browser.newPage();
+          terminal.setDefaultTimeout(8_000);
+          await terminal.goto(url);
+          await terminal.locator('button[data-hydrated="true"]').waitFor();
+          await terminal.route("**/*", async (route) => {
+            const request = route.request();
+            await route.continue({
+              headers:
+                request.method() === "POST"
+                  ? { ...request.headers(), "x-terminal": "yes" }
+                  : request.headers(),
+            });
+          });
+          const response = terminal.waitForResponse(
+            (result) => result.request().method() === "POST",
+          );
+          await terminal.getByRole("button", { name: "Submit bound" }).click();
+          const terminalResponse = await response;
+          expect(new URL(terminalResponse.url()).pathname).toBe("/");
+          expect(terminalResponse.status()).toBe(202);
+          expect(await terminalResponse.text()).toBe("owned");
+          expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
+          await terminal.close();
+        }
         const hydrated = await browser.newPage();
         hydrated.setDefaultTimeout(8_000);
         const errors: string[] = [];
@@ -264,20 +295,20 @@ test.each([false, true])(
         });
         await hydrated.goto(url);
         await hydrated.locator('button[data-hydrated="true"]').waitFor();
-        await hydrated
-          .locator('input[type="file"]')
-          .setInputFiles({
-            name: "bound.txt",
-            mimeType: "text/plain",
-            buffer: Buffer.from("contents"),
-          });
+        await hydrated.locator('input[type="file"]').setInputFiles({
+          name: "bound.txt",
+          mimeType: "text/plain",
+          buffer: Buffer.from("contents"),
+        });
         const enhanced = hydrated.waitForResponse((result) => result.request().method() === "POST");
         await hydrated.getByRole("button", { name: "Submit bound" }).click();
-        expect((await enhanced).status()).toBe(200);
-        await expect.poll(async () => (await fetch(new URL("/calls", url))).json()).toBe(2);
+        const enhancedResponse = await enhanced;
+        expect(enhancedResponse.status()).toBe(200);
+        if (mapped) expect(new URL(enhancedResponse.url()).pathname).toBe("/");
+        await expect.poll(async () => (await fetch(new URL("/calls", url))).json()).toBe(3);
         await hydrated.reload();
         await hydrated.locator('button[data-hydrated="true"]').waitFor();
-        expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(3);
         expect(posts).toHaveLength(1);
         expect(errors).toEqual([]);
         await hydrated.close();
