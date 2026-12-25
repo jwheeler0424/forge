@@ -418,11 +418,18 @@ function hasUnprovenFlightUse(
               return current.parentPath?.node === parent.node;
             };
             for (const rootReference of rootBinding.referencePaths) {
-              const rootParent = rootReference.parentPath;
+              let rootValue = rootReference;
+              while (
+                rootValue.parentPath?.node.type === "ParenthesizedExpression" &&
+                rootValue.parentPath.node.expression === rootValue.node
+              )
+                rootValue = rootValue.parentPath;
+              const rootParent = rootValue.parentPath;
               if (
                 rootParent &&
                 rootParent.node === addChildren.node.callee &&
-                rootParent.node.object === rootReference.node
+                rootParent.node.object === rootValue.node &&
+                rootValue === rootReference
               )
                 continue;
               const parentProperty = rootParent?.parentPath;
@@ -437,7 +444,7 @@ function hasUnprovenFlightUse(
               const childBinding = childName && childDeclaration?.scope.getBinding(childName);
               if (
                 rootParent?.node.type !== "ArrowFunctionExpression" ||
-                rootParent.node.body !== rootReference.node ||
+                rootParent.node.body !== rootValue.node ||
                 parentProperty?.node.type !== "ObjectProperty" ||
                 parentProperty.node.computed ||
                 parentProperty.node.key?.name !== "getParentRoute" ||

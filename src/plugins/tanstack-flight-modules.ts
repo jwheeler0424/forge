@@ -1336,11 +1336,17 @@ const forms = new Map(${literal([...(nativeForms ?? [])])});
 const formLimit = 65_536;
 const formError = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
 const validFormKey = (key) => typeof key === "string" && key.length <= 2048 && (key.startsWith("p") || /^k\\d{1,32}$/.test(key));
-async function decodeFlightFormGraph(metadata, prefix, reference, key, id) {
+async function decodeFlightFormGraph(metadata, prefix, reference, key, id, direct = false) {
   const graph = metadata.get(prefix + "forge-state-v1");
-  if (typeof graph !== "string" || new TextEncoder().encode(graph).byteLength > 32_768 || metadata.size !== 4 ||
-      !metadata.has(reference) || !metadata.has("$ACTION_KEY") || !metadata.has(prefix + "0")) throw new Error("Invalid form graph metadata");
+  if (typeof graph !== "string" || new TextEncoder().encode(graph).byteLength > 32_768 || metadata.size !== (direct ? 3 : 4) ||
+      !metadata.has(reference) || metadata.has("$ACTION_KEY") === direct || !metadata.has(prefix + "0")) throw new Error("Invalid form graph metadata");
   const previous = decodeFlightFormState(JSON.parse(graph), false);
+  if (direct) {
+    const bound = [previous];
+    projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in bound forms"); }, true);
+    await encodeFlightFormState(bound);
+    return bound;
+  }
   await encodeFlightFormState([previous, key, id, 0]);
   return previous;
 }
@@ -1573,9 +1579,8 @@ export async function dispatchRegisteredNativeForm(request) {
     const entry = actions.get(model.id);
     if (!entry || entry.captures || !ownsFlightAction(id)) return fail(404);
     graph = metadata.has(prefix + "forge-state-v1");
-    if (boundDirect && graph) return fail(400);
     if (graph) {
-      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id);
+      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
       action = entry.action;
     } else {
       previous = await decodeFormBound(metadata, prefix, key, id, boundDirect);
@@ -1655,9 +1660,8 @@ export async function dispatchNativeForm(request) {
     if (!model || Object.keys(model).length !== 2 || model.id !== id || model.bound !== "$@1") return formError(400);
     if ([...metadata.keys()].some(name => name !== reference && name !== "$ACTION_KEY" && !name.startsWith(prefix))) return formError(400);
     graph = metadata.has(prefix + "forge-state-v1");
-    if (boundDirect && graph) return formError(400);
     if (graph) {
-      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id);
+      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
       state = [null, key, id, 0];
     } else {
       previous = await decodeFormBound(metadata, prefix, key, id, boundDirect);

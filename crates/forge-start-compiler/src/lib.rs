@@ -910,7 +910,7 @@ impl ManyModuleParts<'_, '_> {
             .iter()
             .find_map(|specifier| match specifier {
                 ImportDeclarationSpecifier::ImportSpecifier(named)
-                    if named.imported.name() == FACTORY =>
+                    if named.imported.name() == FACTORY && !named.import_kind.is_type() =>
                 {
                     Some(named.local.name.as_str())
                 }
@@ -3170,7 +3170,7 @@ fn valid_start_import(
     import.source.value == start_module
         && !import.import_kind.is_type()
         && import.with_clause.is_none()
-        && specifiers.len() == if middleware { 2 } else { 1 }
+        && specifiers.iter().filter(|specifier| !matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(named) if named.import_kind.is_type())).count() == if middleware { 2 } else { 1 }
         && specifiers.iter().any(|specifier| matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(named) if named.imported.name() == FACTORY && !named.import_kind.is_type()))
         && (!middleware || middleware_import_symbol(import).is_some())
 }

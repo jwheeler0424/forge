@@ -324,9 +324,9 @@ test.each([false, true])(
   30_000,
 );
 
-test.each([false, true])(
-  "Flight streams a gated action-free route in an action-capable build (router re-export: %s)",
-  async (reexportRouter) => {
+test.each([false, true, "parenthesized parent"] as const)(
+  "Flight streams a gated action-free route in an action-capable build (router variant: %s)",
+  async (routerVariant) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-route-stream-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -360,7 +360,13 @@ test.each([false, true])(
             });
             const plainRoute = createRoute({`,
             )
-            .replace("      plainRoute,", "      plainRoute,\n      streamRoute,"),
+            .replace("      plainRoute,", "      plainRoute,\n      streamRoute,")
+            .replaceAll(
+              "getParentRoute: () => rootRoute",
+              routerVariant === "parenthesized parent"
+                ? "getParentRoute: () => ((rootRoute))"
+                : "getParentRoute: () => rootRoute",
+            ),
         ),
         Bun.write(join(root, "src/stream.css"), ".stream-probe { color: rgb(34, 56, 78); }"),
         Bun.write(
@@ -388,7 +394,7 @@ test.each([false, true])(
         export function Form({ action }) { use(globalThis.__flightStreamGate.promise); return <form action={action}><button>Submit</button></form>; }`,
         ),
       ]);
-      if (reexportRouter) {
+      if (routerVariant === true) {
         await Bun.write(join(root, "src/router-core.tsx"), await Bun.file(routerPath).text());
         await Bun.write(routerPath, 'export { getRouter } from "./router-core";');
       }
@@ -488,6 +494,7 @@ test.each([
   "invoked route loader",
   "escaped route loader",
   "root children loader",
+  "parenthesized root children loader",
   "nested root alias loader",
   "nested child alias loader",
   "router lookup loader",
@@ -583,7 +590,7 @@ test.each([
               ${mode === "local router loader" || mode === "escaped local router loader" ? `const localRouter = assembleLocalRouter({ routeTree: rootRoute.addChildren([indexRoute]) });${mode === "escaped local router loader" ? " globalThis.__lateRouter = localRouter;" : ""}` : ""}
             globalThis.__lateStarted.resolve();
             use(globalThis.__lateGate.promise);
-              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "root children loader" ? "rootRoute.children[0].options.loader({ abortController: new AbortController() })" : mode === "nested root alias loader" ? "rootHolder.nested.route.children[0].options.loader({ abortController: new AbortController() })" : mode === "nested child alias loader" ? "childHolder().nested.route.options.getParentRoute().children[0].options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "escaped local router loader" ? 'globalThis.__lateRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "reused router factory loader" ? 'getRouter().routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
+              ${mode === "consumer action" ? "return <form action={increment}><button>Submit</button></form>;" : `return use(globalThis.__lateResult ??= ${mode === "invoked route loader" ? "indexRoute.options.loader({ abortController: new AbortController() })" : mode === "escaped route loader" ? "globalThis.__escapedRoute.options.loader({ abortController: new AbortController() })" : mode === "root children loader" ? "rootRoute.children[0].options.loader({ abortController: new AbortController() })" : mode === "parenthesized root children loader" ? "(rootRoute).children[0].options.loader({ abortController: new AbortController() })" : mode === "nested root alias loader" ? "rootHolder.nested.route.children[0].options.loader({ abortController: new AbortController() })" : mode === "nested child alias loader" ? "childHolder().nested.route.options.getParentRoute().children[0].options.loader({ abortController: new AbortController() })" : mode === "router lookup loader" ? 'router.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "local router loader" ? 'localRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "escaped local router loader" ? 'globalThis.__lateRouter.routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "reused router factory loader" ? 'getRouter().routesById["/"].options.loader({ abortController: new AbortController() })' : mode === "imported router loader" || mode === "imported nested router loader" || mode === "virtual imported router loader" ? "lateLoad()" : `${mode === "provider" ? "renderFlight" : "loadFlight"}()`});`}
           }
           const lateRoute = createRoute({
             getParentRoute: () => rootRoute,
@@ -592,7 +599,13 @@ test.each([
           });
           const plainRoute = createRoute({`,
             )
-            .replace("      plainRoute,", "      plainRoute,\n      lateRoute,"),
+            .replace("      plainRoute,", "      plainRoute,\n      lateRoute,")
+            .replaceAll(
+              "getParentRoute: () => rootRoute",
+              mode === "parenthesized root children loader"
+                ? "getParentRoute: () => ((rootRoute))"
+                : "getParentRoute: () => rootRoute",
+            ),
         ),
         Bun.write(
           join(root, "src/flight-provider.tsx"),
@@ -666,6 +679,7 @@ test.each([
       expect(await page.locator("form").isVisible()).toBe(true);
       if (
         mode === "root children loader" ||
+        mode === "parenthesized root children loader" ||
         mode === "nested root alias loader" ||
         mode === "nested child alias loader" ||
         mode === "large suspended form"

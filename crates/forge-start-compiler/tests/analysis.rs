@@ -2033,6 +2033,43 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
 }
 
 #[test]
+fn shared_dynamic_providers_allow_inline_types_in_start_import() {
+    let source = r"
+        import { type createServerFn as ServerFactory, createMiddleware, createServerFn as make, type Payload as Data } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = make().middleware([group]).handler(() => 'private-first');
+        export const second = make().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    assert_eq!(lowered.providers.len(), 2);
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert_eq!(caller.matches("globalThis.flip").count(), 1);
+        assert!(!caller.contains("private-"));
+        assert!(caller.contains("make"));
+    }
+    assert_eq!(
+        lowered.providers[0]
+            .provider
+            .code
+            .matches("globalThis.flip")
+            .count(),
+        1
+    );
+
+    for unsupported in [
+        source.replace("type Payload as Data", "type Payload as Data, extraRuntime"),
+        source.replace("import { type createServerFn", "import defaultExport, { type createServerFn"),
+        source.replace("createServerFn as make", "type createServerFn as make"),
+    ] {
+        assert!(
+            lower_many_server_functions_for_file(&unsupported, Syntax::Ts, "action.ts").is_err(),
+            "accepted unsupported import: {unsupported}"
+        );
+    }
+}
+
+#[test]
 fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_modules() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

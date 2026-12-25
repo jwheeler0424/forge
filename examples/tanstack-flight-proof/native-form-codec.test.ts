@@ -1900,6 +1900,163 @@ test("the sealed automatic dispatcher accepts React's ordinary bound form metada
   expect(result).toEqual({ handled: true, direct: true, calls: 1 });
 });
 
+test("dispatches one ordinary graph-bound argument on both native form paths", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const [value, fields] = args;
+      calls.push({ alias: value.nested === value.alias, own: Object.hasOwn(value, "missing"),
+        undefined: value.missing === undefined, field: fields.get("value"), count: args.length });
+    });
+    sealFlightServerFunctions();
+    const nested = { label: "ordinary" };
+    const graph = await encodeFlightFormState({ nested, alias: nested, missing: undefined });
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:forge-state-v1", graph);
+      fields.set("value", "ordinary");
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, direct: dispatched.direct });
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: [
+      { status: 200, direct: true },
+      { status: 200, direct: true },
+    ],
+    calls: Array.from({ length: 2 }, () => ({
+      alias: true,
+      own: true,
+      undefined: true,
+      field: "ordinary",
+      count: 2,
+    })),
+  });
+});
+
+test("dispatches React-rendered ordinary graph-bound forms on both native form paths", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const encoder = generated.replace(/^import .*?;\n/, "").replaceAll("export ", "");
+  const html = await run(`
+    import React from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    ${encoder}
+    const action = registerServerReference(async () => {}, "forge:action#submit", createFlightFormActionEncoder());
+    const form = React.createElement("form", { action: action.bind(null, { label: "ordinary" }) },
+      React.createElement("input", { name: "value", value: "submitted", readOnly: true }));
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(form)).text()));
+  `);
+  const entries: [string, string][] = [];
+  const unescape = (value: string) =>
+    value.replace(
+      /&(?:quot|#x27|lt|gt|amp);/g,
+      (entity) =>
+        ({ "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
+    );
+  await new HTMLRewriter()
+    .on("input", {
+      element(element) {
+        const name = element.getAttribute("name");
+        if (name !== null)
+          entries.push([unescape(name), unescape(element.getAttribute("value") ?? "")]);
+      },
+    })
+    .transform(new Response(html))
+    .text();
+  expect(entries.some(([name]) => name === "$ACTION_KEY")).toBe(false);
+  expect(entries.some(([name]) => name.endsWith(":forge-state-v1"))).toBe(true);
+  const result = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (value, fields) => { calls.push([value.label, fields.get("value")]); });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      for (const [name, value] of ${JSON.stringify(entries)}) fields.append(name, value);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, direct: dispatched.direct });
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: [
+      { status: 200, direct: true },
+      { status: 200, direct: true },
+    ],
+    calls: [
+      ["ordinary", "submitted"],
+      ["ordinary", "submitted"],
+    ],
+  });
+});
+
+test("rejects unsafe ordinary graph-bound metadata on both native form paths", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; });
+    sealFlightServerFunctions();
+    const valid = await encodeFlightFormState({ value: "ordinary" });
+    const graphs = [
+      await encodeFlightFormState({ nested: new Blob(["data"]) }),
+      await encodeFlightFormState(new Map([["file", new File(["data"], "file.txt")]])),
+      await encodeFlightFormState(new Set([new Uint8Array([1, 2])])),
+      "not json",
+      JSON.stringify([[5, 0], [[0, [[5, 0]]]]]),
+      JSON.stringify([[0], [[0, []]]]),
+      "x".repeat(32_769),
+    ];
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      for (const variant of [...graphs.map((graph) => ({ graph })),
+        { graph: valid, extra: true }, { graph: valid, duplicate: true },
+        { graph: valid, wrongId: true }, { graph: valid, invalidKey: true }]) {
+        const fields = new FormData();
+        fields.set("$ACTION_REF_forge", "");
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: variant.wrongId ? "forge:action#other" : "forge:action#submit", bound: "$@1" }));
+        fields.set("$ACTION_forge:forge-state-v1", variant.graph);
+        if (variant.extra) fields.set("$ACTION_forge:extra", "1");
+        if (variant.duplicate) fields.append("$ACTION_forge:forge-state-v1", variant.graph);
+        if (variant.invalidKey) fields.set("$ACTION_KEY", "invalid");
+        const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+        const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+        statuses.push((dispatched.response ?? dispatched).status ?? 200);
+      }
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    statuses: [...Array(9).fill(400), 404, ...Array(12).fill(400)],
+    calls: 0,
+  });
+});
+
 test("dispatches empty ordinary bound arrays on both native form paths", async () => {
   const generated = createTanStackFlightModules({
     root,

@@ -153,8 +153,9 @@ upstream SSR and provider identity, not arbitrary opaque loader behavior.
 Shared dynamic providers conservatively reject additional unproven static runtime
 imports, dynamic imports, `require`, and `createRequire` with
 `SharedDynamicMiddlewareRuntimeImport` until the module graph can be proved safe.
-Explicit `import type` is allowed, but inline type specifiers in an import are
-conservatively rejected.
+Explicit `import type` is allowed, as are inline type-only specifiers alongside
+the supported existing Start runtime import. Standalone inline-type imports
+remain rejected when their evaluation or side effects are unproven.
 
 The [compiler tests](./tests/analysis.rs) cover stable conditional selectors,
 including `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`
