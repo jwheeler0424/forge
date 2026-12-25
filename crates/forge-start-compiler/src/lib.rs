@@ -1079,6 +1079,45 @@ fn has_computed_loader_pattern<'a>(
     false
 }
 
+fn has_own_primitive_constructor(expression: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
+        return false;
+    };
+    let mut found = false;
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return false;
+        };
+        let Some(name) = (match &property.key {
+            PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
+            PropertyKey::StaticStringLiteral(name) => name.value.as_str(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if property.shorthand
+            || name == "__proto__"
+            || !matches!(
+                property.value.get_inner_expression(),
+                Expression::StringLiteral(_)
+                    | Expression::NumericLiteral(_)
+                    | Expression::BigIntLiteral(_)
+                    | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral(_)
+            )
+        {
+            return false;
+        }
+        if name == "constructor" {
+            if found {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     let is_global_object = |expression: &Expression<'_>| {
@@ -1140,15 +1179,19 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
         }
         AstKind::StaticMemberExpression(member) => {
             matches!(member.property.name.as_str(), "require" | "createRequire")
-                || (member.property.name == "constructor" && is_function_literal(&member.object))
+                || (member.property.name == "constructor" && !has_own_primitive_constructor(&member.object))
+                || (member.property.name == "_load"
+                    && is_process_module_loader_context(&member.object, scoping))
                 || (is_global_object(&member.object)
                     && matches!(member.property.name.as_str(), "module" | "eval" | "Function"))
         }
         AstKind::ComputedMemberExpression(member) => {
             match member.expression.get_inner_expression() {
                 Expression::StringLiteral(name) => {
-                    (name.value == "require" || name.value == "createRequire")
-                        || (name.value == "constructor" && is_function_literal(&member.object))
+                    (name.value == "require" || name.value == "createRequire"
+                        || (name.value == "constructor" && !has_own_primitive_constructor(&member.object)))
+                        || (name.value == "_load"
+                            && is_process_module_loader_context(&member.object, scoping))
                         || (is_global_object(&member.object)
                             && (name.value == "module"
                                 || name.value == "eval"

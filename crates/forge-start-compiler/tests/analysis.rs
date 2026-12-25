@@ -1858,6 +1858,88 @@ fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
 }
 
 #[test]
+fn shared_dynamic_providers_allow_own_primitive_constructor_properties() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut rejected = Vec::new();
+    for expression in [
+        "({ constructor: 42 }).constructor",
+        "({ constructor: 42 })['constructor']",
+        "({ constructor: 'value' }).constructor",
+        "({ constructor: true }).constructor",
+        "({ constructor: null }).constructor",
+        "({ constructor: 42n }).constructor",
+        "({ other: 'safe', 'constructor': 42 }).constructor",
+    ] {
+        let result = lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        );
+        if result.is_err() {
+            rejected.push((expression, result));
+        }
+    }
+    assert!(rejected.is_empty(), "rejected own primitives: {rejected:?}");
+}
+
+#[test]
+fn shared_dynamic_providers_reject_unproven_constructor_properties() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    for expression in [
+        "({ constructor: () => 1 }).constructor",
+        "({ constructor: {} }).constructor",
+        "((value) => ({ constructor: value }).constructor)(42)",
+        "({ constructor: globalThis.value }).constructor",
+        "({ constructor: globalThis.value })['constructor']",
+        "({ ['constructor']: 42 }).constructor",
+        "({ ['constructor']: 42 })['constructor']",
+        "({ constructor: 42, ['other']: 1 }).constructor",
+        "({ constructor: 42, ...{} }).constructor",
+        "({ constructor: 42, ...{} })['constructor']",
+        "({ constructor: 42, get value() { return 1 } }).constructor",
+        "({ constructor: 42, set value(value) {} }).constructor",
+        "({ constructor: 42, method() {} }).constructor",
+        "((value) => ({ constructor: 42, value }).constructor)(1)",
+        "({ constructor: 42, constructor: () => 1 }).constructor",
+        "({ constructor: () => 1, constructor: 42 }).constructor",
+        "({ constructor: 1, constructor: 42 }).constructor",
+        "({ constructor: 1, constructor: 42 })['constructor']",
+        "({ __proto__: null, constructor: 42 }).constructor",
+        "({ __proto__: null, constructor: 42 })['constructor']",
+        "({ '__proto__': null, constructor: 42 }).constructor",
+        "({ constructor: 42 }).constructor.constructor",
+        "(() => { const value = ({ constructor: 42 }).constructor; return value.constructor; })()",
+        "(() => { const value = { constructor: 42 }; return value.constructor; })()",
+        "(() => { const ctor = (() => {}).constructor; return ctor; })()",
+        "(() => {}).constructor('return require(\"./action\")')()",
+        "(() => {})[globalThis.key]('return require(\"./action\")')()",
+        "((loader) => loader('./action'))(require)",
+    ] {
+        assert_eq!(
+            lower_many_server_functions_for_file(
+                &source.replace("HANDLER", expression),
+                Syntax::Ts,
+                "action.ts",
+            ),
+            Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+            "{expression}",
+        );
+    }
+}
+
+#[test]
 fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
@@ -1870,6 +1952,9 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
     for expression in [
         "(() => { const { require: loader } = globalThis; return loader('./action'); })()",
         "(() => { let loader; ({ require: loader } = globalThis); return loader('./action'); })()",
+        "process.getBuiltinModule('module')._load('./action')",
+        "process.getBuiltinModule('module')['_load']('./action')",
+        "globalThis.process.getBuiltinModule('node:module')._load('./action')",
         "(() => { const { createRequire: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts').first === first; })()",
         "(() => { const { ['createRequire']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts'); })()",
         "process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('node:path')",
@@ -1892,6 +1977,7 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
         "Function(\"return require('./action')\")()",
         "new Function(\"return require('./action')\")()",
         "(() => {}).constructor(\"return require('./action')\")()",
+        "({}).constructor.constructor(\"return import('./action')\")()",
         "(() => {})['constructor'](\"return require('./action')\")()",
         "(() => {})[globalThis.constructorName](\"return require('./action')\")()",
         "globalThis[globalThis.loaderName]('./action')",
@@ -1931,6 +2017,8 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         "(() => { const { [globalThis.key]: value } = { answer: 42 }; return value; })()",
         "process.env[globalThis.key]",
         "((process) => process.getBuiltinModule('module')[process.key])({ key: 'answer', getBuiltinModule: () => ({ answer: 42 }) })",
+        "((process) => process.getBuiltinModule('module')._load(42))({ getBuiltinModule: () => ({ _load: (value: number) => value }) })",
+        "((process) => process.getBuiltinModule('module')['_load'](42))({ getBuiltinModule: () => ({ _load: (value: number) => value }) })",
         "(() => { const { require: loader } = { require: (value: number) => value }; return loader(1); })()",
         "(() => { const { createRequire: load } = { createRequire: (value: number) => value }; return load(1); })()",
         "(({ createRequire: load }) => load(1))({ createRequire: (value: number) => value })",

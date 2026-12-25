@@ -1341,7 +1341,6 @@ test.each([
           join(root, "src/flight-provider.tsx"),
           `
         import { renderServerComponent } from "@tanstack/react-start/rsc";
-        ${binaryState && kind === "file" ? richStateHelpers : ""}
         ${
           kind === "file"
             ? 'import { increment, direct } from "./native-form-action";'
@@ -1364,7 +1363,7 @@ test.each([
         });`
         }
         import { Form } from "../counter";
-        export const renderFlight = () => renderServerComponent(<Form action={increment} direct={direct}${binaryState ? " initial={richValue(0)}" : ""} />);
+        export const renderFlight = () => renderServerComponent(<Form action={increment} direct={direct} />);
       `,
         ),
         Bun.write(
@@ -1373,8 +1372,8 @@ test.each([
         "use client";
         import { useActionState, useEffect, useState } from "react";
         ${richStateHelpers}
-        export function Form({ action, direct, initial }) {
-          const [state, submit] = useActionState(action, ${undefinedState ? "undefined" : binaryState ? "initial" : richState ? "richValue(0)" : negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
+        export function Form({ action, direct }) {
+          const [state, submit] = useActionState(action, ${undefinedState ? "undefined" : richState ? "richValue(0)" : negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
           return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly /><input name="upload" type="file" />
@@ -1466,7 +1465,9 @@ test.each([
         expect(await page.locator("#state").textContent()).toBe("0");
         if (richState) expect(await page.locator("#rich-state").textContent()).toBe("valid");
         if (binaryState) {
-          expect(await page.locator("#state-form").getAttribute("action")).toBe(permalink ?? "");
+          expect(await page.locator("#state-form").getAttribute("action")).toBe(
+            "javascript:throw new Error('React form unexpectedly submitted.')",
+          );
           expect(await page.locator('#state-form input[name^="$ACTION_"]').count()).toBe(0);
           const nativePosts: string[] = [];
           page.on("request", (request) => {
