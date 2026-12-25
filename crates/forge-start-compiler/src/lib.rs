@@ -931,6 +931,72 @@ struct ManyModuleProgress {
     shared_actions: String,
 }
 
+fn is_safe_create_require_object(expression: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
+        return false;
+    };
+    let mut found = false;
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return false;
+        };
+        let Some(name) = property.key.static_name() else {
+            return false;
+        };
+        if name == "createRequire" {
+            if !matches!(property.value.get_inner_expression(),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn has_unproven_create_require_pattern<'a>(
+    span: Span,
+    mut ancestors: impl Iterator<Item = AstKind<'a>>,
+) -> bool {
+    while let Some(ancestor) = ancestors.next() {
+        match ancestor {
+            AstKind::VariableDeclarator(declaration) => {
+                if let Some(init) = &declaration.init {
+                    return declaration.id.span() != span || !is_safe_create_require_object(init);
+                }
+                return !ancestors.any(|parent| matches!(parent,
+                    AstKind::VariableDeclaration(declaration) if declaration.declare));
+            }
+            AstKind::FormalParameters(parameters) => {
+                if matches!(parameters.kind, oxc_ast::ast::FormalParameterKind::Signature) {
+                    return false;
+                }
+                let Some(index) = parameters.items.iter().position(|parameter| {
+                    parameter.pattern.span() == span
+                }) else {
+                    return true;
+                };
+                for parent in ancestors.by_ref() {
+                    let function_span = match parent {
+                        AstKind::Function(function) if function.body.is_none() => return false,
+                        AstKind::Function(function) => function.span,
+                        AstKind::ArrowFunctionExpression(function) => function.span,
+                        _ => continue,
+                    };
+                    let parent = ancestors.find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)));
+                    return !matches!(parent, Some(AstKind::CallExpression(call))
+                        if call.callee.get_inner_expression().span() == function_span
+                            && call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
+                            && call.arguments.get(index).and_then(|argument| argument.as_expression()).is_some_and(is_safe_create_require_object));
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     let is_global_object = |expression: &Expression<'_>| {
@@ -945,6 +1011,20 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     };
     semantic.nodes().iter().any(|node| match node.kind() {
         AstKind::ImportExpression(_) => true,
+        AstKind::ObjectPattern(pattern)
+            if pattern.properties.iter().any(|property| {
+                property.key.static_name().is_some_and(|name| name == "createRequire")
+            }) =>
+        {
+            has_unproven_create_require_pattern(pattern.span, semantic.nodes().ancestor_kinds(node.id()))
+        }
+        AstKind::AssignmentTargetPropertyProperty(property)
+            if property.name.static_name().is_some_and(|name| name == "createRequire") =>
+        {
+            true
+        }
+        AstKind::AssignmentTargetPropertyIdentifier(property)
+            if property.binding.name == "createRequire" => true,
         AstKind::IdentifierReference(reference) => {
             let Some(reference_id) = reference.reference_id.get() else {
                 return false;

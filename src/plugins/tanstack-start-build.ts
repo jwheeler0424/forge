@@ -2999,6 +2999,10 @@ export async function buildTanStackStart({
               export async function delegateNativeForm(request, next) {
                 const state = await dispatchNativeForm(request);
                 if (state instanceof Response) return state;
+                if (state.direct) {
+                  if (request.headers.get("accept") === "application/json") return nativeFormJsonResponse(null);
+                  return next({ context: { __forgeNativeFormExecuted: true } });
+                }
                 if (request.headers.get("accept") === "application/json") {
                   return nativeFormJsonResponse(state[0]);
                 }

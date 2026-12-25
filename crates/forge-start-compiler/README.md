@@ -127,29 +127,34 @@ An isolated action may import `createMiddleware` from the selected Start package
 declare private constants initialized directly with
 `createMiddleware({ type: 'function' })`, and attach them with `.middleware(...)`.
 The supported graph includes inline client and server callbacks and arrays of
-earlier middleware. Callers preserve the client graph and omit server callbacks;
-the provider keeps the full graph. Bindings are checked and middleware runs in
-list order through Start's runtime.
+earlier middleware. For this isolated-action path, callers preserve the client
+graph and omit server callbacks; the provider keeps the full graph. Bindings
+are checked and middleware runs in list order through Start's runtime.
 
 Multi-action modules support separate direct exports with inline handlers and
 optional inline validators. Actions can share the static function middleware
-described above. Browser and SSR callers emit shared client middleware once and
-omit server callbacks; each provider keeps only its action's middleware graph.
-Cross-action references, opaque middleware graphs, and other private declarations
-are rejected. App modules can import or re-export generated callers; arbitrary
-package graph lowering is not implemented.
+described above. Browser callers emit shared client middleware once and omit
+server callbacks. Older static SSR projection paths can omit server callbacks
+too; the shared dynamic case below retains them in SSR. Cross-action references,
+opaque middleware graphs, and other private declarations are rejected. App
+modules can import or re-export generated callers; arbitrary package graph
+lowering is not implemented.
 
 For multiple actions in the same module, a statically known nested mixed
 middleware graph with a runtime global selector can share a canonical provider.
+In this shared dynamic case, the SSR caller retains server callbacks and action
+validators, matching pinned upstream; the browser projection excludes server
+code and private imports.
 The [multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
 compares upstream and Forge selector evaluation order, middleware identity, and
 calls across SSR, browser, and provider projections. It also checks SSR and
 browser RPC, including an action named `options`. A global-loader case matches
 upstream SSR and provider identity, not arbitrary opaque loader behavior.
 Shared dynamic providers conservatively reject additional unproven static runtime
-imports, dynamic imports, and `require` with `SharedDynamicMiddlewareRuntimeImport`
-until the module graph can be proved safe. Explicit `import type` is allowed,
-but inline type specifiers in an import are conservatively rejected.
+imports, dynamic imports, `require`, and `createRequire` with
+`SharedDynamicMiddlewareRuntimeImport` until the module graph can be proved safe.
+Explicit `import type` is allowed, but inline type specifiers in an import are
+conservatively rejected.
 
 The [compiler tests](./tests/analysis.rs) cover stable conditional selectors,
 including `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`

@@ -991,7 +991,7 @@ test("React recreates unbound encoder promises and does not fall back on undefin
   });
 });
 
-test("the sealed automatic dispatcher rejects React's ordinary bound form metadata", async () => {
+test("the sealed automatic dispatcher accepts React's ordinary bound form metadata", async () => {
   const html = await run(`
     import React from "react";
     import { renderToReadableStream } from "react-dom/server";
@@ -1002,17 +1002,31 @@ test("the sealed automatic dispatcher rejects React's ordinary bound form metada
     console.log(JSON.stringify(await new Response(await renderToReadableStream(form)).text()));
   `);
   const entries: [string, string][] = [];
+  const unescape = (value: string) =>
+    value.replace(
+      /&(?:quot|#x27|lt|gt|amp);/g,
+      (entity) =>
+        ({ "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" })[entity]!,
+    );
   await new HTMLRewriter()
     .on("input", {
       element(element) {
         const name = element.getAttribute("name");
-        if (name) entries.push([name, element.getAttribute("value") ?? ""]);
+        if (name) entries.push([unescape(name), unescape(element.getAttribute("value") ?? "")]);
       },
     })
     .transform(new Response(html))
     .text();
   expect(entries.some(([name]) => name.startsWith("$ACTION_REF_"))).toBe(true);
   expect(entries.some(([name]) => name === "$ACTION_KEY")).toBe(false);
+  expect(JSON.parse(entries.find(([name]) => name.endsWith(":0"))![1])).toEqual({
+    id: "forge:action#submit",
+    bound: "$@1",
+  });
+  expect(JSON.parse(entries.find(([name]) => name.endsWith(":1"))![1])).toEqual([
+    "first",
+    "second",
+  ]);
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
     "rsc",
     "forge-start:flight-functions",
@@ -1020,17 +1034,19 @@ test("the sealed automatic dispatcher rejects React's ordinary bound form metada
   const result = await run(
     `${generated}
     let calls = 0;
-    registerFlightServerFunction("submit", async () => { calls++; });
+    registerFlightServerFunction("submit", async (first, second, fields) => {
+      if (first === "first" && second === "second" && fields.get("value") === "ordinary") calls++;
+    });
     sealFlightServerFunctions();
     const fields = new FormData();
     for (const [name, value] of ${JSON.stringify(entries)}) fields.append(name, value);
     const result = await dispatchRegisteredNativeForm(new Request("https://example.test/", {
       method: "POST", headers: { origin: "https://example.test" }, body: fields,
     }));
-    console.log(JSON.stringify({ handled: result.handled, status: result.response?.status, calls }));`,
+    console.log(JSON.stringify({ handled: result.handled, direct: result.direct, calls }));`,
     true,
   );
-  expect(result).toEqual({ handled: true, status: 400, calls: 0 });
+  expect(result).toEqual({ handled: true, direct: true, calls: 1 });
 });
 
 test("Flight decoding cannot selectively encode stateful references or recover File metadata", async () => {

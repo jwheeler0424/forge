@@ -44,6 +44,256 @@ async function runGeneratedFlightScript(source: string) {
 }
 
 test.each([false, true])(
+  "Forge submits ordinary bound forms in Chrome (mapped: %s)",
+  async (mapped) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-bound-form-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      const packagePath = join(root, "package.json");
+      const packageJson = await Bun.file(packagePath).json();
+      await Promise.all([
+        Bun.write(
+          join(root, "src/native-form-action.ts"),
+          `"use server";
+        export async function increment(first, second, data) {
+          if (first !== "first" || second.label !== "second" || data.get("value") !== "submitted") throw Error("Invalid arguments");
+          if (!(second.date instanceof Date) || second.date.toISOString() !== "2024-01-02T03:04:05.000Z" || !(second.map instanceof Map) || second.map.get("key") !== "value") throw Error("Invalid rich arguments");
+          const upload = data.get("upload");
+          if (!(upload instanceof File) || upload.name !== "bound.txt" || await upload.text() !== "contents") throw Error("Invalid upload");
+          globalThis.__boundFormCalls = (globalThis.__boundFormCalls ?? 0) + 1;
+        }`,
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+        import { renderServerComponent } from "@tanstack/react-start/rsc";
+        import { increment } from "./native-form-action";
+        import { Form } from "../counter";
+        export const renderFlight = () => renderServerComponent(<Form action={increment} />);`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+        import { useEffect, useState } from "react";
+        export function Form({ action }) {
+          const [hydrated, setHydrated] = useState(false);
+          useEffect(() => setHydrated(true), []);
+          return <form action={action.bind(null, "first", { label: "second", date: new Date("2024-01-02T03:04:05.000Z"), map: new Map([["key", "value"]]) })}>
+            <input name="value" value="submitted" readOnly /><input name="upload" type="file" /><button data-hydrated={hydrated}>Submit bound</button>
+          </form>;
+        }`,
+        ),
+        Bun.write(
+          packagePath,
+          JSON.stringify({
+            ...packageJson,
+            imports: {
+              "#bound-handler": {
+                browser: "./src/bound-handler.browser.ts",
+                default: "./src/bound-handler.server.ts",
+              },
+            },
+          }),
+        ),
+        Bun.write(join(root, "src/bound-handler.browser.ts"), "export const options = {};"),
+        Bun.write(
+          join(root, "src/bound-handler.server.ts"),
+          `${mapped ? 'import { delegateNativeForm } from "forge-start:native-forms";' : ""}
+        const handlers = { POST: ({ request, next }) => request.headers.has("x-terminal")
+          ? new Response("owned", { status: 202 }) : ${mapped ? "delegateNativeForm(request, next)" : "next()"} };
+        export const options = Object.fromEntries([["server", { handlers }]]);`,
+        ),
+        Bun.write(
+          routerPath,
+          `import { options as boundOptions } from "#bound-handler";\n${router}`.replace(
+            '  path: "/",\n  staleTime: Infinity,',
+            '  path: "/",\n  ...boundOptions,\n  staleTime: Infinity,',
+          ),
+        ),
+      ]);
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: mapped
+          ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
+          : flight,
+      });
+      child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+      import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        if (new URL(request.url).pathname === "/calls") return Response.json(globalThis.__boundFormCalls ?? 0);
+        return handler.fetch(request);
+      } });
+      console.log(server.url.href);`,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      const output = await child.stdout.getReader().read();
+      const url = new TextDecoder().decode(output.value).trim();
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const context = await browser.newContext({ javaScriptEnabled: false });
+        const page = await context.newPage();
+        page.setDefaultTimeout(8_000);
+        await page.goto(url);
+        expect(await page.locator('input[name="$ACTION_KEY"]').count()).toBe(0);
+        expect(await page.locator('input[name^="$ACTION_REF_"]').count()).toBe(1);
+        const entries: [string, string][] = [];
+        for (const input of await page.locator('form input:not([type="file"])').all()) {
+          const name = await input.getAttribute("name");
+          if (name) entries.push([name, (await input.getAttribute("value")) ?? ""]);
+        }
+        const reference = entries.find(([name]) => name.startsWith("$ACTION_REF_"))![0];
+        const prefix = "$ACTION_" + reference.slice(12) + ":";
+        const makeBody = () => {
+          const body = new FormData();
+          for (const [name, value] of entries) body.append(name, value);
+          body.set("upload", new File(["contents"], "bound.txt"));
+          return body;
+        };
+        const send = (body: FormData, headers: Record<string, string> = {}) =>
+          fetch(url, {
+            method: "POST",
+            body,
+            headers: { origin: new URL(url).origin, ...headers },
+          });
+        expect((await send(makeBody(), { "x-terminal": "yes" })).status).toBe(202);
+        const invalid = [
+          { status: 403, headers: { origin: "https://invalid.example" } },
+          { status: 403, headers: { "sec-fetch-site": "cross-site" } },
+          { status: 400, mutate: (body: FormData) => body.append(reference, "") },
+          { status: 400, mutate: (body: FormData) => body.set("$ACTION_KEY", "invalid") },
+          {
+            status: 400,
+            mutate: (body: FormData) => body.set(prefix + "1", JSON.stringify(Array(33).fill("x"))),
+          },
+          {
+            status: 400,
+            mutate: (body: FormData) => body.set(prefix + "1", '["first",{"constructor":{}}]'),
+          },
+          { status: 400, mutate: (body: FormData) => body.set(prefix + "1", '["first","$9"]') },
+          {
+            status: 400,
+            mutate: (body: FormData) =>
+              body.set(
+                prefix + "1",
+                JSON.stringify(["first", { nested: Array.from({ length: 17_000 }, () => 1) }]),
+              ),
+          },
+          {
+            status: mapped ? 400 : 404,
+            mutate: (body: FormData) =>
+              body.set(prefix + "0", JSON.stringify({ id: "forge:action#unknown", bound: "$@1" })),
+          },
+          { status: 400, mutate: (body: FormData) => body.set(prefix + "forge-state-v1", "{}") },
+          {
+            status: 400,
+            mutate: (body: FormData) => {
+              for (let index = 0; index < 130; index++) body.append("field" + index, "x");
+            },
+          },
+        ];
+        for (const probe of invalid) {
+          const body = makeBody();
+          probe.mutate?.(body);
+          expect((await send(body, probe.headers)).status).toBe(probe.status);
+          expect(await (await fetch(new URL("/calls", url))).json()).toBe(0);
+        }
+        await page
+          .locator('input[type="file"]')
+          .setInputFiles({
+            name: "bound.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("contents"),
+          });
+        const posted = page.waitForResponse((response) => response.request().method() === "POST");
+        await page.getByRole("button", { name: "Submit bound" }).click();
+        const response = await posted;
+        expect(response.status()).toBe(200);
+        expect(await response.text()).not.toContain("globalThis.__forgeNativeFormState=");
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(1);
+        await context.close();
+        const tampered = await browser.newPage();
+        tampered.setDefaultTimeout(8_000);
+        await tampered.goto(url);
+        await tampered.locator('button[data-hydrated="true"]').waitFor();
+        await tampered
+          .locator('input[type="file"]')
+          .setInputFiles({
+            name: "bound.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("contents"),
+          });
+        let changed = false;
+        await tampered.route("**/*", async (route) => {
+          const request = route.request();
+          if (request.method() !== "POST") return route.continue();
+          const body = request.postDataBuffer()!.toString();
+          const altered = body.replace('"second"', '"$@999"');
+          changed = altered !== body;
+          await route.continue({ postData: altered });
+        });
+        const rejected = tampered.waitForResponse((result) => result.request().method() === "POST");
+        await tampered.getByRole("button", { name: "Submit bound" }).click();
+        expect((await rejected).status()).toBe(400);
+        expect(changed).toBe(true);
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(1);
+        await tampered.close();
+        const hydrated = await browser.newPage();
+        hydrated.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        const posts: string[] = [];
+        hydrated.on("pageerror", (error) => errors.push(error.message));
+        hydrated.on("request", (request) => {
+          if (request.method() === "POST") posts.push(request.url());
+        });
+        await hydrated.goto(url);
+        await hydrated.locator('button[data-hydrated="true"]').waitFor();
+        await hydrated
+          .locator('input[type="file"]')
+          .setInputFiles({
+            name: "bound.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("contents"),
+          });
+        const enhanced = hydrated.waitForResponse((result) => result.request().method() === "POST");
+        await hydrated.getByRole("button", { name: "Submit bound" }).click();
+        expect((await enhanced).status()).toBe(200);
+        await expect.poll(async () => (await fetch(new URL("/calls", url))).json()).toBe(2);
+        await hydrated.reload();
+        await hydrated.locator('button[data-hydrated="true"]').waitFor();
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
+        expect(posts).toHaveLength(1);
+        expect(errors).toEqual([]);
+        await hydrated.close();
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      child?.kill();
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each([false, true])(
   "Flight streams a gated action-free route in an action-capable build (router re-export: %s)",
   async (reexportRouter) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-route-stream-"));
@@ -406,6 +656,72 @@ test.each([
   },
   30_000,
 );
+
+test("Flight hydrated multipart arguments are bounded before action execution", async () => {
+  const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const [output, error, exit] = await runGeneratedFlightScript(`${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (...args) => {
+      if (args.length !== 33 || args.at(-1).get("value") !== "submitted") throw Error("Invalid arguments");
+      calls++;
+    });
+    sealFlightServerFunctions();
+    const send = async (args, options = {}) => {
+      const body = new FormData();
+      body.set("0", JSON.stringify([...args, "$K1"]));
+      body.set("_1_value", "submitted");
+      if (options.duplicate) body.append("0", "[]");
+      if (options.reserved) body.set("_1_$ACTION_KEY", "p/form");
+      if (options.marker) body.append("$ACTION_FORGE_ARGUMENTS", options.marker);
+      if (options.duplicateMarker) body.append("$ACTION_FORGE_ARGUMENTS", "1");
+      if (options.conflictingMarker) body.append("$ACTION_FORGE_PROJECTION", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: options.origin ?? "https://example.test", "x-forge-flight-action": options.id ?? "forge:action#submit" }, body,
+      }));
+      return [response.status, calls];
+    };
+    const valid = Array(32).fill("value");
+    let deep = "value";
+    for (let index = 0; index < 262; index++) deep = [deep];
+    const results = [];
+    results.push(await send(Array(33).fill("value")));
+    results.push(await send([{ constructor: {} }]));
+    results.push(await send(["$@999"]));
+    results.push(await send([Array(17000).fill(1)]));
+    results.push(await send([deep]));
+    results.push(await send(valid, { duplicate: true }));
+    results.push(await send(valid, { reserved: true }));
+    results.push(await send([valid], { marker: "2" }));
+    results.push(await send([valid], { marker: "1", duplicateMarker: true }));
+    results.push(await send([valid], { marker: "1", conflictingMarker: true }));
+    results.push(await send([Array(33).fill("value")], { marker: "1" }));
+    results.push(await send([[{ $forge: ["Map", "invalid"] }, "value"]], { marker: "1" }));
+    results.push(await send(valid, { origin: "https://invalid.example" }));
+    results.push(await send(valid, { id: "forge:action#unknown" }));
+    results.push(await send(valid));
+    console.log(JSON.stringify(results));`);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual([
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [400, 0],
+    [403, 0],
+    [404, 0],
+    [200, 1],
+  ]);
+});
 
 test("Flight registered form dispatch leaves ordinary multipart uploads untouched", async () => {
   const generated = createTanStackFlightModules({ root: import.meta.dir, boundaries: [] }).source(

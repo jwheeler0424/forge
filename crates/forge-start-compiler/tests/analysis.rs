@@ -1857,6 +1857,13 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
     for expression in [
         "(() => { const { require: loader } = globalThis; return loader('./action'); })()",
         "(() => { let loader; ({ require: loader } = globalThis); return loader('./action'); })()",
+        "(() => { const { createRequire: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts').first === first; })()",
+        "(() => { const { ['createRequire']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts'); })()",
+        "(({ createRequire: load }) => load(import.meta.url)('./actions.ts'))(process.getBuiltinModule('module'))",
+        "((ignored, { createRequire: load }) => load(import.meta.url)('./actions.ts'))(...[0, process.getBuiltinModule('module')], { createRequire: (value) => value })",
+        "(() => { let load; ({ createRequire: load } = process.getBuiltinModule('module')); return load(import.meta.url)('./actions.ts'); })()",
+        "(() => { let createRequire; ({ createRequire } = process.getBuiltinModule('module')); return createRequire(import.meta.url)('./actions.ts'); })()",
+        "((source) => { const { createRequire: load } = source; return load(import.meta.url)('./actions.ts'); })(process.getBuiltinModule('module'))",
         "globalThis.module.createRequire('/tmp/action')('./action')",
         "globalThis.eval(\"require('./action')\")",
         "globalThis['Function'](\"return require('./action')\")()",
@@ -1891,7 +1898,7 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
         const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
-        export const first = createServerFn().middleware([group]).handler(() => { type Require = typeof require; type GlobalRequire = typeof globalThis.require; return HANDLER; });
+        export const first = createServerFn().middleware([group]).handler(() => { type Require = typeof require; type GlobalRequire = typeof globalThis.require; type Local = ({ createRequire }: { createRequire: (value: number) => number }) => number; return HANDLER; });
         export const second = createServerFn().middleware([group]).handler(() => 2);
     ";
     for expression in [
@@ -1900,6 +1907,8 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         "((Function) => Function(1))((value: number) => value)",
         "((globalThis) => globalThis[globalThis.key])({ key: 'value', value: 1 })",
         "(() => { const { require: loader } = { require: (value: number) => value }; return loader(1); })()",
+        "(() => { const { createRequire: load } = { createRequire: (value: number) => value }; return load(1); })()",
+        "(({ createRequire: load }) => load(1))({ createRequire: (value: number) => value })",
     ] {
         let result = lower_many_server_functions_for_file(
             &source.replace("HANDLER", expression),

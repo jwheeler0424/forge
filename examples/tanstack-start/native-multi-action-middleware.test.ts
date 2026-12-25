@@ -210,6 +210,8 @@ test("rejects shared provider dynamic module loads during build before executing
       `require("./actions").first === first`,
       `require(globalThis.__forgeDynamicPath).first === first`,
       `(() => { const { require: loader } = globalThis; return loader("./actions"); })()`,
+      `(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()`,
+      `(() => { const { ["createRequire"]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts"); })()`,
       `globalThis.module.createRequire("/tmp/actions")("./actions")`,
       `globalThis.eval("require('./actions')")`,
       `new Function("return require('./actions')")()`,
