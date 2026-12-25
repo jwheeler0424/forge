@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["oxc_allocator","oxc_ast","oxc_diagnostics","oxc_parser","oxc_semantic","oxc_span"]}

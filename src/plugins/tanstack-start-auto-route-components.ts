@@ -15,6 +15,7 @@ interface Node {
   init?: Node;
   callee?: Node;
   expression?: Node;
+  argument?: Node;
   arguments?: Node[];
   elements?: Node[];
   properties?: Node[];
@@ -100,6 +101,17 @@ function containsMetaProperty(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(containsMetaProperty);
   if ("type" in value && value.type === "MetaProperty") return true;
   return Object.values(value).some(containsMetaProperty);
+}
+
+function isPrivateLiteral(node: Node | undefined): boolean {
+  return (
+    ["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral", "BigIntLiteral"].includes(
+      node?.type ?? "",
+    ) ||
+    (node?.type === "UnaryExpression" &&
+      ((["+", "-"].includes(node.operator ?? "") && node.argument?.type === "NumericLiteral") ||
+        (node.operator === "-" && node.argument?.type === "BigIntLiteral")))
+  );
 }
 
 export function ordinaryGeneratedRoutes(tree: string) {
@@ -327,15 +339,23 @@ export function importedRouteComponent(root: string, capabilities?: { local?: bo
                   parent.node.declarations?.every(
                     (declaration) =>
                       declaration.id?.type === "Identifier" &&
-                      [
-                        "ArrowFunctionExpression",
-                        "FunctionExpression",
-                        "StringLiteral",
-                        "NumericLiteral",
-                        "BooleanLiteral",
-                        "NullLiteral",
-                        "BigIntLiteral",
-                      ].includes(declaration.init?.type ?? ""),
+                      (["ArrowFunctionExpression", "FunctionExpression"].includes(
+                        declaration.init?.type ?? "",
+                      ) ||
+                        isPrivateLiteral(declaration.init) ||
+                        (declaration.init?.type === "ArrayExpression" &&
+                          declaration.init.elements?.every(isPrivateLiteral)) ||
+                        (declaration.init?.type === "ObjectExpression" &&
+                          declaration.init.properties?.every(
+                            (property) =>
+                              property?.type === "ObjectProperty" &&
+                              !property.computed &&
+                              !property.shorthand &&
+                              ["Identifier", "StringLiteral"].includes(property.key?.type ?? "") &&
+                              (property.key?.name ?? property.key?.value) !== "__proto__" &&
+                              typeof property.value !== "string" &&
+                              isPrivateLiteral(property.value),
+                          ))),
                   )
                 )
                   return parent.node;

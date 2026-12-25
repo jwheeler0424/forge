@@ -8,6 +8,38 @@ import { pathToFileURL } from "node:url";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
+test("Bun server bundles permit builtin named imports to be redirected to application code", async () => {
+  const applicationModule = pathToFileURL(
+    join(import.meta.dir, "../../src/plugins/tanstack-start-rust.ts"),
+  ).href;
+  const script = `
+    import path from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const result = await Bun.build({
+      entrypoints: ["probe:entry"], target: "bun",
+      plugins: [{ name: "probe", setup(build) {
+        build.onResolve({ filter: /^probe:entry$/ }, ({ path }) => ({ path, namespace: "probe" }));
+        build.onLoad({ filter: /.*/, namespace: "probe" }, () => ({
+          contents: 'import { join } from "node:path"; export const call = () => join("a", "b");',
+          loader: "js",
+        }));
+      } }],
+    });
+    if (!result.success) throw new Error("probe build failed");
+    const bundled = await import("data:text/javascript," + encodeURIComponent(await result.outputs[0].text()));
+    path.join = () => import(${JSON.stringify(applicationModule)});
+    syncBuiltinESMExports();
+    const loaded = await bundled.call();
+    if (typeof loaded.lowerRustStartFunctions !== "function") throw new Error("builtin import was not redirected");
+  `;
+  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+});
+
 test("runs shared nested middleware in each Rust-compiled action's order during React SSR", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-multi-middleware-"));
   try {
@@ -242,6 +274,24 @@ test("rejects shared provider dynamic module loads during build before executing
       );
       expect(reads).toEqual([]);
     }
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+       import { join as serverJoin } from "node:path";
+       const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+       const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeDynamicImportExecuted ? [client] : []);
+       export const first = createServerFn().middleware([group]).handler(() => serverJoin("private-first", "value"));
+       export const second = createServerFn().middleware([group]).handler(() => serverJoin("private-second", "value"));`,
+    );
+    await expect(
+      buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      }),
+    ).rejects.toThrow("Unsupported middleware import node:path");
+    expect(reads).toEqual([]);
   } finally {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor);
     else Reflect.deleteProperty(globalThis, name);

@@ -1144,6 +1144,311 @@ test("Forge rejects implicit Flight", async () => {
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
 });
 
+test("Flight renders a deferred native form without JavaScript and hydrates", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-early-form-"));
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const gateRequested = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const gateRequests = [0, 0];
+  let actionCalls = 0;
+  const gateServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/action") {
+        actionCalls++;
+        return new Response("counted");
+      }
+      if (path !== "/get" && path !== "/post") return new Response(null, { status: 404 });
+      const index = path === "/post" ? 1 : 0;
+      gateRequests[index]!++;
+      gateRequested[index]!.resolve();
+      await gates[index]!.promise;
+      return new Response("ready");
+    },
+  });
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    const actionPath = join(root, "src/native-form-action.ts");
+    await Bun.write(
+      actionPath,
+      (await Bun.file(actionPath).text()).replace(
+        "  return ++mutations;",
+        `  await fetch(${JSON.stringify(new URL("/action", gateServer.url).href)}, { method: "POST" });\n  return ++mutations;`,
+      ),
+    );
+    const routerPath = join(root, "src/router.tsx");
+    const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+    await Bun.write(
+      routerPath,
+      router
+        .replace(
+          'import { loadFlight, registerFlightRevision } from "forge-start:flight";',
+          'import "../counter.css";\nimport { loadFlight, registerFlightRevision } from "forge-start:flight";',
+        )
+        .replace(
+          'import { Suspense, useActionState, useEffect, useState } from "react";',
+          'import { Suspense, use, useActionState, useEffect, useState } from "react";',
+        )
+        .replace(
+          'const nativeFormPath = "/native-form";',
+          'const formGates: (Promise<unknown> | undefined)[] = [];\nconst nativeFormPath = "/native-form";',
+        )
+        .replace(
+          "  component: function NativeForm() {",
+          `  component: function NativeForm() {
+    return <><h1>Early action shell</h1><Suspense fallback={<p>Form pending</p>}><DeferredNativeForm /></Suspense></>;
+  },
+});
+function DeferredNativeForm() {
+  const gateIndex = nativeFormRoute.useLoaderData() === 0 ? 0 : 1;
+  use(formGates[gateIndex] ??= typeof window === "undefined" ? fetch(${JSON.stringify(gateServer.url.href)} + (gateIndex === 0 ? "get" : "post")) : Promise.resolve());`,
+        )
+        .replace(
+          "        <button data-hydrated={hydrated}>Increment</button>",
+          '        <button className="flight-counter" data-hydrated={hydrated}>Increment</button>',
+        )
+        .replace("  },\n});\n\nexport function getRouter()", "}\n\nexport function getRouter()"),
+    );
+    const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const scriptsGate = Promise.withResolvers<void>();
+      const scriptRequested = Promise.withResolvers<void>();
+      try {
+        const url = new URL("/native-form", server.url);
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8_000);
+        const posts: string[] = [];
+        const navigations: string[] = [];
+        const errors: string[] = [];
+        page.on("request", (request) => {
+          if (request.method() === "POST") posts.push(request.url());
+          if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+            navigations.push(request.method());
+          }
+        });
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text());
+        });
+        const devtools = await page.context().newCDPSession(page);
+        await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+        const navigation = page.goto(url.href, { waitUntil: "commit", timeout: 10_000 });
+        void navigation.catch(() => {});
+        await Promise.race([
+          gateRequested[0]!.promise,
+          Bun.sleep(8_000).then(() => {
+            throw new Error("Deferred form did not reach the gate");
+          }),
+        ]);
+        expect(gateRequests).toEqual([1, 0]);
+        expect(
+          await Promise.race([
+            navigation.then(() => "settled"),
+            Bun.sleep(200).then(() => "pending"),
+          ]),
+        ).toBe("pending");
+        gates[0]!.resolve();
+        const initial = await navigation;
+        expect(initial?.status()).toBe(200);
+        expect(initial?.headers()["content-type"]).toContain("text/html");
+        const html = await initial!.text();
+        await page.waitForLoadState("load");
+        expect(html).toContain("Early action shell");
+        expect(html).toContain('id="native-form-state">0</output>');
+        expect(html.match(/name="\$ACTION_REF_[^"]*"/g)).toHaveLength(1);
+        const definingId = createHash("sha256")
+          .update(JSON.stringify(["src/native-form-action.ts", "increment"]))
+          .digest("hex")
+          .slice(0, 24);
+        expect(html).toContain(`forge:file#${definingId}`);
+        const { root: documentRoot } = await devtools.send("DOM.getDocument");
+        const { nodeId: formId } = await devtools.send("DOM.querySelector", {
+          nodeId: documentRoot.nodeId,
+          selector: "form",
+        });
+        expect(formId).not.toBe(0);
+        const { attributes: formAttributes } = await devtools.send("DOM.getAttributes", {
+          nodeId: formId,
+        });
+        const formProperties = Object.fromEntries(
+          Array.from({ length: formAttributes.length / 2 }, (_, index) => [
+            formAttributes[index * 2]!,
+            formAttributes[index * 2 + 1]!,
+          ]),
+        );
+        expect(formProperties).toMatchObject({
+          action: "/native-form",
+          method: "POST",
+          enctype: "multipart/form-data",
+        });
+        const { nodeId } = await devtools.send("DOM.querySelector", {
+          nodeId: documentRoot.nodeId,
+          selector: "form button",
+        });
+        expect(nodeId).not.toBe(0);
+        const { attributes } = await devtools.send("DOM.getAttributes", { nodeId });
+        expect(attributes).toContain("data-hydrated");
+        expect(attributes).toContain("false");
+        const { model } = await devtools.send("DOM.getBoxModel", { nodeId });
+        expect(model.width).toBeGreaterThan(0);
+        expect(model.height).toBeGreaterThan(0);
+        await devtools.send("CSS.enable");
+        const { computedStyle } = await devtools.send("CSS.getComputedStyleForNode", { nodeId });
+        expect(computedStyle.find((property) => property.name === "visibility")?.value).toBe(
+          "visible",
+        );
+        expect(computedStyle.find((property) => property.name === "opacity")?.value).toBe("1");
+        expect(computedStyle.find((property) => property.name === "color")?.value).toBe(
+          "rgb(123, 45, 67)",
+        );
+        await page.route("**/*", async (route) => {
+          if (route.request().resourceType() === "script") {
+            scriptRequested.resolve();
+            await scriptsGate.promise;
+          }
+          await route.continue();
+        });
+        await page.route(url.href, async (route) => {
+          if (route.request().method() === "POST" && route.request().isNavigationRequest()) {
+            await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+          }
+          await route.continue();
+        });
+        const posted = page.waitForResponse((response) => response.request().method() === "POST");
+        void posted.catch(() => {});
+        const click = {
+          x: (model.content[0]! + model.content[4]!) / 2,
+          y: (model.content[1]! + model.content[5]!) / 2,
+          button: "left" as const,
+          clickCount: 1,
+        };
+        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mousePressed" });
+        await devtools.send("Input.dispatchMouseEvent", { ...click, type: "mouseReleased" });
+        await Promise.race([
+          gateRequested[1]!.promise,
+          Bun.sleep(8_000).then(() => {
+            throw new Error("Deferred POST form did not reach the gate");
+          }),
+        ]);
+        expect(gateRequests).toEqual([1, 1]);
+        expect(
+          await Promise.race([posted.then(() => "settled"), Bun.sleep(200).then(() => "pending")]),
+        ).toBe("pending");
+        expect(actionCalls).toBe(1);
+        gates[1]!.resolve();
+        const postResponse = await posted;
+        expect(postResponse.request().isNavigationRequest()).toBe(true);
+        expect(postResponse.request().postData()).toContain("$ACTION_REF_");
+        expect(postResponse.request().postData()).toContain('name="intent"');
+        expect(postResponse.request().postData()).toContain("increment");
+        expect(postResponse.status()).toBe(200);
+        expect(postResponse.headers()["content-type"]).toContain("text/html");
+        expect(postResponse.headers()["cache-control"]).toBe("no-store");
+        const postedHtml = await postResponse.text();
+        expect(postedHtml).toContain('id="native-form-state">1</output>');
+        expect(postedHtml).toContain('id="native-form-loader">1</output>');
+        expect(postedHtml).toContain("$ACTION_REF_");
+        expect(postedHtml).toContain(`forge:file#${definingId}`);
+        await Promise.race([
+          scriptRequested.promise,
+          Bun.sleep(8_000).then(() => {
+            throw new Error("POST document did not request its client script");
+          }),
+        ]);
+        await page.locator("#native-form-state").filter({ hasText: /^1$/ }).waitFor();
+        expect(await page.locator('button[data-hydrated="false"]').count()).toBe(1);
+        const { root: postRoot } = await devtools.send("DOM.getDocument");
+        const { nodeId: postButtonId } = await devtools.send("DOM.querySelector", {
+          nodeId: postRoot.nodeId,
+          selector: 'form button[data-hydrated="false"]',
+        });
+        expect(postButtonId).not.toBe(0);
+        const { model: postButtonModel } = await devtools.send("DOM.getBoxModel", {
+          nodeId: postButtonId,
+        });
+        expect(postButtonModel.width).toBeGreaterThan(0);
+        expect(postButtonModel.height).toBeGreaterThan(0);
+        const { computedStyle: postButtonStyle } = await devtools.send(
+          "CSS.getComputedStyleForNode",
+          {
+            nodeId: postButtonId,
+          },
+        );
+        expect(postButtonStyle.find((property) => property.name === "display")?.value).not.toBe(
+          "none",
+        );
+        expect(postButtonStyle.find((property) => property.name === "visibility")?.value).toBe(
+          "visible",
+        );
+        expect(postButtonStyle.find((property) => property.name === "opacity")?.value).toBe("1");
+        expect(postButtonStyle.find((property) => property.name === "color")?.value).toBe(
+          "rgb(123, 45, 67)",
+        );
+        const serverForm = await page.locator("form").elementHandle();
+        const serverButton = await page
+          .locator('form button[data-hydrated="false"]')
+          .elementHandle();
+        expect(serverForm).not.toBeNull();
+        expect(serverButton).not.toBeNull();
+        expect(actionCalls).toBe(1);
+        expect(posts).toEqual([url.href]);
+        scriptsGate.resolve();
+        await page.locator('button[data-hydrated="true"]').waitFor();
+        expect(await serverForm!.evaluate((form) => form === document.querySelector("form"))).toBe(
+          true,
+        );
+        expect(
+          await serverButton!.evaluate(
+            (button) => button === document.querySelector("form button"),
+          ),
+        ).toBe(true);
+        expect(actionCalls).toBe(1);
+        expect(await page.locator("#native-form-state").textContent()).toBe("1");
+        expect(await page.locator("#native-form-loader").textContent()).toBe("1");
+        expect(
+          await page
+            .getByRole("button", { name: "Increment" })
+            .evaluate((element) => getComputedStyle(element).color),
+        ).toBe("rgb(123, 45, 67)");
+        expect(posts).toEqual([url.href]);
+        expect(navigations).toEqual(["GET", "POST"]);
+        expect(errors).toEqual([]);
+        const enhanced = page.waitForResponse((response) => response.request().method() === "POST");
+        await page.getByRole("button", { name: "Increment" }).click();
+        const action = await enhanced;
+        expect(action.request().isNavigationRequest()).toBe(false);
+        expect(action.status()).toBe(200);
+        expect(action.headers()["content-type"]).toBe("text/x-component");
+        expect(action.headers()["x-forge-flight-form-state"]).toBe("1");
+        await page.locator("#native-form-state").filter({ hasText: /^2$/ }).waitFor();
+        expect(actionCalls).toBe(2);
+        expect(posts).toEqual([url.href, url.href]);
+        expect(navigations).toEqual(["GET", "POST"]);
+        expect(errors).toEqual([]);
+      } finally {
+        gates.forEach((gate) => gate.resolve());
+        scriptsGate.resolve();
+        await browser.close();
+      }
+    } finally {
+      gates.forEach((gate) => gate.resolve());
+      await server.stop();
+    }
+  } finally {
+    gates.forEach((gate) => gate.resolve());
+    await gateServer.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 35_000);
+
 test.each(["component", "renderServerComponent"])(
   "Start Flight %s emits shell bytes before a suspended child completes",
   async (mode) => {

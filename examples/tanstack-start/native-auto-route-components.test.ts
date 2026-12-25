@@ -178,6 +178,388 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
   }
 }, 30000);
 
+test("splits a private literal array and component declaration through SSR and Chrome", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-literal-array-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const rootRoute = join(root, "src/routes/__root.tsx");
+    await Bun.write(
+      rootRoute,
+      `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
+        .replace("createRootRoute,", "createRootRoute, Link,")
+        .replace("<body>", '<body><Ready /><Link to="/reports" preload={false}>Reports</Link>')}
+function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
+    );
+    const file = join(root, "src/routes/reports.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import "../literal-array.css";
+const events = ["first"];
+events.push("second");
+function getLabels() { return labels; }
+const labels = ["private-array-lazy-proof", 7, true, null], View = () =>
+  <h1 className="literal-array">{labels[0]}:{String(labels === getLabels())}:{Route.useLoaderData()}</h1>;
+export const Route = createFileRoute("/reports")({ loader: () => events.join(","), component: View });`;
+    await Bun.write(file, source);
+    await Bun.write(
+      join(root, "src/literal-array.css"),
+      ".literal-array { color: rgb(17, 83, 149); }",
+    );
+    const transformed = importedRouteComponent(root, { local: true })(file, "/reports", source);
+    expect(transformed).toBeDefined();
+    expect(transformed!.contents).not.toContain('const labels = ["private-array-lazy-proof"');
+    expect(transformed!.contents).toContain('events.push("second")');
+    expect(transformed!.virtualContents).toContain('const labels = ["private-array-lazy-proof"');
+
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      autoSplitRouteComponents: true,
+    });
+    const assetDir = join(root, "dist/public/_forge/start");
+    const assets = await Promise.all(
+      (await readdir(assetDir))
+        .filter((name) => /\.(?:js|css)$/.test(name))
+        .map(async (name) => ({
+          url: `/_forge/start/${name}`,
+          text: await Bun.file(join(assetDir, name)).text(),
+        })),
+    );
+    const viewAsset = assets.find(({ text }) => text.includes("private-array-lazy-proof"))!;
+    const styleAsset = assets.find(({ text }) => text.includes(".literal-array"))!;
+    expect(viewAsset).toBeDefined();
+    expect(styleAsset).toBeDefined();
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const requests: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return handler.fetch(request);
+      },
+    });
+    try {
+      const origin = `http://localhost:${server.port}`;
+      const home = await (await fetch(origin)).text();
+      const report = await (await fetch(`${origin}/reports`)).text();
+      expect(report).toContain('class="literal-array">private-array-lazy-proof');
+      expect(report).toContain("first,second");
+      expect(home).not.toContain(viewAsset.url);
+      expect(home).not.toContain(styleAsset.url);
+      expect(report).toContain(`rel="modulepreload" href="${viewAsset.url}"`);
+      expect(report).toContain(`rel="stylesheet" href="${styleAsset.url}"`);
+      requests.length = 0;
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(origin);
+      const waitFor = (condition: string) =>
+        chrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle: ' + document.body.innerHTML)); requestAnimationFrame(check); }
+        check();
+      })`);
+      await waitFor("document.body.dataset.ready === 'true'");
+      expect(requests).not.toContain(viewAsset.url);
+      expect(requests).not.toContain(styleAsset.url);
+      const timeOrigin = await chrome.evaluate("performance.timeOrigin");
+      await chrome.click('a[href="/reports"]');
+      await waitFor(
+        `(() => { const heading = document.querySelector('.literal-array'); return heading?.textContent === 'private-array-lazy-proof:true:first,second' && getComputedStyle(heading).color === 'rgb(17, 83, 149)'; })()`,
+      );
+      expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      expect(requests).toContain(viewAsset.url);
+      expect(requests).toContain(styleAsset.url);
+      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await ssrChrome.navigate(`${origin}/reports`);
+      expect(
+        await ssrChrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { const heading = document.querySelector('.literal-array'); if (document.body.dataset.ready === 'true' && heading) return resolve([heading.textContent, getComputedStyle(heading).color]); if (performance.now() > deadline) return reject(new Error('SSR hydration did not settle')); requestAnimationFrame(check); }
+        check();
+      })`),
+      ).toEqual(["private-array-lazy-proof:true:first,second", "rgb(17, 83, 149)"]);
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("splits a private literal object and preserves its mutable identity through SSR and Chrome", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-literal-object-"));
+  try {
+    await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    const rootRoute = join(root, "src/routes/__root.tsx");
+    await Bun.write(
+      rootRoute,
+      `import { useEffect } from "react";\n${(await Bun.file(rootRoute).text())
+        .replace("createRootRoute,", "createRootRoute, Link,")
+        .replace("<body>", '<body><Ready /><Link to="/reports" preload={false}>Reports</Link>')}
+function Ready() { useEffect(() => { document.body.dataset.ready = 'true'; }, []); return null; }`,
+    );
+    const file = join(root, "src/routes/reports.tsx");
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+import { useState } from "react";
+import "../literal-object.css";
+const events = ["first"];
+events.push("second");
+function getBox() { return box; }
+function getNumbers() { return numbers; }
+const negative = -1, positive = +1, zero = -0, big = -7n;
+const numbers = [-2, +2, -0, -8n];
+const box = { label: "private-object-lazy-proof", "count": 0, flag: true, empty: null, big: -9n, negative: -3, positive: +3, zero: -0 }, View = () => {
+  const [, update] = useState(0);
+  globalThis.__forgeSignedZero = zero;
+  return <button className="literal-object" data-signed={[negative, positive, 1 / zero, String(big), numbers[0], numbers[1], 1 / numbers[2], String(numbers[3]), String(numbers === getNumbers()), box.negative, box.positive, 1 / box.zero, String(box.big)].join(",")} onClick={() => { box.count++; update(box.count); }}>{box.label}:{String(box === getBox())}:{box.count}:{Route.useLoaderData()}</button>;
+};
+export const Route = createFileRoute("/reports")({ loader: () => events.join(","), component: View });`;
+    await Bun.write(file, source);
+    await Bun.write(
+      join(root, "src/literal-object.css"),
+      ".literal-object { color: rgb(17, 83, 149); }",
+    );
+    const transformed = importedRouteComponent(root, { local: true })(file, "/reports", source);
+    expect(transformed).toBeDefined();
+    expect(transformed!.contents).not.toContain('const box = { label: "private-object-lazy-proof"');
+    expect(transformed!.contents).toContain('events.push("second")');
+    expect(transformed!.virtualContents).toContain(
+      'const box = { label: "private-object-lazy-proof"',
+    );
+    expect(transformed!.contents).not.toContain("const negative = -1");
+    expect(transformed!.contents).not.toContain("const numbers = [-2");
+    expect(transformed!.virtualContents).toContain(
+      "const negative = -1, positive = +1, zero = -0, big = -7n;",
+    );
+    expect(transformed!.virtualContents).toContain("const numbers = [-2, +2, -0, -8n];");
+
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      autoSplitRouteComponents: true,
+    });
+    const assetDir = join(root, "dist/public/_forge/start");
+    const assets = await Promise.all(
+      (await readdir(assetDir))
+        .filter((name) => /\.(?:js|css)$/.test(name))
+        .map(async (name) => ({
+          url: `/_forge/start/${name}`,
+          text: await Bun.file(join(assetDir, name)).text(),
+        })),
+    );
+    const viewAsset = assets.find(({ text }) => text.includes("private-object-lazy-proof"))!;
+    const styleAsset = assets.find(({ text }) => text.includes(".literal-object"))!;
+    expect(viewAsset).toBeDefined();
+    expect(styleAsset).toBeDefined();
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const requests: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return handler.fetch(request);
+      },
+    });
+    try {
+      const origin = `http://localhost:${server.port}`;
+      const home = await (await fetch(origin)).text();
+      const report = await (await fetch(`${origin}/reports`)).text();
+      const signed = "-1,1,-Infinity,-7,-2,2,-Infinity,-8,true,-3,3,-Infinity,-9";
+      expect(report.replaceAll("<!-- -->", "")).toContain(
+        `class="literal-object" data-signed="${signed}">private-object-lazy-proof:true:0:first,second`,
+      );
+      expect(report).toContain(`data-signed="${signed}"`);
+      expect(home).not.toContain(viewAsset.url);
+      expect(home).not.toContain(styleAsset.url);
+      expect(report).toContain(`rel="modulepreload" href="${viewAsset.url}"`);
+      expect(report).toContain(`rel="stylesheet" href="${styleAsset.url}"`);
+      requests.length = 0;
+      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await chrome.navigate(origin);
+      const waitFor = (condition: string) =>
+        chrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { if (${condition}) return resolve(true); if (performance.now() > deadline) return reject(new Error('Browser condition did not settle: ' + document.body.innerHTML)); requestAnimationFrame(check); }
+        check();
+      })`);
+      await waitFor("document.body.dataset.ready === 'true'");
+      expect(requests).not.toContain(viewAsset.url);
+      expect(requests).not.toContain(styleAsset.url);
+      const timeOrigin = await chrome.evaluate("performance.timeOrigin");
+      await chrome.click('a[href="/reports"]');
+      await waitFor(
+        `(() => { const button = document.querySelector('.literal-object'); return button?.textContent === 'private-object-lazy-proof:true:0:first,second' && getComputedStyle(button).color === 'rgb(17, 83, 149)'; })()`,
+      );
+      expect(
+        await chrome.evaluate(
+          "document.querySelector('.literal-object')?.getAttribute('data-signed')",
+        ),
+      ).toBe(signed);
+      expect(await chrome.evaluate("Object.is(globalThis.__forgeSignedZero, -0)")).toBe(true);
+      await chrome.click(".literal-object");
+      await waitFor(
+        "document.querySelector('.literal-object')?.textContent === 'private-object-lazy-proof:true:1:first,second'",
+      );
+      expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
+      expect(requests).toContain(viewAsset.url);
+      expect(requests).toContain(styleAsset.url);
+      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await ssrChrome.navigate(`${origin}/reports`);
+      expect(
+        await ssrChrome.evaluate(`new Promise((resolve, reject) => {
+        const deadline = performance.now() + 5000;
+        function check() { const button = document.querySelector('.literal-object'); if (document.body.dataset.ready === 'true' && button) return resolve([button.textContent, getComputedStyle(button).color]); if (performance.now() > deadline) return reject(new Error('SSR hydration did not settle')); requestAnimationFrame(check); }
+        check();
+      })`),
+      ).toEqual(["private-object-lazy-proof:true:0:first,second", "rgb(17, 83, 149)"]);
+      expect(
+        await ssrChrome.evaluate(
+          "document.querySelector('.literal-object')?.getAttribute('data-signed')",
+        ),
+      ).toBe(signed);
+      expect(await ssrChrome.evaluate("Object.is(globalThis.__forgeSignedZero, -0)")).toBe(true);
+      await ssrChrome.click(".literal-object");
+      expect(
+        await ssrChrome.evaluate("document.querySelector('.literal-object')?.textContent"),
+      ).toBe("private-object-lazy-proof:true:1:first,second");
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60000);
+
+test("keeps shared and unsafe literal object declarations eager", () => {
+  const file = join(import.meta.dir, "object-guard-route.tsx");
+  const transform = importedRouteComponent(import.meta.dir, { local: true });
+  for (const initializer of [
+    '{ value: Number("1") }',
+    "{ ...other }",
+    '{ ["value"]: 1 }',
+    "{ method() {} }",
+    "{ get value() { return 1; } }",
+    "{ __proto__: null }",
+    '{ "__proto__": null }',
+    "{ value: {} }",
+    '{ 1: "value" }',
+    "{ value }",
+  ]) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const box = ${initializer}, View = () => box;
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(transform(file, "/", source)).toBeUndefined();
+  }
+  for (const routeOptions of [
+    "loader: () => box, component: View",
+    'codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: ErrorView',
+  ]) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const box = { value: 1 }, View = () => box;
+function ErrorView() { return box; }
+export const Route = createFileRoute("/")({ ${routeOptions} });`;
+    expect(transform(file, "/", source)).toBeUndefined();
+  }
+  for (const routeOptions of [
+    "loader: () => box, component: View",
+    'codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: ErrorView',
+  ]) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const box = { value: 1 };
+function View() { return box; }
+function ErrorView() { return box; }
+export const Route = createFileRoute("/")({ ${routeOptions} });`;
+    const result = transform(file, "/", source);
+    expect(result).toBeDefined();
+    expect(result!.contents).toContain("const box = { value: 1 };");
+    for (const group of result!.groups)
+      expect(group.virtualContents).not.toContain("const box = { value: 1 };");
+  }
+  const sibling = `import { createFileRoute } from "@tanstack/react-router";
+const box = { value: 1 }, shared = "eager";
+function View() { return box; }
+export const Route = createFileRoute("/")({ loader: () => shared, component: View });`;
+  const siblingResult = transform(file, "/", sibling);
+  expect(siblingResult).toBeDefined();
+  expect(siblingResult!.contents).toContain('const box = { value: 1 }, shared = "eager";');
+  expect(siblingResult!.virtualContents).not.toContain("const box = { value: 1 }");
+});
+
+test("splits only safe signed literal data and keeps escaping values eager", () => {
+  const file = join(import.meta.dir, "signed-literal-guard-route.tsx");
+  const transform = importedRouteComponent(import.meta.dir, { local: true });
+  for (const initializer of [
+    "-1",
+    "+1",
+    "-0",
+    "+0",
+    "-1n",
+    "-0n",
+    "[-1, +1, -0, -1n]",
+    "{ negative: -1, positive: +1, zero: -0, big: -1n }",
+  ]) {
+    const declaration = `const data = ${initializer}, View = () => data;`;
+    const result = transform(
+      file,
+      "/",
+      `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+export const Route = createFileRoute("/")({ component: View });`,
+    );
+    expect(result).toBeDefined();
+    expect(result!.contents).not.toContain(declaration);
+    expect(result!.virtualContents).toContain(declaration);
+  }
+  for (const initializer of [
+    "+1n",
+    "-value",
+    "+value",
+    "-(1 + 2)",
+    "-(-1)",
+    "!1",
+    "~1",
+    "[+1n]",
+    "[-value]",
+    "[-(-1)]",
+    "[[-1]]",
+    "[-1, , +1]",
+    "[...[-1]]",
+    "{ value: +1n }",
+    "{ value: -value }",
+    "{ value: -(-1) }",
+    "{ value: [-1] }",
+    "{ ...other }",
+    "{ [-1]: -1 }",
+    "{ get value() { return -1; } }",
+    "{ method() { return -1; } }",
+    "{ __proto__: null, value: -1 }",
+    '{ "__proto__": null, value: -1 }',
+  ]) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const data = ${initializer}, View = () => data;
+export const Route = createFileRoute("/")({ component: View });`;
+    expect(transform(file, "/", source)).toBeUndefined();
+  }
+  for (const [declaration, options] of [
+    ["const data = [-1, -0, -1n];", "loader: () => data, component: View"],
+    ["export const data = [-1, -0, -1n];", "component: View"],
+    [
+      "const data = [-1, -0, -1n];",
+      'codeSplitGroupings: [["component"], ["errorComponent"]], component: View, errorComponent: ErrorView',
+    ],
+  ] as const) {
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+${declaration}
+function View() { return data; }
+function ErrorView() { return data; }
+export const Route = createFileRoute("/")({ ${options} });`;
+    const result = transform(file, "/", source);
+    expect(result).toBeDefined();
+    expect(result!.contents).toContain(declaration);
+    for (const group of result!.groups) expect(group.virtualContents).not.toContain(declaration);
+  }
+});
+
 test("builds a local component closure with shared bindings and lazy CSS", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-local-"));
   try {
@@ -885,6 +1267,54 @@ export const Route = createFileRoute("/")({ loader: () => shared, component: Vie
     const entry = await import(pathToFileURL(result!.target).href);
     await route.Route.options.component.preload();
     expect(entry.component()).toBe("multi-binding-proof");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("keeps shared and nonliteral array initializers eager", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-auto-array-guards-"));
+  try {
+    const file = join(root, "route.tsx");
+    const transform = importedRouteComponent(import.meta.dir, { local: true });
+    for (const initializer of ['[Number("1")]', "[...[1]]", "[1, , 2]", "[[1]]"]) {
+      const source = `import { createFileRoute } from "@tanstack/react-router";
+const values = ${initializer};
+function View() { return values; }
+export const Route = createFileRoute("/")({ component: View });`;
+      const result = transform(file, "/", source);
+      expect(result).toBeDefined();
+      expect(result!.contents).toContain(`const values = ${initializer};`);
+      expect(result!.virtualContents).not.toContain(`const values = ${initializer};`);
+      const combined = `import { createFileRoute } from "@tanstack/react-router";
+    const values = ${initializer}, View = () => values;
+    export const Route = createFileRoute("/")({ component: View });`;
+      expect(transform(file, "/", combined)).toBeUndefined();
+    }
+    expect(
+      transform(
+        file,
+        "/",
+        `import { createFileRoute } from "@tanstack/react-router";
+    const values = ["first"], View = () => values;
+    export const Route = createFileRoute("/")({ loader: () => values, component: View });`,
+      ),
+    ).toBeUndefined();
+    const source = `import { createFileRoute } from "@tanstack/react-router";
+const values = ["first"];
+values.push("second");
+function View() { return values; }
+export const Route = createFileRoute("/")({ loader: () => values, component: View });`;
+    const result = transform(file, "/", source);
+    expect(result).toBeDefined();
+    expect(result!.contents).toContain('const values = ["first"];');
+    expect(result!.virtualContents).not.toContain('const values = ["first"];');
+    await Bun.write(file, result!.contents);
+    await Bun.write(result!.target, result!.virtualContents);
+    const route = await import(pathToFileURL(file).href);
+    const entry = await import(pathToFileURL(result!.target).href);
+    expect(entry.component()).toBe(route.Route.options.loader());
+    expect(entry.component()).toEqual(["first", "second"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

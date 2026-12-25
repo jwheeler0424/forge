@@ -188,6 +188,13 @@ limited to 16,384 bytes; Blobs and Files total at most 65,536 bytes, with MIME
 type and file name at most 256 characters. Serialization overhead and the
 separate multipart request limit also apply.
 
+Incoming projected binary metadata requires a canonical lowercase printable ASCII
+Blob MIME type (including for Files; an empty type is allowed) and a well-formed
+Unicode File name. Malformed input, including names with unpaired surrogates,
+is rejected before action invocation. For compatibility, the v1 codec decoder
+still accepts legacy string names with unpaired surrogates; File constructors may
+normalize them differently across runtimes. No new v1 name representation is used.
+
 Progressive native submissions reject typed arrays, Blobs, and Files in previous
 or returned state and in ordinary bound arguments, although uploaded file fields are supported. React renders
 a JavaScript-only fallback for the tested binary initial states; the browser
@@ -212,10 +219,13 @@ the request for bounded form-state projection, even when previous state is
 scalar. Unmapped calls use the Flight action endpoint; a matching explicitly
 mapped form uses its mapped path. Unmarked multipart calls use ordinary Flight,
 including unmarked calls with scalar arguments. The marker selects a transport
-path, not authorization or proof that a call came from a form. If the bounded
-codec cannot encode a marked call's result, Forge falls back to ordinary Flight;
-this can lose rich-value fidelity or metadata, such as a File's `lastModified`,
-and ordinary Flight serialization can also fail. The [form codec tests](./native-form-codec.test.ts)
+path, not authorization or proof that a call came from a form. Ordinary calls
+of this shape and `useActionState` calls are indistinguishable. If bounded result
+inspection cannot complete or projection is unsupported, Forge falls back to
+ordinary Flight. A directly detected invalid File name fails with HTTP 500, but
+opaque or over-budget fallback results cannot guarantee File-name validation.
+Fallback can lose File metadata, including the name and `lastModified`, invoke
+accessors, or fail serialization after mutation. The [form codec tests](./native-form-codec.test.ts)
 exercise rich values and Bun/Chrome codec interoperability; the browser fixture
 covers the narrower state listed above, not every codec type end to end.
 
@@ -256,6 +266,11 @@ The [native form test](./start.test.ts) submits with JavaScript disabled, verifi
 the POST response HTML, then checks hydration and a subsequent enhanced submit.
 The generic RSC runtime still does not expose action or form-state decoding to
 app code.
+
+The deferred native form case independently gates GET and POST, submits with
+JavaScript disabled, then hydrates the same POST document. It checks form-node
+identity, CSS, state, and no mutation replay. This does not prove action-capable
+early shell streaming or remove the renderer caveats below.
 
 Provider action capability is classified per build. When a request invokes an
 action-capable provider before HTML rendering, Forge waits for the full React
@@ -356,8 +371,12 @@ separate loader group with local component closures, and a private pure
 multi-binding declaration owned entirely by one split closure. Effectful,
 unused, eager-shared, or cross-group siblings prevent that declaration from
 moving as a unit; separately shared declarations and imports can stay eager
-to preserve effects and identity. Imported route components stay eager to
-preserve their identity and preload behavior. TypeScript enums or namespaces,
+to preserve effects and identity. Private arrays of primitive literals owned
+by a component closure can move with it; arrays with holes, spreads, calls, or
+nested values, or whose identity escapes or is shared, and other unsafe shapes
+fall back conservatively rather than moving as private closure dependencies.
+Imported route components stay eager to preserve their identity and preload
+behavior. TypeScript enums or namespaces,
 and `Route` uses other than supported hook calls, force conservative fallback
 for local splitting. Ambiguous or unsupported closures remain eager; a failed
 explicit group keeps all groups eager. Arbitrary route-property

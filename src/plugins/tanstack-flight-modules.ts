@@ -70,6 +70,7 @@ function sharedFlightParcel() {
 const captureProjection = `
 const flightTypes = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, ...(typeof Float16Array === "function" ? { Float16Array } : {}), Float32Array, Float64Array, BigInt64Array, BigUint64Array };
 const formGraphLimit = 131_072;
+class InvalidFlightFileName extends Error {}
 function intrinsicFlightPrototype(prototype, name) {
   if (!prototype) return false;
   const constructor = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
@@ -152,7 +153,7 @@ function projectFlightValues(values, allowViews = false, projectBlob, rejectBina
   }
   return values.map(value => project(value, 0));
 }
-function restoreFlightValues(values, allowBlobs = false) {
+function restoreFlightValues(values, allowBlobs = false, legacyFileNames = false) {
   const seen = new WeakMap();
   let binarySize = 0;
   function restore(value) {
@@ -190,7 +191,9 @@ function restoreFlightValues(values, allowBlobs = false) {
       } else if (allowBlobs && (type === "Blob" || type === "File")) {
         if (!Array.isArray(payload) || payload.length !== (type === "File" ? 4 : 2)) throw new Error("Invalid Flight form binary");
         const [base64, mime, name, lastModified] = payload;
+        if (type === "File" && (typeof name !== "string" || (!legacyFileNames && !name.isWellFormed()))) throw new Error("Invalid Flight form binary");
         if (typeof base64 !== "string" || base64.length > 21_848 || typeof mime !== "string" || mime.length > 256 ||
+          !/^[\x20-\x7e]*$/.test(mime) || mime !== mime.toLowerCase() ||
             (type === "File" && (typeof name !== "string" || name.length > 256 || !Number.isSafeInteger(lastModified)))) throw new Error("Invalid Flight form binary");
         const binary = atob(base64);
         if (btoa(binary) !== base64) throw new Error("Invalid Flight form binary");
@@ -198,6 +201,7 @@ function restoreFlightValues(values, allowBlobs = false) {
         binarySize += bytes.length;
         if (bytes.length > 16_384 || binarySize > 65_536) throw new Error("Invalid Flight form binary");
         result = type === "File" ? new File([bytes], name, { type: mime, lastModified }) : new Blob([bytes], { type: mime });
+        if (type === "File" && !legacyFileNames && result.name !== name) throw new Error("Invalid Flight form binary");
       } else {
         const constructor = Object.hasOwn(flightTypes, type) ? flightTypes[type] : undefined;
         if (!constructor || !Array.isArray(payload) || payload.length > 16_384 || payload.length % constructor.BYTES_PER_ELEMENT || !payload.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) throw new Error("Invalid Flight typed array");
@@ -220,6 +224,7 @@ async function projectFlightFormValue(value, depthLimit = 64) {
     if (Reflect.ownKeys(blob).some(key => typeof key === "string" ||
       Object.getOwnPropertyDescriptor(blob, key)?.enumerable)) throw new Error("Invalid Flight form binary");
     const file = typeof blob.name === "string";
+    if (file && !blob.name.isWellFormed()) throw new InvalidFlightFileName("Invalid Flight File name");
     binarySize += blob.size;
     if (blob.size > 16_384 || binarySize > 65_536 || blob.type.length > 256 ||
         (file && (blob.name.length > 256 || !Number.isSafeInteger(blob.lastModified)))) throw new Error("Invalid Flight form binary");
@@ -302,7 +307,7 @@ function flightFormTextBudget() {
     return value;
   };
 }
-function decodeFlightFormState(wire) {
+function decodeFlightFormState(wire, legacyFileNames = true) {
   if (!Array.isArray(wire) || wire.length !== 2 || !Array.isArray(wire[1]) || wire[1].length > 16_384) throw new Error("Invalid Flight form state");
   const nodes = wire[1];
   const decoded = new Map();
@@ -337,7 +342,7 @@ function decodeFlightFormState(wire) {
   const projected = decode(wire[0], 0);
   if (decoded.size !== nodes.length) throw new Error("Invalid Flight form state");
   encodeProjectedFlightFormState(projected);
-  const restored = restoreFlightValues([projected], true);
+  const restored = restoreFlightValues([projected], true, legacyFileNames);
   projectFlightValues(restored, false, () => null);
   return restored[0];
 }`;
@@ -1023,7 +1028,7 @@ ${actionEndpoint ? captureProjection + "\nexport { createFlightFormActionEncoder
 
   function source(graph: FlightGraph, id: string): string {
     if (graph === "rsc" && id === functionsId) {
-      return `import { decodeAction, decodeFormState, decodeReply, registerServerActions, registerServerReference, renderToReadableStream } from "${parcel}/server.node";
+      return `import { decodeAction, decodeFormState, decodeReply, registerServerActions, registerServerReference, renderToReadableStream } from "${parcel}/server.node"; import { types as flightNodeTypes } from "node:util";
     ${sharedParcelLoader}
 const actions = new Map();
 const registered = new WeakMap();
@@ -1032,6 +1037,124 @@ const scalar = (value) => value === null || typeof value === "boolean" ||
   typeof value === "string" || Number.isFinite(value);
 ${captureProjection}
 export { createFlightFormActionEncoder, encodeFlightFormState, decodeFlightFormState };
+function snapshotFlightResult(root) {
+  const seen = new WeakMap();
+  const buffers = new WeakMap();
+  const formKeys = new Set(Reflect.ownKeys(new FormData()));
+  const blobTemplate = new Blob();
+  const fileTemplate = new File([], "");
+  const blobKeys = new Set(Reflect.ownKeys(blobTemplate));
+  const fileKeys = new Set(Reflect.ownKeys(fileTemplate));
+  const fileStateKey = [...fileKeys].find(key => {
+    const state = Object.getOwnPropertyDescriptor(fileTemplate, key).value;
+    return state && typeof state === "object" && Object.hasOwn(state, "name") && Object.hasOwn(state, "lastModified");
+  });
+  const fileName = Object.getOwnPropertyDescriptor(File.prototype, "name").get;
+  const fileModified = Object.getOwnPropertyDescriptor(File.prototype, "lastModified").get;
+  const blobType = Object.getOwnPropertyDescriptor(Blob.prototype, "type").get;
+  const blobSize = Object.getOwnPropertyDescriptor(Blob.prototype, "size").get;
+  const typedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  let count = 0;
+  let textSize = 0;
+  let binarySize = 0;
+  function addBinary(size) {
+    binarySize += size;
+    if (binarySize > 65_536) throw new Error("Flight result exceeds inspection limits");
+  }
+  function copy(value, depth) {
+    if (++count > 16_384 || depth > 64) throw new Error("Flight result exceeds inspection limits");
+    if (typeof value === "string") {
+      textSize += value.length;
+      if (textSize > formGraphLimit) throw new Error("Flight result exceeds inspection limits");
+    }
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+    if (typeof value === "function" || flightNodeTypes.isProxy(value)) throw new Error("Cannot safely inspect Flight result");
+    if (seen.has(value)) return seen.get(value);
+    function checkOwnKeys(allowed, template) {
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== allowed.size) throw new Error("Cannot safely inspect Flight result");
+      for (const key of keys) {
+        if (!allowed.has(key)) throw new Error("Cannot safely inspect Flight result");
+        const property = Object.getOwnPropertyDescriptor(value, key);
+        if (!property || !("value" in property) || flightNodeTypes.isProxy(property.value)) throw new Error("Cannot safely inspect Flight result");
+        if (template) {
+          const expected = Object.getOwnPropertyDescriptor(template, key);
+          if (!expected || typeof property.value !== typeof expected.value) throw new Error("Cannot safely inspect Flight result");
+          if (key === fileStateKey) {
+            const state = property.value;
+            if (!state || typeof state !== "object") throw new Error("Cannot safely inspect Flight result");
+            const name = Object.getOwnPropertyDescriptor(state, "name");
+            const modified = Object.getOwnPropertyDescriptor(state, "lastModified");
+            if (!name || !("value" in name) || typeof name.value !== "string" || !modified || !("value" in modified) || typeof modified.value !== "number") throw new Error("Cannot safely inspect Flight result");
+          } else if (property.value && typeof property.value === "object" &&
+            (Object.getPrototypeOf(property.value) !== Object.getPrototypeOf(expected.value) || Reflect.ownKeys(property.value).length)) throw new Error("Cannot safely inspect Flight result");
+        }
+      }
+    }
+    const prototype = Object.getPrototypeOf(value);
+    let result;
+    if (prototype === File.prototype || prototype === Blob.prototype) {
+      const template = prototype === File.prototype ? fileTemplate : blobTemplate;
+      checkOwnKeys(prototype === File.prototype ? fileKeys : blobKeys, template);
+      const name = prototype === File.prototype ? fileName.call(value) : undefined;
+      if (typeof name === "string" && !name.isWellFormed()) throw new InvalidFlightFileName("Invalid Flight File name");
+      if (typeof name === "string") copy(name, depth + 1);
+      addBinary(blobSize.call(value));
+      result = typeof name === "string"
+        ? new File([value], name, { type: blobType.call(value), lastModified: fileModified.call(value) })
+        : new Blob([value], { type: blobType.call(value) });
+    } else if (prototype === FormData.prototype) {
+      checkOwnKeys(formKeys);
+      result = new FormData();
+      seen.set(value, result);
+      for (const [key, item] of FormData.prototype.entries.call(value)) {
+        FormData.prototype.append.call(result, copy(key, depth + 1), copy(item, depth + 1));
+      }
+    } else if (prototype === Map.prototype || prototype === Set.prototype) {
+      checkOwnKeys(new Set());
+      result = prototype === Map.prototype ? new Map() : new Set();
+      seen.set(value, result);
+      if (prototype === Map.prototype) {
+        for (const [key, item] of Map.prototype.entries.call(value)) {
+          Map.prototype.set.call(result, copy(key, depth + 1), copy(item, depth + 1));
+        }
+      } else for (const item of Set.prototype.values.call(value)) Set.prototype.add.call(result, copy(item, depth + 1));
+    } else if (prototype === Date.prototype) {
+      checkOwnKeys(new Set());
+      result = new Date(Date.prototype.getTime.call(value));
+    } else if (Object.values(flightTypes).some(type => prototype === type.prototype)) {
+      const byteLength = Object.getOwnPropertyDescriptor(typedPrototype, "byteLength").get.call(value);
+      if (byteLength > 16_384) throw new Error("Flight result exceeds inspection limits");
+      const keys = Reflect.ownKeys(value);
+      const length = Object.getOwnPropertyDescriptor(typedPrototype, "length").get.call(value);
+      if (keys.length !== length) throw new Error("Cannot safely inspect Flight result");
+      const buffer = Object.getOwnPropertyDescriptor(typedPrototype, "buffer").get.call(value);
+      if (Object.getPrototypeOf(buffer) !== ArrayBuffer.prototype || Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer) > 65_536) throw new Error("Flight result exceeds inspection limits");
+      if (!buffers.has(buffer)) {
+        addBinary(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(buffer));
+        buffers.set(buffer, ArrayBuffer.prototype.slice.call(buffer, 0));
+      }
+      const offset = Object.getOwnPropertyDescriptor(typedPrototype, "byteOffset").get.call(value);
+      const constructor = Object.values(flightTypes).find(type => prototype === type.prototype);
+      result = new constructor(buffers.get(buffer), offset, length);
+    } else if (prototype === Object.prototype || prototype === Array.prototype || prototype === null) {
+      if (prototype === Array.prototype && Object.getOwnPropertyDescriptor(value, "length").value > 16_384) throw new Error("Flight result exceeds inspection limits");
+      const keys = Reflect.ownKeys(value);
+      if (keys.length > 16_384 - count) throw new Error("Flight result exceeds inspection limits");
+      result = prototype === Array.prototype ? [] : Object.create(prototype);
+      seen.set(value, result);
+      for (const key of keys) {
+        const property = Object.getOwnPropertyDescriptor(value, key);
+        if (!property || !("value" in property) || typeof key !== "string") throw new Error("Cannot safely inspect Flight result");
+        copy(key, depth + 1);
+        Object.defineProperty(result, key, { ...property, value: copy(property.value, depth + 1) });
+      }
+    } else throw new Error("Cannot safely inspect Flight result");
+    seen.set(value, result);
+    return result;
+  }
+  return copy(root, 0);
+}
 function compatibleCaptures(values) {
   const active = new WeakSet();
   const complete = new WeakSet();
@@ -1217,7 +1340,7 @@ async function decodeFlightFormGraph(metadata, prefix, reference, key, id) {
   const graph = metadata.get(prefix + "forge-state-v1");
   if (typeof graph !== "string" || new TextEncoder().encode(graph).byteLength > 32_768 || metadata.size !== 4 ||
       !metadata.has(reference) || !metadata.has("$ACTION_KEY") || !metadata.has(prefix + "0")) throw new Error("Invalid form graph metadata");
-  const previous = decodeFlightFormState(JSON.parse(graph));
+  const previous = decodeFlightFormState(JSON.parse(graph), false);
   await encodeFlightFormState([previous, key, id, 0]);
   return previous;
 }
@@ -1632,11 +1755,14 @@ export async function dispatchFlightServerFunction(request) {
   } catch { return new Response(null, { status: 400 }); }
   try {
     request.signal.throwIfAborted();
-    const result = await action(...args);
+    let result = await action(...args);
     let encoded;
     if (projectedForm) {
-      try { encoded = await encodeFlightFormState(result); }
-      catch {}
+      try {
+        result = snapshotFlightResult(result);
+        encoded = await encodeFlightFormState(result);
+      }
+      catch (error) { if (error instanceof InvalidFlightFileName) throw error; }
     }
     const stream = renderToReadableStream(encoded === undefined ? result : encoded, { signal: request.signal, onError: () => {} });
     return new Response(stream, { headers: { "content-type": "text/x-component", "cache-control": "no-store",

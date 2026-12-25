@@ -1796,6 +1796,19 @@ fn shares_dynamic_middleware_provider_across_actions() {
 }
 
 #[test]
+fn shared_dynamic_providers_reject_server_only_node_path_imports() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { join as serverJoin } from 'node:path';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => serverJoin('private-first', 'value'));
+        export const second = createServerFn().middleware([group]).handler(() => serverJoin('private-second', 'value'));
+    ";
+    assert!(lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").is_err());
+}
+
+#[test]
 fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
