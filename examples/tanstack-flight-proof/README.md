@@ -100,10 +100,13 @@ depth 64 (capture root at depth 0). The
 compiler allows at most 32 captures. Binding checks their shape and limits
 their Parcel text encoding to 16 KiB. Each call additionally allows up to 32
 ordinary scalar arguments (`null`, booleans, strings, or finite numbers, including `-0`).
-For captured actions, the request body is limited to 32,767 bytes, and the
-capture and ordinary-argument portions are each limited to 16 KiB when
-re-serialized as JSON arrays. Actions without captures have a 16 KiB body
-limit. These limits count UTF-8 bytes, including encoding overhead.
+For captured actions, `text/plain` requests have a 32,767-byte body limit.
+Multipart requests have a 65,536-byte total body limit, including multipart
+overhead and fields. Capture and ordinary-argument portions have separate
+16,384-byte limits; for ordinary Flight models, each portion is measured as a
+re-serialized JSON array. A request can satisfy both portion limits and still
+exceed its total body limit. Actions without captures have a 16 KiB
+`text/plain` body limit. These limits count bytes, including encoding overhead.
 
 Before Parcel decoding, the endpoint parses UTF-8 JSON and validates the model,
 including supported capture values and reference markers, argument types,
@@ -129,6 +132,14 @@ disabled and after hydration, using file-level and provider-registered actions.
 Stateful forms support bounded rich state as described below; captured action
 targets are not supported.
 
+Ordinary forms may use `action.bind(null, ...args)`. The action receives zero
+to 32 bound arguments followed by the submitted `FormData`. Automatic and
+explicitly delegated forms are tested without JavaScript and after hydration
+with primitive arguments and validated rich values including Date and Map.
+These are bounded supported values, not arbitrary objects or server references.
+An ordinary bound submission has no `$ACTION_KEY`, does not restore form state,
+and does not replay the mutation during rendering or hydration.
+
 On unmapped paths, a route `POST` or `ANY` handler runs first. Its terminal
 response wins; after `next()`, Forge inspects a multipart POST before the
 loader only when there is no response and the original request remains unread
@@ -145,7 +156,7 @@ Names beginning with `$ACTION_` are reserved for React metadata and are not
 passed to recognized actions; do not use them for application fields. Ordinary uploads
 that are not recognized as action forms pass through unchanged. The sealed
 action registry is app-wide, not a per-route allowlist: an action ID is not
-authentication or authorization. React keys, previous state, and submitted
+authentication or authorization. React keys, bound arguments, previous state, and submitted
 fields are also untrusted. Authenticate and authorize each action and validate
 its inputs and prior state on the server; returned state is embedded in HTML
 for hydration and must not contain secrets.
@@ -178,12 +189,12 @@ type and file name at most 256 characters. Serialization overhead and the
 separate multipart request limit also apply.
 
 Progressive native submissions reject typed arrays, Blobs, and Files in previous
-or returned state, although uploaded file fields are supported. React renders
+or returned state and in ordinary bound arguments, although uploaded file fields are supported. React renders
 a JavaScript-only fallback for the tested binary initial states; the browser
 fixture verifies that no POST occurs without JavaScript. Root `undefined` previous
 state is accepted in React's native metadata; the automatic form fixture checks
 the no-JavaScript submission, hydration, and a subsequent enhanced submission.
-Nested `undefined` in progressive native metadata remains rejected, even though
+Nested `undefined` in progressive state metadata remains rejected, even though
 the structured form-state codec supports it. Native validation applies graph
 limits to React's form-state tuple, including its metadata, not just the
 application value.
@@ -208,6 +219,15 @@ and ordinary Flight serialization can also fail. The [form codec tests](./native
 exercise rich values and Bun/Chrome codec interoperability; the browser fixture
 covers the narrower state listed above, not every codec type end to end.
 
+Hydrated ordinary calls can project multiple bounded arguments before the final
+`FormData`. The [codec tests](./native-form-codec.test.ts) exercise projected
+File and Blob arguments and shared identity through both the Flight endpoint
+and mapped dispatch. These arguments are distinct from ordinary uploaded file
+fields; the tests do not establish no-JavaScript binary bound-argument support.
+For projected captured calls, capture and ordinary-argument portions have
+separate 16 KiB budgets in addition to the 64 KiB total multipart limit.
+Enhanced captured calls do not make captured references valid native form targets.
+
 Previous state is validated before the action runs, but returned state is
 validated or serialized afterward. An invalid or unserializable result can fail the
 response after the action has already mutated data; failure does not imply
@@ -227,11 +247,11 @@ unmapped paths as described above.
 
 Native delegated requests must be same-origin, with multipart text and file
 fields and React metadata (at most 64 KiB, or 65,536 bytes, 128 fields, and 256
-characters per field name). Their previous and returned state follow the
-progressive restrictions above; validate and authorize submitted fields and
-previous state in the action.
-Forge admits only the declared action, dispatches it before the loader, and
-supplies React's `formState` to SSR and hydration without repeating the mutation.
+characters per field name). Stateful and ordinary bound arguments follow the
+progressive restrictions above; validate and authorize all submitted inputs.
+Forge admits only the declared action and dispatches it before the loader. For
+stateful forms it supplies React's `formState` to SSR and hydration without
+repeating the mutation; ordinary bound forms do not use form-state replay.
 The [native form test](./start.test.ts) submits with JavaScript disabled, verifies
 the POST response HTML, then checks hydration and a subsequent enhanced submit.
 The generic RSC runtime still does not expose action or form-state decoding to

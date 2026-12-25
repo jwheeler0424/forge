@@ -1859,6 +1859,14 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
         "(() => { let loader; ({ require: loader } = globalThis); return loader('./action'); })()",
         "(() => { const { createRequire: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts').first === first; })()",
         "(() => { const { ['createRequire']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts'); })()",
+        "process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('node:path')",
+        "process.getBuiltinModule('module')[globalThis.loaderName](import.meta.url)('node:path')",
+        "globalThis['process'].getBuiltinModule('module')[globalThis.loaderName](import.meta.url)('node:path')",
+        "(() => { const { ['create' + 'Require']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('node:path'); })()",
+        "(() => { const { [globalThis.loaderName]: load } = process.getBuiltinModule('module'); return load(import.meta.url)('node:path'); })()",
+        "(() => { let load; ({ [globalThis.loaderName]: load } = process.getBuiltinModule('module')); return load(import.meta.url)('node:path'); })()",
+        "(({ [globalThis.loaderName]: load }) => load(import.meta.url)('node:path'))(process.getBuiltinModule('module'))",
+        "((ignored, { [globalThis.loaderName]: load }) => load(import.meta.url)('node:path'))(...[0], process.getBuiltinModule('module'))",
         "(({ createRequire: load }) => load(import.meta.url)('./actions.ts'))(process.getBuiltinModule('module'))",
         "((ignored, { createRequire: load }) => load(import.meta.url)('./actions.ts'))(...[0, process.getBuiltinModule('module')], { createRequire: (value) => value })",
         "(() => { let load; ({ createRequire: load } = process.getBuiltinModule('module')); return load(import.meta.url)('./actions.ts'); })()",
@@ -1898,7 +1906,7 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
         const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
-        export const first = createServerFn().middleware([group]).handler(() => { type Require = typeof require; type GlobalRequire = typeof globalThis.require; type Local = ({ createRequire }: { createRequire: (value: number) => number }) => number; return HANDLER; });
+        export const first = createServerFn().middleware([group]).handler(() => { type Require = typeof require; type GlobalRequire = typeof globalThis.require; type ModuleLoader = (typeof process)['getBuiltinModule']; type Local = ({ createRequire }: { createRequire: (value: number) => number }) => number; return HANDLER; });
         export const second = createServerFn().middleware([group]).handler(() => 2);
     ";
     for expression in [
@@ -1906,6 +1914,10 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         "((module) => module.value)({ value: 1 })",
         "((Function) => Function(1))((value: number) => value)",
         "((globalThis) => globalThis[globalThis.key])({ key: 'value', value: 1 })",
+        "(({ key, value }) => value[key])({ key: 'answer', value: { answer: 42 } })",
+        "(() => { const { [globalThis.key]: value } = { answer: 42 }; return value; })()",
+        "process.env[globalThis.key]",
+        "((process) => process.getBuiltinModule('module')[process.key])({ key: 'answer', getBuiltinModule: () => ({ answer: 42 }) })",
         "(() => { const { require: loader } = { require: (value: number) => value }; return loader(1); })()",
         "(() => { const { createRequire: load } = { createRequire: (value: number) => value }; return load(1); })()",
         "(({ createRequire: load }) => load(1))({ createRequire: (value: number) => value })",

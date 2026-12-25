@@ -1285,6 +1285,7 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
   while (serialized.includes(marker)) marker += "_";
   function preserveUndefined(value) {
     if (value === "$undefined") return marker;
+    if (Object.is(value, -0)) return "$-0";
     if (value && typeof value === "object") {
       for (const key of Object.keys(value)) value[key] = preserveUndefined(value[key]);
     }
@@ -1614,8 +1615,8 @@ export async function dispatchFlightServerFunction(request) {
     if (projectedArgs) {
       const values = restoreFlightValues([args[0]], true)[0];
       if (!Array.isArray(values) || values.length < 2 || values.length < captures || values.length > captures + 32) return new Response(null, { status: 400 });
-      if (captures && (new TextEncoder().encode(JSON.stringify(ordinaryModel)).byteLength > 32_767 ||
-          !compatibleCaptures(values.slice(0, captures)) || !compatibleCaptures(args[0].slice(captures)))) return new Response(null, { status: 413 });
+      if (captures && (!compatibleCaptures(values.slice(0, captures)) ||
+        !compatibleCaptures(args[0].slice(captures)))) return new Response(null, { status: 413 });
       await encodeFlightFormState(values);
       args = [...values, args[1]];
     }

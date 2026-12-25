@@ -1088,8 +1088,8 @@ test("captured references remain unavailable to native form dispatch", async () 
     nativeForms: new Map([["/form", id]]),
   }).source("rsc", "forge-start:flight-functions");
   const script = `${generated}
-    let calls = 0;
-    async function action() { calls++; }
+    const calls = [];
+    async function action(capture, fields) { calls.push([capture, fields.get("message")]); }
     registerFlightFileFunction("0123456789abcdef01234567", action, 1);
     sealFlightServerFunctions();
     const response = await dispatchNativeForm(new Request("https://example.test/form", { method: "POST" }));
@@ -1098,6 +1098,16 @@ test("captured references remain unavailable to native form dispatch", async () 
     body.set("$ACTION_forge:0", JSON.stringify({ id: ${JSON.stringify(id)}, bound: "$@1" }));
     body.set("$ACTION_forge:1", "[0]");
     body.set("$ACTION_KEY", "p/form");
+    const nativeBody = new FormData();
+    for (const [name, value] of body) nativeBody.append(name, value);
+    const nativeMetadata = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: nativeBody,
+    }));
+    const registeredBody = new FormData();
+    for (const [name, value] of body) registeredBody.append(name, value);
+    const registeredResult = await dispatchRegisteredNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: registeredBody,
+    }));
     const explicit = await dispatchNativeForm(new Request("https://example.test/form", {
       method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body,
     }));
@@ -1107,7 +1117,14 @@ test("captured references remain unavailable to native form dispatch", async () 
     const crossOrigin = await dispatchNativeForm(new Request("https://example.test/form", {
       method: "POST", headers: { origin: "https://evil.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body: marked,
     }));
-    console.log(JSON.stringify({ native: response.status, explicit: explicit.status, crossOrigin: crossOrigin.status, calls }));`;
+    const enhanced = new FormData();
+    enhanced.set("0", '[0,"$K1"]');
+    enhanced.set("$ACTION_FORGE_PROJECTION", "1");
+    enhanced.set("_1_message", "enhanced");
+    const enhancedResult = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body: enhanced,
+    }));
+    console.log(JSON.stringify({ native: response.status, nativeMetadata: nativeMetadata.status, registered: registeredResult.response.status, explicit: explicit.status, crossOrigin: crossOrigin.status, enhanced: enhancedResult.status, calls }));`;
   const process = spawnFlightScript(script);
   const [output, error, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
@@ -1115,7 +1132,15 @@ test("captured references remain unavailable to native form dispatch", async () 
     process.exited,
   ]);
   expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
-  expect(JSON.parse(output)).toEqual({ native: 404, explicit: 404, crossOrigin: 403, calls: 0 });
+  expect(JSON.parse(output)).toEqual({
+    native: 404,
+    nativeMetadata: 404,
+    registered: 404,
+    explicit: 400,
+    crossOrigin: 403,
+    enhanced: 200,
+    calls: [[0, "enhanced"]],
+  });
 });
 
 test("dispatches ordinary actions and native forms from the same registry", async () => {
@@ -1217,6 +1242,7 @@ test("validates native form state and opaque keys before invoking either dispatc
     registerFlightServerFunction("submit", async (previous) => {
       calls++;
       if (Object.is(previous, -0)) return "negative-zero";
+      if (previous && Object.is(previous.nested, -0)) return "nested-negative-zero";
       if (typeof previous === "bigint" || (typeof previous === "number" && !Number.isFinite(previous))) return String(previous);
       return JSON.stringify(previous);
     });
@@ -1235,7 +1261,7 @@ test("validates native form state and opaque keys before invoking either dispatc
     const results = {};
     for (const kind of ["registered", "configured"]) {
       const valid = [];
-      for (const bound of ['[0]', '[-0]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '["$n0"]', '["$n-42"]', '["$D2024-02-29T00:00:00.000Z"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
+      for (const bound of ['[0]', '[-0]', '[{"nested":-0}]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '["$n0"]', '["$n-42"]', '["$D2024-02-29T00:00:00.000Z"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
       const invalid = [];
       for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,2]', '["$D2024-02-31T00:00:00.000Z"]', '["$n-0"]', '[{"nested":"$D2024-02-31T00:00:00.000Z"}]', '[{"nested":"$n-0"}]']) invalid.push(await submit(kind, bound));
       const keys = [];
@@ -1261,6 +1287,7 @@ test("validates native form state and opaque keys before invoking either dispatc
     valid: [
       "0",
       "negative-zero",
+      "nested-negative-zero",
       "negative-zero",
       '"$-0"',
       "true",
@@ -1284,7 +1311,7 @@ test("validates native form state and opaque keys before invoking either dispatc
       registered: { ...expected, unknown: 404 },
       configured: { ...expected, unknown: 400 },
     },
-    calls: 30,
+    calls: 32,
   });
 });
 

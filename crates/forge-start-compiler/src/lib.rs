@@ -997,6 +997,88 @@ fn has_unproven_create_require_pattern<'a>(
     true
 }
 
+fn is_process_module_loader_context(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    match expression.get_inner_expression() {
+        Expression::Identifier(reference) => {
+            reference.name == "process" && resolved_symbol(scoping, reference).is_none()
+        }
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "process"
+                && matches!(member.object.get_inner_expression(), Expression::Identifier(reference)
+                    if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+        }
+        Expression::ComputedMemberExpression(member) => {
+            matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "process")
+                && matches!(member.object.get_inner_expression(), Expression::Identifier(reference)
+                    if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+        }
+        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => {
+                member.property.name == "getBuiltinModule"
+                    && is_process_module_loader_context(&member.object, scoping)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                is_process_module_loader_context(&member.object, scoping)
+                    && !matches!(member.expression.get_inner_expression(),
+                        Expression::StringLiteral(name) if name.value != "getBuiltinModule")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn has_computed_loader_pattern<'a>(
+    span: Span,
+    mut ancestors: impl Iterator<Item = AstKind<'a>>,
+    scoping: &Scoping,
+) -> bool {
+    while let Some(ancestor) = ancestors.next() {
+        match ancestor {
+            AstKind::VariableDeclarator(declaration) if declaration.id.span() == span => {
+                return declaration
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| is_process_module_loader_context(init, scoping));
+            }
+            AstKind::AssignmentExpression(assignment) => {
+                let left = assignment.left.span();
+                return left.start <= span.start && span.end <= left.end
+                    && is_process_module_loader_context(&assignment.right, scoping);
+            }
+            AstKind::FormalParameters(parameters) => {
+                let Some(index) = parameters
+                    .items
+                    .iter()
+                    .position(|parameter| parameter.pattern.span() == span)
+                else {
+                    return false;
+                };
+                for parent in ancestors.by_ref() {
+                    let function_span = match parent {
+                        AstKind::Function(function) => function.span,
+                        AstKind::ArrowFunctionExpression(function) => function.span,
+                        _ => continue,
+                    };
+                    let parent = ancestors
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)));
+                    return matches!(parent, Some(AstKind::CallExpression(call))
+                        if call.callee.get_inner_expression().span() == function_span
+                            && ((call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
+                                && call.arguments.get(index).and_then(|argument| argument.as_expression())
+                                    .is_some_and(|argument| is_process_module_loader_context(argument, scoping)))
+                                || (call.arguments.iter().take(index).any(|argument| argument.as_expression().is_none())
+                                    && call.arguments.iter().filter_map(|argument| argument.as_expression())
+                                        .any(|argument| is_process_module_loader_context(argument, scoping)))));
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     let is_global_object = |expression: &Expression<'_>| {
@@ -1018,10 +1100,20 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
         {
             has_unproven_create_require_pattern(pattern.span, semantic.nodes().ancestor_kinds(node.id()))
         }
+        AstKind::ObjectPattern(pattern)
+            if pattern.properties.iter().any(|property| property.key.static_name().is_none()) =>
+        {
+            has_computed_loader_pattern(pattern.span, semantic.nodes().ancestor_kinds(node.id()), scoping)
+        }
         AstKind::AssignmentTargetPropertyProperty(property)
             if property.name.static_name().is_some_and(|name| name == "createRequire") =>
         {
             true
+        }
+        AstKind::AssignmentTargetPropertyProperty(property)
+            if property.name.static_name().is_none() =>
+        {
+            has_computed_loader_pattern(property.span, semantic.nodes().ancestor_kinds(node.id()), scoping)
         }
         AstKind::AssignmentTargetPropertyIdentifier(property)
             if property.binding.name == "createRequire" => true,
@@ -1062,7 +1154,9 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                                 || name.value == "eval"
                                 || name.value == "Function"))
                 }
-                _ => is_global_object(&member.object) || is_function_literal(&member.object),
+                _ => is_global_object(&member.object)
+                    || is_function_literal(&member.object)
+                    || is_process_module_loader_context(&member.object, scoping),
             }
         }
         _ => false,

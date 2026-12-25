@@ -505,18 +505,93 @@ test("keeps captured and ordinary projected argument budgets independent", async
     ${generated}
     let calls = 0;
     registerFlightFileFunction("0123456789abcdef01234567", async (capture, value, fields) => {
-      if (capture.length !== 9004 || value.length !== 9004 || fields.get("field") !== "value") throw Error("Invalid arguments");
+      if (capture.length !== 16380 || value.length !== 16380 || fields.get("field") !== "value") throw Error("Invalid arguments");
       calls++;
     }, 1);
     sealFlightServerFunctions();
     class BrowserFormData extends FormData { toJSON() { return this; } }
     const statuses = [];
+    let sizes;
     for (const kind of ["endpoint", "mapped"]) {
-      for (const [capture, value] of [[9004, 9004], [16385, 1], [1, 16385]]) {
+      for (const [capture, value, probe] of [[16381, 1, "capture"], [1, 16381, "ordinary"], [1, 1, "reference"], [1, 1, "body"], [16380, 16380, "valid"]]) {
         const projected = await projectFlightFormValue(["c".repeat(capture), "v".repeat(value)]);
+        const fields = new BrowserFormData(); fields.set("field", "value");
+        if (probe === "body") fields.set("padding", "x".repeat(65_536));
+        const body = await encodeReply([projected, fields]);
+        body.append("$ACTION_FORGE_ARGUMENTS", "1");
+        if (probe === "reference") body.set("0", '["$F2","$K1"]');
+        const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+          method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body,
+        });
+        if (probe === "valid") {
+          const model = JSON.parse(body.get("0")).slice(0, -1);
+          const encoder = new TextEncoder();
+          sizes = [encoder.encode(JSON.stringify(projected.slice(0, 1))).byteLength,
+            encoder.encode(JSON.stringify(projected.slice(1))).byteLength,
+            encoder.encode(JSON.stringify(model)).byteLength, (await request.clone().arrayBuffer()).byteLength];
+        }
+        const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+        statuses.push([response.status, calls]);
+      }
+    }
+    console.log(JSON.stringify({ statuses, sizes }));`,
+    true,
+  );
+  expect(result.statuses).toEqual([
+    [413, 0],
+    [413, 0],
+    [400, 0],
+    [413, 0],
+    [200, 1],
+    [413, 1],
+    [413, 1],
+    [400, 1],
+    [413, 1],
+    [200, 2],
+  ]);
+  expect(result.sizes.slice(0, 3)).toEqual([16_384, 16_384, 32_769]);
+  expect(result.sizes[3]).toBeLessThanOrEqual(65_536);
+});
+
+test("keeps captured and ordinary projected argument budgets independent with rich captures", async () => {
+  const id = "forge:file#0123456789abcdef01234567";
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", id]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    let expectedLength = 0;
+    registerFlightFileFunction("0123456789abcdef01234567", async (capture, value, fields) => {
+      if (!(capture instanceof Map) || capture.get("key").length !== expectedLength || value !== "ordinary" || fields.get("field") !== "value") throw Error("Invalid arguments");
+      calls++;
+    }, 1);
+    let low = 16_300, high = 16_384;
+    while (low < high) {
+      const length = Math.ceil((low + high) / 2);
+      if (compatibleCaptures(projectFlightValues([new Map([["key", "x".repeat(length)]])]))) low = length;
+      else high = length - 1;
+    }
+    expectedLength = low;
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const statuses = [];
+    let sizes;
+    for (const kind of ["endpoint", "mapped"]) {
+      for (const length of [low + 1, low]) {
+        const [capture] = projectFlightValues([new Map([["key", "x".repeat(length)]])]);
+        const projected = await projectFlightFormValue([capture, "ordinary"]);
         const fields = new BrowserFormData(); fields.set("field", "value");
         const body = await encodeReply([projected, fields]);
         body.append("$ACTION_FORGE_ARGUMENTS", "1");
+        if (length === low) {
+          const encoder = new TextEncoder();
+          sizes = [encoder.encode(JSON.stringify([capture])).byteLength,
+            encoder.encode(JSON.stringify(projected.slice(0, 1))).byteLength];
+        }
         const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
           method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": ${JSON.stringify(id)} }, body,
         });
@@ -524,19 +599,17 @@ test("keeps captured and ordinary projected argument budgets independent", async
         statuses.push([response.status, calls]);
       }
     }
-    console.log(JSON.stringify({ statuses }));`,
+    console.log(JSON.stringify({ statuses, sizes }));`,
     true,
   );
-  expect(result).toEqual({
-    statuses: [
-      [200, 1],
-      [413, 1],
-      [413, 1],
-      [200, 2],
-      [413, 2],
-      [413, 2],
-    ],
-  });
+  expect(result.statuses).toEqual([
+    [413, 0],
+    [200, 1],
+    [413, 1],
+    [200, 2],
+  ]);
+  expect(result.sizes[0]).toBe(16_384);
+  expect(result.sizes[1]).toBeGreaterThan(16_384);
 });
 
 test("dispatches mapped enhanced forms with zero bound arguments", async () => {
@@ -1148,6 +1221,40 @@ test("React recreates unbound encoder promises and does not fall back on undefin
     different: true,
     calls: 1,
     renderError: true,
+  });
+});
+
+test("React cannot synchronously distinguish direct from bound form encoder promises", async () => {
+  const result = await run(`
+    import React, { useActionState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { registerServerReference } from "react-server-dom-parcel/client.node";
+    const calls = [];
+    const action = registerServerReference(async () => {}, "forge:action#submit", (id, bound) => {
+      calls.push({ id, promise: bound instanceof Promise, keys: Reflect.ownKeys(bound), args: bound });
+      return { name: "$ACTION_ID_" + id, method: "POST", encType: "multipart/form-data", data: null };
+    });
+    function Forms() {
+      const [, stateful] = useActionState(action, "state", "/form");
+      return React.createElement(React.Fragment, null,
+        React.createElement("form", { action }),
+        React.createElement("form", { action: action.bind(null, "bound") }),
+        React.createElement("form", { action: stateful }));
+    }
+    const html = await new Response(await renderToReadableStream(React.createElement(Forms))).text();
+    console.log(JSON.stringify({ calls: await Promise.all(calls.map(async ({ id, promise, keys, args }) =>
+      ({ id, promise, keys, args: await args }))), directFields: (html.match(/\\$ACTION_ID_forge:action#submit/g) || []).length,
+      stateKey: html.includes("$ACTION_KEY") }));
+  `);
+  expect(result).toEqual({
+    calls: [[], ["bound"], ["state"]].map((args) => ({
+      id: "forge:action#submit",
+      promise: true,
+      keys: [],
+      args,
+    })),
+    directFields: 3,
+    stateKey: false,
   });
 });
 
