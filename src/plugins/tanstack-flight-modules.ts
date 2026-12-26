@@ -419,6 +419,7 @@ interface ScopePath {
           constant: boolean;
           kind: string;
           referencePaths: ScopePath[];
+          constantViolations: ScopePath[];
         }
       | undefined;
   };
@@ -641,7 +642,7 @@ function lowerInlineFlightAction(
         return node;
       };
       const propertyName = (node: SyntaxNode): string | undefined => {
-        const key = ["ObjectProperty", "ObjectMethod"].includes(node.type)
+        const key = ["ObjectProperty", "ObjectMethod", "ClassMethod"].includes(node.type)
           ? node.key
           : node.property;
         if (node.computed) return key?.type === "StringLiteral" ? String(key.value) : undefined;
@@ -822,6 +823,38 @@ function lowerInlineFlightAction(
           ownProperties,
         };
       };
+      const classGetter = (
+        path: ScopePath,
+        object: SyntaxNode | null | undefined,
+        name: string,
+        seen = new Set<ScopePath>(),
+      ): boolean => {
+        object = unwrap(object);
+        if (object?.type === "Identifier" && object.name) {
+          const binding = path.scope.getBinding(object.name);
+          if (!binding || seen.has(binding.path)) return false;
+          seen.add(binding.path);
+          if (binding.path.node.type === "VariableDeclarator")
+            return classGetter(binding.path, binding.path.node.init, name, seen);
+          if (binding.path.node.type !== "ClassDeclaration") return false;
+          object = binding.path.node;
+        } else if (object?.type === "NewExpression") {
+          return classGetter(path, object.callee, name, seen);
+        }
+        if (!object || !["ClassDeclaration", "ClassExpression"].includes(object.type)) return false;
+        const body = object.body;
+        return (
+          !!body &&
+          !Array.isArray(body) &&
+          Array.isArray(body.body) &&
+          body.body.some(
+            (method) =>
+              method.type === "ClassMethod" &&
+              method.kind === "get" &&
+              propertyName(method) === name,
+          )
+        );
+      };
       const getterCallee = (
         path: ScopePath,
         callee: SyntaxNode | null | undefined,
@@ -848,7 +881,10 @@ function lowerInlineFlightAction(
             const property = name
               ? objectProperty(binding.path, binding.path.node.init, name)
               : undefined;
-            return property?.value.type === "ObjectMethod" && property.value.kind === "get";
+            return (
+              (property?.value.type === "ObjectMethod" && property.value.kind === "get") ||
+              (!!name && classGetter(binding.path, binding.path.node.init, name))
+            );
           }
           return getterCallee(binding.path, binding.path.node.init, seen);
         }
@@ -856,7 +892,10 @@ function lowerInlineFlightAction(
           return false;
         const name = propertyName(callee);
         const property = name ? objectProperty(path, callee.object, name) : undefined;
-        return property?.value.type === "ObjectMethod" && property.value.kind === "get";
+        return (
+          (property?.value.type === "ObjectMethod" && property.value.kind === "get") ||
+          (!!name && classGetter(path, callee.object, name))
+        );
       };
       const assignedHelpers: {
         binding: NonNullable<ReturnType<ScopePath["scope"]["getBinding"]>>;
@@ -1067,6 +1106,30 @@ function lowerInlineFlightAction(
           if (binding) assignedHelpers.push({ binding, name, helper: helper.name });
         },
       });
+      let providerReturnsStatefulAction = true;
+      let providerReturns = 0;
+      owner.traverse({
+        ReturnStatement(statement) {
+          let parent = statement.parentPath;
+          while (parent && parent !== owner && !parent.node.type.includes("Function"))
+            parent = parent.parentPath;
+          if (parent !== owner) return;
+          providerReturns++;
+          const value = unwrap(statement.node.argument);
+          const helper =
+            value?.type === "CallExpression" && statefulCallee(statement, value.callee);
+          const argument = value?.arguments?.length === 1 && unwrap(value.arguments[0]);
+          if (
+            !helper ||
+            !helper.safe ||
+            argument?.type !== "Identifier" ||
+            !argument.name ||
+            statement.scope.getBinding(argument.name) !== declarationBinding
+          )
+            providerReturnsStatefulAction = false;
+        },
+      });
+      providerReturnsStatefulAction &&= providerReturns > 0 && count === 0;
       let escapedHelper = false;
       const unprovenHelperCallee = (
         path: ScopePath,
@@ -1086,9 +1149,7 @@ function lowerInlineFlightAction(
             return unprovenHelperCallee(path, object, seen);
           const name = propertyName(callee);
           const property = name && objectProperty(path, object, name);
-          return property
-            ? unprovenHelperCallee(property.path, property.value, seen)
-            : unprovenHelperCallee(path, object, seen);
+          return !!property && unprovenHelperCallee(property.path, property.value, seen);
         }
         if (callee?.type !== "Identifier" || !callee.name) {
           if (!callee) return false;
@@ -1096,6 +1157,14 @@ function lowerInlineFlightAction(
           const expression = callee;
           path.traverse({
             ReferencedIdentifier(reference) {
+              if (
+                providerReturnsStatefulAction &&
+                reference.parentPath?.node.type === "CallExpression" &&
+                reference.parentPath.node.callee === reference.node &&
+                reference.node.name &&
+                reference.scope.getBinding(reference.node.name)?.path === owner
+              )
+                return;
               if (
                 reference.node.start >= expression.start &&
                 reference.node.end <= expression.end &&

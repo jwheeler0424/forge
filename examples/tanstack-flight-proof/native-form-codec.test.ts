@@ -1776,6 +1776,14 @@ test.each([
     "class Box { get optIn() { return stateful; } } const box = new Box(); return box.optIn(increment);",
   ],
   [
+    "opaque class getter",
+    "class Box { get optIn() { return getHelper(); } } const box = new Box(); return box.optIn(increment);",
+  ],
+  [
+    "destructured opaque class getter",
+    "class Box { get optIn() { return getHelper(); } } const box = new Box(); const { optIn } = box; return optIn(increment);",
+  ],
+  [
     "side-effectful getter",
     "let optIn = action => action; const box = { get setup() { optIn = stateful; } }; box.setup; return optIn(increment);",
   ],
@@ -1784,6 +1792,7 @@ test.each([
     lowerFlightServerFile(
       "provider.js",
       `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      import { getHelper } from "./helpers";
       function Provider() {
         async function increment(previous) { "use server"; return previous; }
         ${statement}
@@ -1803,8 +1812,9 @@ test("inline actions preserve unrelated class getter calls with module actions a
       function Provider() {
         class Box { get optIn() { return stateful; } get label() { throw new Error("executed at build"); } }
         const box = new Box();
+        const ordinary = action => action;
         async function increment(previous) { "use server"; return previous; }
-        return { ordinary: increment, other: box.optIn(other), label: box.label };
+        return { ordinary: ordinary(increment), other: box.optIn(other), label: box.label };
       }`,
       loadFlightParser(root),
       () => "0123456789abcdef01234567",

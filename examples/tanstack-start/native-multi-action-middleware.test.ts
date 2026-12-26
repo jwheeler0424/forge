@@ -20,7 +20,9 @@ const rustCompiler = compilerPath();
 
 test("compiler selection does not bypass CARGO_TARGET_DIR", async () => {
   const source = await Bun.file(import.meta.path).text();
-  expect(source).not.toContain(["../../crates/forge-start-compiler/target", "debug"].join("/"));
+  expect(source.includes(["../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
+    false,
+  );
   const executable = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
   expect(compilerPath("custom-target")).toBe(join("custom-target", "debug", executable));
   expect(compilerPath(null)).toBe(
