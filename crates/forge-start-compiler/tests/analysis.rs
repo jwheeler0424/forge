@@ -1145,6 +1145,34 @@ fn shared_dynamic_imported_middleware_preserves_import_and_declaration_order() {
 }
 
 #[test]
+fn shared_dynamic_imported_middleware_allows_import_after_nested_declaration() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [external, client] : [client]);
+        import { guard as external } from './layers';
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    for code in [&lowered.ssr, &lowered.providers[0].provider.code] {
+        assert!(
+            code.find("const group").unwrap() < code.find("'./layers'").unwrap(),
+            "{code}"
+        );
+    }
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+}
+
+#[test]
 fn shared_dynamic_imported_middleware_preserves_target_specific_behavior() {
     let template = r"
         import { createMiddleware as middleware, createServerFn } from 'START_MODULE';

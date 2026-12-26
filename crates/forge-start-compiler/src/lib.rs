@@ -541,24 +541,8 @@ pub fn lower_many_imported_middleware_actions(
     {
         return Err(UnsupportedModule);
     }
-    let mut start = None;
-    let mut external = None;
-    for statement in &program.body {
-        if let Statement::ImportDeclaration(import) = statement {
-            if import.import_kind.is_type() && import.with_clause.is_none() {
-                continue;
-            }
-            if valid_start_import(import, true, framework.start_module()) {
-                if start.replace(&**import).is_some() {
-                    return Err(UnsupportedModule);
-                }
-            } else if external.replace(&**import).is_some() {
-                return Err(UnsupportedModule);
-            }
-        }
-    }
-    let start = start.ok_or(UnsupportedModule)?;
-    let external = external.ok_or(UnsupportedModule)?;
+    let (start, external) =
+        imported_shared_imports(&program, framework.start_module()).ok_or(UnsupportedModule)?;
     let (binding, named) = imported_middleware_binding(external).ok_or(UnsupportedModule)?;
     let local = named.local.name.as_str();
     let local_source =
@@ -576,13 +560,26 @@ pub fn lower_many_imported_middleware_actions(
     );
     let start_span = SourceSpan::from_oxc(start.span);
     let import_span = SourceSpan::from_oxc(external.span);
-    let original_import = source_slice(source, import_span).ok_or(UnsupportedModule)?;
+    let first_export = program
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::ExportDeclaration(export) => Some(export.span.start),
+            _ => None,
+        })
+        .ok_or(UnsupportedModule)?;
+    if import_span.start >= first_export {
+        return Err(UnsupportedModule);
+    }
+    let original_prefix = source
+        .get(..first_export as usize)
+        .ok_or(UnsupportedModule)?;
     let mut transformed = source.to_owned();
     transformed.replace_range(import_span.start as usize..import_span.end as usize, "");
     let insertion = if import_span.start < start_span.start {
         start_span.end as usize - (import_span.end - import_span.start) as usize
     } else {
-        import_span.start as usize
+        start_span.end as usize
     };
     transformed.insert_str(insertion, &format!("\n{dummy}\n"));
     let mut lowered = lower_many_server_functions_for_file_for_framework(
@@ -591,19 +588,7 @@ pub fn lower_many_imported_middleware_actions(
         filename,
         framework,
     )?;
-    if lowered.providers.len() < 2 {
-        return Err(UnsupportedModule);
-    }
-    let canonical = &lowered.providers[0].id;
-    if lowered.providers.iter().skip(1).any(|provider| {
-        provider.provider.code
-            != format!(
-                "export {{ {} }} from \"forge-start:provider:{canonical}\";\n",
-                provider.provider.export_name
-            )
-    }) {
-        return Err(UnsupportedModule);
-    }
+    validate_imported_shared_providers(&lowered)?;
     let projected = format!(
         "import {{ {} as {local} }} from {};",
         js_string(named.imported.name().as_str()),
@@ -618,26 +603,105 @@ pub fn lower_many_imported_middleware_actions(
         before_start,
         framework.start_module(),
     )?;
-    lowered.ssr = replace_synthetic_middleware(
+    lowered.ssr = restore_imported_prefix(
         &lowered.ssr,
         syntax,
-        local,
-        original_import,
-        before_start,
-        framework.start_module(),
+        original_prefix,
+        &format!("{}/ssr-rpc", framework.start_module()),
     )?;
-    lowered.providers[0].provider.code = replace_synthetic_middleware(
+    lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
-        local,
-        original_import,
-        before_start,
-        framework.start_module(),
+        original_prefix,
+        &format!("{}/server-rpc", framework.start_module()),
     )?;
-    for code in std::iter::once(&lowered.browser)
-        .chain(std::iter::once(&lowered.ssr))
+    validate_imported_generated_modules(&lowered, syntax)?;
+    Ok(lowered)
+}
+
+fn imported_shared_imports<'source, 'arena>(
+    program: &'source Program<'arena>,
+    start_module: &str,
+) -> Option<(
+    &'source ImportDeclaration<'arena>,
+    &'source ImportDeclaration<'arena>,
+)> {
+    let mut start = None;
+    let mut external = None;
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement {
+            if import.import_kind.is_type() && import.with_clause.is_none() {
+                continue;
+            }
+            if valid_start_import(import, true, start_module) {
+                if start.replace(&**import).is_some() {
+                    return None;
+                }
+            } else if external.replace(&**import).is_some() {
+                return None;
+            }
+        }
+    }
+    Some((start?, external?))
+}
+
+fn restore_imported_prefix(
+    source: &str,
+    syntax: Syntax,
+    prefix: &str,
+    rpc_module: &str,
+) -> Result<String, ServerFunctionLoweringError> {
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let import = program
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::ImportDeclaration(import)
+                if !import.import_kind.is_type() && import.source.value == rpc_module =>
+            {
+                Some(import.span.start as usize)
+            }
+            _ => None,
+        })
+        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+    let suffix = source
+        .get(import..)
+        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
+    Ok(format!("{prefix}\n{suffix}"))
+}
+
+fn validate_imported_shared_providers(
+    module: &ServerFunctionModule,
+) -> Result<(), ServerFunctionLoweringError> {
+    let Some(canonical) = module
+        .providers
+        .first()
+        .filter(|_| module.providers.len() >= 2)
+    else {
+        return Err(ServerFunctionLoweringError::UnsupportedModule);
+    };
+    if module.providers.iter().skip(1).any(|provider| {
+        provider.provider.code
+            != format!(
+                "export {{ {} }} from \"forge-start:provider:{}\";\n",
+                provider.provider.export_name, canonical.id
+            )
+    }) {
+        return Err(ServerFunctionLoweringError::UnsupportedModule);
+    }
+    Ok(())
+}
+
+fn validate_imported_generated_modules(
+    module: &ServerFunctionModule,
+    syntax: Syntax,
+) -> Result<(), ServerFunctionLoweringError> {
+    for code in std::iter::once(&module.browser)
+        .chain(std::iter::once(&module.ssr))
         .chain(
-            lowered
+            module
                 .providers
                 .iter()
                 .map(|provider| &provider.provider.code),
@@ -648,7 +712,7 @@ pub fn lower_many_imported_middleware_actions(
             parse_module(&allocator, code, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
         module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
     }
-    Ok(lowered)
+    Ok(())
 }
 
 fn replace_synthetic_middleware(
