@@ -1277,14 +1277,38 @@ fn is_plain_local_object(expression: &Expression<'_>) -> bool {
     })
 }
 
+fn is_local_object_path(expression: &Expression<'_>, path: &[Option<&str>]) -> bool {
+    let Some((step, rest)) = path.split_first() else {
+        return is_plain_local_object(expression);
+    };
+    match (expression.get_inner_expression(), step) {
+        (Expression::ObjectExpression(object), Some(name)) if is_plain_local_object(expression) => {
+            let mut properties = object.properties.iter().filter_map(|property| match property {
+                ObjectPropertyKind::ObjectProperty(property)
+                    if property.key.static_name().is_some_and(|key| key == *name) => Some(property),
+                _ => None,
+            });
+            properties.next().is_some_and(|property| {
+                is_local_object_path(&property.value, rest) && properties.next().is_none()
+            })
+        }
+        (Expression::ArrowFunctionExpression(function), None) => function
+            .body
+            .as_expression()
+            .is_some_and(|value| is_local_object_path(value, rest)),
+        _ => false,
+    }
+}
+
 fn pattern_has_local_object(
     pattern: &BindingPattern<'_>,
     value: &Expression<'_>,
     symbol: SymbolId,
+    path: &[Option<&str>],
 ) -> bool {
     match pattern {
         BindingPattern::BindingIdentifier(binding) => {
-            binding.symbol_id.get() == Some(symbol) && is_plain_local_object(value)
+            binding.symbol_id.get() == Some(symbol) && is_local_object_path(value, path)
         }
         BindingPattern::ObjectPattern(pattern) if is_plain_local_object(value) => {
             let Expression::ObjectExpression(object) = value.get_inner_expression() else {
@@ -1297,7 +1321,7 @@ fn pattern_has_local_object(
                 object.properties.iter().any(|property| {
                     matches!(property, ObjectPropertyKind::ObjectProperty(property)
                         if property.key.static_name().is_some_and(|key| key == name)
-                            && pattern_has_local_object(&binding.value, &property.value, symbol))
+                            && pattern_has_local_object(&binding.value, &property.value, symbol, path))
                 })
             })
         }
@@ -1306,12 +1330,31 @@ fn pattern_has_local_object(
 }
 
 fn is_proven_local_object(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
-    if semantic.scoping().get_resolved_references(symbol).any(|reference| reference.is_write()) {
+    is_proven_local_object_path(symbol, semantic, &[])
+}
+
+fn is_proven_local_object_path(symbol: SymbolId, semantic: &Semantic<'_>, path: &[Option<&str>]) -> bool {
+    if semantic.scoping().get_resolved_references(symbol).any(|reference| {
+        reference.is_write() || semantic.nodes().ancestor_kinds(reference.node_id()).any(|ancestor| {
+            let span = semantic.nodes().get_node(reference.node_id()).span();
+            match ancestor {
+                AstKind::AssignmentExpression(assignment) => {
+                    let left = assignment.left.span();
+                    left.start <= span.start && span.end <= left.end
+                }
+                AstKind::UpdateExpression(update) => {
+                    let argument = update.argument.span();
+                    argument.start <= span.start && span.end <= argument.end
+                }
+                _ => false,
+            }
+        })
+    }) {
         return false;
     }
     semantic.nodes().iter().any(|node| match node.kind() {
         AstKind::VariableDeclarator(declaration) => declaration.init.as_ref().is_some_and(|value| {
-            pattern_has_local_object(&declaration.id, value, symbol)
+            pattern_has_local_object(&declaration.id, value, symbol, path)
         }),
         AstKind::FormalParameters(parameters) => {
             let mut ancestors = semantic.nodes().ancestor_kinds(node.id());
@@ -1331,7 +1374,7 @@ fn is_proven_local_object(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
                 && parameters.items.iter().enumerate().any(|(index, parameter)| {
                     call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
                         && call.arguments.get(index).and_then(|argument| argument.as_expression())
-                            .is_some_and(|value| pattern_has_local_object(&parameter.pattern, value, symbol))
+                            .is_some_and(|value| pattern_has_local_object(&parameter.pattern, value, symbol, path))
                 })
         }
         _ => false,
@@ -1520,33 +1563,61 @@ fn has_own_primitive_constructor(expression: &Expression<'_>) -> bool {
     found
 }
 
-fn is_proven_computed_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    if is_shadowed_runtime_root(expression, semantic) {
-        return true;
-    }
+fn is_local_computed_receiver<'a>(expression: &'a Expression<'a>, semantic: &Semantic<'_>, path: &mut Vec<Option<&'a str>>) -> bool {
     match expression.get_inner_expression() {
-        Expression::Identifier(reference) => resolved_symbol(scoping, reference)
-            .is_some_and(|symbol| is_proven_local_object(symbol, semantic)),
-        Expression::ObjectExpression(_) => is_plain_local_object(expression),
         Expression::StaticMemberExpression(member) => {
-            (member.property.name == "env"
-                && is_process_module_loader_context(&member.object, scoping))
-                || (is_global_object(&member.object, scoping) && member.property.name != "process")
-                || (matches!(member.object.get_inner_expression(), Expression::ObjectExpression(_))
-                    && is_plain_local_object(&member.object)
-                    && matches!(member.object.get_inner_expression(), Expression::ObjectExpression(object)
-                        if object.properties.iter().any(|property| matches!(property,
-                            ObjectPropertyKind::ObjectProperty(property)
-                                if property.key.static_name().is_some_and(|name| name == member.property.name)
-                                    && is_plain_local_object(&property.value)))))
-                || (is_proven_computed_receiver(&member.object, semantic)
-                    && !matches!(member.object.get_inner_expression(), Expression::ObjectExpression(_)))
+            path.push(Some(member.property.name.as_str()));
+            let result = is_local_computed_receiver(&member.object, semantic, path);
+            path.pop();
+            result
+        }
+        Expression::CallExpression(call) => {
+            path.push(None);
+            let result = is_local_computed_receiver(&call.callee, semantic, path);
+            path.pop();
+            result
+        }
+        Expression::Identifier(reference) => {
+            let mut ordered = path.clone();
+            ordered.reverse();
+            resolved_symbol(semantic.scoping(), reference)
+                .is_some_and(|symbol| is_proven_local_object_path(symbol, semantic, &ordered))
+        }
+        Expression::ObjectExpression(_) => {
+            let mut ordered = path.clone();
+            ordered.reverse();
+            is_local_object_path(expression, &ordered)
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_builtin_computed_receiver(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    match expression.get_inner_expression() {
+        Expression::StaticMemberExpression(member) if member.property.name == "Module" => {
+            is_safe_builtin_computed_receiver(&member.object, scoping)
         }
         Expression::CallExpression(_) => {
             is_process_module_loader_context(expression, scoping)
                 && !is_process_module_builtin(expression, scoping)
         }
+        _ => false,
+    }
+}
+
+fn is_proven_computed_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    if is_local_computed_receiver(expression, semantic, &mut Vec::new()) {
+        return true;
+    }
+    match expression.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => {
+            (member.property.name == "env"
+                && is_process_module_loader_context(&member.object, scoping))
+                || (is_global_object(&member.object, scoping) && member.property.name != "process")
+                || (member.property.name == "Module" && is_safe_builtin_computed_receiver(&member.object, scoping))
+        }
+            Expression::CallExpression(_) => is_safe_builtin_computed_receiver(expression, scoping),
         _ => false,
     }
 }

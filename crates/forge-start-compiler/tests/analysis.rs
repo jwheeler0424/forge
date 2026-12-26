@@ -2710,6 +2710,10 @@ fn shared_dynamic_providers_reject_dynamic_function_alias_access() {
         "(() => { let fn; fn = () => 1; return fn[globalThis.key]('return 1')(); })()",
         "(true ? (() => 1) : (() => 2))[globalThis.key]('return 1')()",
         "(() => ({ fn: () => 1 }))().fn[globalThis.key]('return 1')()",
+        "(() => { const object = { fn: () => 1 }; return object.fn[globalThis.key]('return 1')(); })()",
+        "((process) => process.fn[globalThis.key]('return 1')())({ fn: () => 1 })",
+        "(() => { const object = { Module: () => 1 }; return object.Module[globalThis.key]('return 1')(); })()",
+        "(() => { const object = { nested: {} }; object.nested = () => 1; return object.nested[globalThis.key]('return 1')(); })()",
     ] {
         if lower_many_server_functions_for_file(
             &source.replace("HANDLER", expression),
