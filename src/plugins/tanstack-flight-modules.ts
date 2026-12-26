@@ -381,11 +381,15 @@ interface SyntaxNode {
   specifiers?: SyntaxNode[];
   attributes?: SyntaxNode[];
   expression?: SyntaxNode;
+  expressions?: SyntaxNode[];
   local?: SyntaxNode;
   exported?: SyntaxNode;
   source?: SyntaxNode | null;
   imported?: SyntaxNode;
   callee?: SyntaxNode;
+  object?: SyntaxNode;
+  property?: SyntaxNode;
+  computed?: boolean;
   arguments?: SyntaxNode[];
   kind?: string;
   exportKind?: string;
@@ -394,6 +398,7 @@ interface SyntaxNode {
   declare?: boolean;
   body?: SyntaxNode | SyntaxNode[];
   left?: SyntaxNode;
+  right?: SyntaxNode;
   params?: SyntaxNode[];
   typeParameters?: SyntaxNode;
 }
@@ -587,6 +592,146 @@ function lowerInlineFlightAction(
       const { start, end } = action.node;
       const count = captures.size;
       const target = literal(targetId(`inline:${ownerName}:${actionName.name}`));
+      const unwrap = (node: SyntaxNode | null | undefined): SyntaxNode | null | undefined => {
+        while (
+          node &&
+          [
+            "ParenthesizedExpression",
+            "TSAsExpression",
+            "TSSatisfiesExpression",
+            "TSTypeAssertion",
+            "TSNonNullExpression",
+          ].includes(node.type)
+        )
+          node = node.expression;
+        return node;
+      };
+      const statefulCallee = (
+        path: ScopePath,
+        callee: SyntaxNode | null | undefined,
+        seen = new Set<ScopePath>(),
+      ): { name: string; safe: boolean } | undefined => {
+        callee = unwrap(callee);
+        if (callee?.type === "SequenceExpression") {
+          const last = callee.expressions?.at(-1);
+          const imported = statefulCallee(path, last, seen);
+          if (imported) return { name: imported.name, safe: false };
+          return;
+        }
+        if (callee?.type === "Identifier" && callee.name) {
+          const binding = path.scope.getBinding(callee.name);
+          if (!binding || seen.has(binding.path)) return;
+          seen.add(binding.path);
+          if (
+            binding.path.node.type === "ImportSpecifier" &&
+            binding.path.node.imported?.name === "statefulFlightAction" &&
+            binding.path.parentPath?.node.source?.value === functionsId &&
+            binding.path.node.local?.name
+          )
+            return { name: binding.path.node.local.name, safe: true };
+          if (binding.path.node.type !== "VariableDeclarator") return;
+          const imported = statefulCallee(binding.path, binding.path.node.init, seen);
+          if (imported)
+            return {
+              name: imported.name,
+              safe: imported.safe && binding.constant && binding.kind === "const",
+            };
+          return;
+        }
+        if (
+          callee?.type !== "MemberExpression" ||
+          callee.object?.type !== "Identifier" ||
+          !callee.object.name ||
+          (callee.computed
+            ? callee.property?.type !== "StringLiteral" ||
+              callee.property.value !== "statefulFlightAction"
+            : callee.property?.type !== "Identifier" ||
+              callee.property.name !== "statefulFlightAction")
+        )
+          return;
+        const binding = path.scope.getBinding(callee.object.name);
+        if (
+          binding?.path.node.type === "ImportNamespaceSpecifier" &&
+          binding.path.parentPath?.node.source?.value === functionsId &&
+          binding.path.node.local?.name
+        )
+          return { name: `${binding.path.node.local.name}.statefulFlightAction`, safe: true };
+      };
+      let statefulImport: string | undefined;
+      const checkedStatefulCalls = new Set<SyntaxNode>();
+      const references = declarationBinding.referencePaths.map((reference) => ({
+        reference,
+        safe: true,
+      }));
+      const seenReferences = new Set<ScopePath>();
+      for (const { reference, safe } of references) {
+        if (seenReferences.has(reference)) continue;
+        seenReferences.add(reference);
+        let expression = reference;
+        while (expression.parentPath && unwrap(expression.parentPath.node) === reference.node)
+          expression = expression.parentPath;
+        const declarator = expression.parentPath;
+        if (
+          declarator?.node.type === "VariableDeclarator" &&
+          declarator.node.init === expression.node &&
+          declarator.node.id?.type === "Identifier" &&
+          declarator.node.id.name
+        ) {
+          const alias = declarator.scope.getBinding(declarator.node.id.name);
+          if (alias?.path === declarator)
+            references.push(
+              ...alias.referencePaths.map((reference) => ({
+                reference,
+                safe: safe && alias.constant && alias.kind === "const",
+              })),
+            );
+        }
+        if (
+          declarator?.node.type === "AssignmentExpression" &&
+          declarator.node.right === expression.node &&
+          declarator.node.left?.type === "Identifier" &&
+          declarator.node.left.name
+        ) {
+          const alias = declarator.scope.getBinding(declarator.node.left.name);
+          if (alias)
+            references.push(
+              ...alias.referencePaths.map((reference) => ({ reference, safe: false })),
+            );
+        }
+        for (
+          let ancestor = expression.parentPath;
+          ancestor && ancestor !== owner;
+          ancestor = ancestor.parentPath
+        ) {
+          if (!["CallExpression", "OptionalCallExpression"].includes(ancestor.node.type)) continue;
+          const imported = statefulCallee(ancestor, ancestor.node.callee);
+          if (!imported) continue;
+          if (!safe || !imported.safe)
+            reject("stateful inline action aliases must be unmodified const bindings");
+          if (
+            ancestor.node.arguments?.length !== 1 ||
+            unwrap(ancestor.node.arguments[0]) !== reference.node
+          )
+            reject("stateful inline action requires a direct action reference, without wrappers");
+          if (count) reject("stateful inline actions cannot capture local bindings");
+          statefulImport = imported.name;
+          checkedStatefulCalls.add(ancestor.node);
+        }
+      }
+      owner.traverse({
+        "CallExpression|OptionalCallExpression"(call) {
+          if (checkedStatefulCalls.has(call.node) || !statefulCallee(call, call.node.callee))
+            return;
+          const argument = call.node.arguments?.length === 1 && unwrap(call.node.arguments[0]);
+          if (argument && argument.type === "Identifier" && argument.name) {
+            const binding = call.scope.getBinding(argument.name);
+            if (binding?.scope.path.node.type === "Program") return;
+          }
+          reject(
+            "stateful inline action identity is ambiguous; pass an unmodified action directly",
+          );
+        },
+      });
       if (count) {
         if (count > 32) return reject("too many captured arguments");
         if (declarationBinding.referencePaths.some((reference) => reference.node.start < start)) {
@@ -618,31 +763,6 @@ function lowerInlineFlightAction(
         hoisted +
         contents.slice(actionName.end, path.node.start) +
         contents.slice(path.node.end, end);
-      const statefulImport = declarationBinding.referencePaths.flatMap((reference) => {
-        const call = reference.parentPath;
-        const declarator = call?.parentPath;
-        const variable = declarator?.parentPath;
-        const callee = call?.node.callee;
-        if (
-          call?.node.type !== "CallExpression" ||
-          call.node.arguments?.length !== 1 ||
-          call.node.arguments[0] !== reference.node ||
-          callee?.type !== "Identifier" ||
-          !callee.name ||
-          declarator?.node.type !== "VariableDeclarator" ||
-          declarator.node.init !== call.node ||
-          variable?.node.type !== "VariableDeclaration" ||
-          variable.node.kind !== "const" ||
-          variable.parentPath !== ownerBody
-        )
-          return [];
-        const binding = call.scope.getBinding(callee.name);
-        return binding?.path.node.type === "ImportSpecifier" &&
-          binding.path.node.imported?.name === "statefulFlightAction" &&
-          binding.path.parentPath?.node.source?.value === functionsId
-          ? [callee.name]
-          : [];
-      })[0];
       const first = (ownerBody.node.body as SyntaxNode[])[0]!.start;
       const withoutAction = contents.slice(0, start) + contents.slice(end);
       transformed =

@@ -1010,6 +1010,187 @@ test("capture-free inline actions opt into repeated enhanced binary state before
   expect(result).toEqual({ statuses: [200, 200], calls: 2, count: 2, alias: true });
 });
 
+test.each([
+  ["direct const", "const action = stateful(increment); return { action, ordinary: increment };"],
+  ["return", "return { action: stateful((increment)), ordinary: increment };"],
+  ["optional call", "return { action: stateful?.(increment), ordinary: increment };"],
+  ["JSX", "return <Form action={stateful(increment)} ordinary={increment} />;"],
+  [
+    "action alias",
+    "const alias = increment; return { action: stateful(alias), ordinary: increment };",
+  ],
+  [
+    "opt-in alias",
+    "const optIn = stateful; return { action: optIn(increment), ordinary: increment };",
+  ],
+])("inline stateful %s preregisters without evaluating the provider", async (_shape, statement) => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const lowered = lowerFlightServerFile(
+    "provider.tsx",
+    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    function Provider() {
+      effects++;
+      async function increment(previous) { "use server"; return previous + 1; }
+      ${statement}
+    }`,
+    loadFlightParser(root),
+    () => "0123456789abcdef01234567",
+  );
+  const provider = new Bun.Transpiler({ loader: "tsx" }).transformSync(
+    "/** @jsxRuntime classic */\n/** @jsx React.createElement */\n" +
+      lowered!.contents
+        .replace(
+          'import { statefulFlightAction as stateful } from "forge-start:flight-functions";',
+          "const stateful = statefulFlightAction;",
+        )
+        .replace(
+          'import { registerFlightFileFunction as __forgeRegisterFlightFile } from "forge-start:flight-functions";',
+          "const __forgeRegisterFlightFile = registerFlightFileFunction;",
+        ),
+  );
+  const result = await run(
+    `${generated}
+    let effects = 0;
+    const React = { createElement(_type, props) { return props; } };
+    function Form() {}
+    ${provider}
+    const before = effects;
+    sealFlightServerFunctions();
+    const first = Provider();
+    const second = Provider();
+    console.log(JSON.stringify({ before, effects, sameStateful: first.action === second.action,
+      sameOrdinary: first.ordinary === second.ordinary, distinct: first.action !== first.ordinary,
+      ordinaryId: first.ordinary.$$id, statefulId: first.action.$$id,
+      ordinaryResult: await first.ordinary(1), statefulResult: await first.action(1) }));`,
+    true,
+  );
+  expect(result).toEqual({
+    before: 0,
+    effects: 2,
+    sameStateful: true,
+    sameOrdinary: true,
+    distinct: true,
+    ordinaryId: "forge:file#0123456789abcdef01234567",
+    statefulId: "forge:file#0123456789abcdef01234567:forge-state",
+    ordinaryResult: 2,
+    statefulResult: 2,
+  });
+});
+
+test.each([
+  "return stateful(increment);",
+  "const alias = increment; return stateful(alias);",
+  "return stateful(identity(increment));",
+  "return <Form action={stateful(increment)} />;",
+])("captured inline stateful opt-in fails at build: %s", (statement) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.tsx",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider(value) {
+        async function increment(previous) { "use server"; return previous + value; }
+        ${statement}
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/stateful.*(capture|inline)/i);
+});
+
+test("inline stateful wrappers that may change action identity fail at build", () => {
+  for (const statement of [
+    "return stateful(identity(increment));",
+    "let alias = increment; return stateful(alias);",
+    "let alias; alias = increment; return stateful(alias);",
+    "let optIn = stateful; return optIn(increment);",
+    "return (0, stateful)(increment);",
+    "const box = { action: increment }; return stateful(box.action);",
+  ]) {
+    expect(() =>
+      lowerFlightServerFile(
+        "provider.js",
+        `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+        function Provider() {
+          async function increment(previous) { "use server"; return previous; }
+          ${statement}
+        }`,
+        loadFlightParser(root),
+        () => "0123456789abcdef01234567",
+      ),
+    ).toThrow(/stateful.*(direct|alias)/i);
+  }
+});
+
+test("captured inline actions in indirect stateful arguments fail at build", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider(value) {
+        async function increment(previous) { "use server"; return previous + value; }
+        const box = { action: increment };
+        return stateful(box.action);
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/stateful.*(direct|identity)/i);
+});
+
+test("inline providers can opt into an unrelated module-level action", () => {
+  const lowered = lowerFlightServerFile(
+    "provider.js",
+    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    import { other } from "./actions";
+    function Provider() {
+      async function increment(previous) { "use server"; return previous + 1; }
+      return { ordinary: increment, other: stateful(other) };
+    }`,
+    loadFlightParser(root),
+    () => "0123456789abcdef01234567",
+  );
+  expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
+});
+
+test.each([
+  "return flight.statefulFlightAction(increment);",
+  "const optIn = flight.statefulFlightAction; return optIn(increment);",
+])("namespace opt-in for inline actions is preregistered: %s", async (statement) => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const lowered = lowerFlightServerFile(
+    "provider.js",
+    `import * as flight from "forge-start:flight-functions";
+    function Provider() {
+      async function increment(previous) { "use server"; return previous + 1; }
+      ${statement}
+    }`,
+    loadFlightParser(root),
+    () => "0123456789abcdef01234567",
+  );
+  const provider = lowered!.contents
+    .replace(
+      'import * as flight from "forge-start:flight-functions";',
+      "const flight = { statefulFlightAction };",
+    )
+    .replace(
+      'import { registerFlightFileFunction as __forgeRegisterFlightFile } from "forge-start:flight-functions";',
+      "const __forgeRegisterFlightFile = registerFlightFileFunction;",
+    );
+  const result = await run(
+    `${generated}\n${provider}\nsealFlightServerFunctions();
+    const action = Provider();
+    console.log(JSON.stringify({ id: action.$$id, value: await action(1) }));`,
+    true,
+  );
+  expect(result).toEqual({ id: "forge:file#0123456789abcdef01234567:forge-state", value: 2 });
+});
+
 test("inline stateful registration requires the actual unshadowed opt-in import", () => {
   for (const source of [
     `import { statefulFlightAction as stateful } from "forge-start:flight-functions";

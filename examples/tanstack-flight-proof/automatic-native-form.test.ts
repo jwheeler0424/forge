@@ -54,7 +54,9 @@ test.each([
   [true, false, true, true, false],
   [false, true, true, true, false],
   [true, true, true, true, false],
-  [false, true, true, true, true],
+  [false, true, true, true, "const"],
+  [false, true, true, true, "jsx"],
+  [false, true, true, true, "return"],
 ])(
   "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s, inline: %s; prebound rejection: no retries within 500ms)",
   async (mapped, transition, prebound, stateful, inline) => {
@@ -118,10 +120,10 @@ test.each([
             "use server";
             return increment(fixed, previous, fields);
           }
-          const action = statefulFlightAction(submit);
-          return <Form action={action.bind(null, "fixed")} />;
+          ${inline === "const" ? "const action = statefulFlightAction(submit);" : ""}
+          ${inline === "return" ? "return statefulFlightAction(submit);" : `return <Form action={${inline === "jsx" ? "statefulFlightAction(submit)" : "action"}.bind(null, "fixed")} />;`}
         }
-        export const renderFlight = () => renderServerComponent(<Provider />);`
+        export const renderFlight = () => ${inline === "return" ? 'renderServerComponent(<Form action={Provider().bind(null, "fixed")} />)' : "renderServerComponent(<Provider />)"};`
             : `
         ${stateful ? "const statefulIncrement = statefulFlightAction(increment);" : ""}
         export const renderFlight = () => renderServerComponent(<Form action={${prebound ? `${stateful ? "statefulIncrement" : "increment"}.bind(null, "fixed")` : "increment"}} />);`
