@@ -1265,6 +1265,22 @@ fn has_unproven_create_require_pattern<'a>(
     true
 }
 
+fn is_shadowed_runtime_root(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    match expression.get_inner_expression() {
+        Expression::Identifier(reference) => {
+            matches!(reference.name.as_str(), "process" | "global" | "globalThis")
+                && resolved_symbol(scoping, reference).is_some()
+        }
+        Expression::StaticMemberExpression(member) => {
+            is_shadowed_runtime_root(&member.object, scoping)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            is_shadowed_runtime_root(&member.object, scoping)
+        }
+        _ => false,
+    }
+}
+
 fn is_global_object(expression: &Expression<'_>, scoping: &Scoping) -> bool {
     match expression.get_inner_expression() {
         Expression::Identifier(reference) => {
@@ -1311,8 +1327,7 @@ fn is_process_module_loader_context(expression: &Expression<'_>, scoping: &Scopi
             reference.name == "process" && resolved_symbol(scoping, reference).is_none()
         }
         Expression::StaticMemberExpression(member) => {
-            (member.property.name == "process"
-                && is_global_object(&member.object, scoping))
+            (member.property.name == "process" && is_global_object(&member.object, scoping))
                 || (member.property.name == "Module"
                     && is_process_module_namespace(&member.object, scoping))
         }
@@ -1509,7 +1524,8 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
             }
         }
         AstKind::StaticMemberExpression(member) => {
-            matches!(member.property.name.as_str(), "require" | "createRequire")
+            (matches!(member.property.name.as_str(), "require" | "createRequire")
+                && !is_shadowed_runtime_root(&member.object, scoping))
                 || (is_process_module_namespace(&member.object, scoping)
                     && !matches!(member.property.name.as_str(), "Module" | "builtinModules"))
                 || (member.property.name == "Module"
@@ -1535,13 +1551,16 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                 || (member.property.name == "constructor" && !has_own_primitive_constructor(&member.object))
                 || (member.property.name == "_load"
                     && is_process_module_loader_context(&member.object, scoping))
+                || (member.property.name == "mainModule"
+                    && is_process_module_loader_context(&member.object, scoping))
                 || (is_global_object(&member.object, scoping)
                     && matches!(member.property.name.as_str(), "module" | "eval" | "Function"))
         }
         AstKind::ComputedMemberExpression(member) => {
             match member.expression.get_inner_expression() {
                 Expression::StringLiteral(name) => {
-                    (name.value == "require" || name.value == "createRequire"
+                    ((name.value == "require" || name.value == "createRequire")
+                        && !is_shadowed_runtime_root(&member.object, scoping)
                         || (name.value == "constructor" && !has_own_primitive_constructor(&member.object)))
                         || (is_process_module_namespace(&member.object, scoping)
                             && name.value != "Module"
@@ -1567,6 +1586,8 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                                 .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                                 Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
                         || (name.value == "_load"
+                            && is_process_module_loader_context(&member.object, scoping))
+                        || (name.value == "mainModule"
                             && is_process_module_loader_context(&member.object, scoping))
                         || (is_global_object(&member.object, scoping)
                             && (name.value == "module"

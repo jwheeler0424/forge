@@ -2812,6 +2812,66 @@ fn shared_dynamic_providers_reject_unproven_constructor_properties() {
 }
 
 #[test]
+fn shared_dynamic_providers_guard_process_main_module_capabilities() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut missed = Vec::new();
+    for expression in [
+        "(process).mainModule['requ' + 'ire']('./actions.ts')",
+        "((process).mainModule).require('./actions.ts')",
+        "(globalThis).process.mainModule['requ' + 'ire']('./actions.ts')",
+        "(globalThis.process).mainModule.require('./actions.ts')",
+        "(global.process)['mainModule'][globalThis.key]('./actions.ts')",
+        "(globalThis.global).process.mainModule.children[0]['requ' + 'ire']('./actions.ts')",
+        "globalThis.global.process[globalThis.key][globalThis.key]('./actions.ts')",
+        "globalThis[globalThis.key][globalThis.key][globalThis.key]('./actions.ts')",
+        "process['main' + 'Module']['requ' + 'ire']('./actions.ts')",
+        "(() => { const runtime = (globalThis.process); return runtime.mainModule.require('./actions.ts'); })()",
+        "(() => { const root = globalThis.global; const runtime = root.process; return runtime.mainModule.require('./actions.ts'); })()",
+        "(() => { const entry = process.mainModule; return entry.require('./actions.ts'); })()",
+        "(() => { const { mainModule: entry } = process; return entry.require('./actions.ts'); })()",
+        "(() => { let entry; entry = (process).mainModule; return entry[globalThis.key]('./actions.ts'); })()",
+        "((entry) => entry[globalThis.key]('./actions.ts'))((process).mainModule)",
+        "(() => { const getter = (process).getBuiltinModule; return getter('module')[globalThis.key]('./actions.ts'); })()",
+        "(process).getBuiltinModule('module').Module.Module[globalThis.key]('./actions.ts')",
+        "(() => { const runtime = process[globalThis.key]; return runtime[globalThis.key]('./actions.ts'); })()",
+        "process[(() => { throw new Error('must not execute'); })()][globalThis.key]('./actions.ts')",
+    ] {
+        if lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        ) != Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport)
+        {
+            missed.push(expression);
+        }
+    }
+    assert!(missed.is_empty(), "missed process capabilities: {missed:?}");
+    for expression in [
+        "(process).env[globalThis.key]",
+        "(globalThis.process).env.PATH",
+        "(global.process).version",
+        "((process) => process.mainModule['require'](1))({ mainModule: { require: (value: number) => value } })",
+        "((process) => process.mainModule.require(1))({ mainModule: { require: (value: number) => value } })",
+        "((process) => process.getBuiltinModule('module').require(1))({ getBuiltinModule: () => ({ require: (value: number) => value }) })",
+        "((global) => global.process.mainModule.require(1))({ process: { mainModule: { require: (value: number) => value } } })",
+        "((globalThis) => globalThis.process[globalThis.key])({ key: 'value', process: { value: 1 } })",
+    ] {
+        lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        )
+        .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+    }
+}
+
+#[test]
 fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
@@ -2830,17 +2890,6 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
         "(() => { const { createRequire: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts').first === first; })()",
         "(() => { const { ['createRequire']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts'); })()",
         "process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('node:path')",
-        "global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
-        "globalThis.global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
-        "globalThis['global']['process'].getBuiltinModule('node:module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
-        "global.globalThis.global.globalThis.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
-        "(globalThis.global).global['globalThis'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
-        "(() => { const runtime = global.process; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
-        "(() => { const root = globalThis.global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
-        "(() => { const root = global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
-        "(() => { const root = (globalThis.global.globalThis); return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
-        "(() => { const { process: runtime } = global.globalThis; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
-        "globalThis.global['glob' + 'al'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
         "process.getBuiltinModule('node:module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
         "process.getBuiltinModule('node:module').Module[`createRequire`](import.meta.url)('./actions.ts')",
         "process.getBuiltinModule('module')['Module'][`create${'Require'}`](import.meta.url)('./actions.ts')",
@@ -2917,6 +2966,44 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
     );
     let direct_eval = source.replace("HANDLER", "eval(\"require('./action')\")");
     assert!(lower_many_server_functions_for_file(&direct_eval, Syntax::Ts, "action.ts").is_err());
+}
+
+#[test]
+fn shared_dynamic_providers_guard_global_object_loader_capabilities() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut missed = Vec::new();
+    for expression in [
+        "global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "globalThis.global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "globalThis['global']['process'].getBuiltinModule('node:module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "global.globalThis.global.globalThis.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(globalThis.global).global['globalThis'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(() => { const runtime = global.process; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = globalThis.global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = (globalThis.global.globalThis); return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const { process: runtime } = global.globalThis; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "globalThis.global['glob' + 'al'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+    ] {
+        let result = lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        );
+        if result != Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport) {
+            missed.push(expression);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "missed global runtime loaders: {missed:?}"
+    );
 }
 
 #[test]

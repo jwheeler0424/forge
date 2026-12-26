@@ -150,9 +150,27 @@ compares upstream and Forge selector evaluation order, middleware identity, and
 calls across SSR, browser, and provider projections. It also checks SSR and
 browser RPC, including an action named `options`. A global-loader case matches
 upstream SSR and provider identity, not arbitrary opaque loader behavior.
-Shared dynamic providers conservatively reject additional unproven static runtime
-imports, dynamic imports, `require`, and `createRequire` with
-`SharedDynamicMiddlewareRuntimeImport` until the module graph can be proved safe.
+
+The shared dynamic graph can also include a proven named imported middleware
+leaf. The browser uses a target-resolved projection; SSR and the canonical
+provider retain the original server-resolved import, and other action providers
+forward to the canonical provider. The React multi-action fixture verifies two
+actions with a browser-mapped leaf, target-specific behavior, shared middleware
+identity and call order in SSR and hydrated browser RPC, and no private server
+code in browser assets. The [Rust tests](./tests/analysis.rs) check provider
+forwarding and import/declaration order. A dev test verifies that editing the
+server leaf triggers an update and changes both action results; source-map
+accuracy for this case is not tested.
+
+This does not support arbitrary opaque graphs or re-entry into the action
+module. Mapped-target tests reject direct, transitive, and dynamic re-entry,
+as well as tested side effects, imported selectors, and unproven loader paths.
+Apart from the proven middleware leaf and supported Start import, shared dynamic
+providers reject unproven static runtime imports, dynamic imports, `require`,
+`createRequire`, and other unproven loader capabilities, including tested
+aliases and constructor-based paths. `SharedDynamicMiddlewareRuntimeImport`
+reports applicable runtime import failures; other unsupported shapes can report
+different diagnostics.
 Explicit `import type` is allowed, as are inline type-only specifiers alongside
 the supported existing Start runtime import. Standalone inline-type imports
 remain rejected when their evaluation or side effects are unproven.

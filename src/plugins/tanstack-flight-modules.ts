@@ -533,7 +533,8 @@ function lowerInlineFlightAction(
         ].includes(callee.type)
       )
         callee = callee.expression;
-      if (callee?.type === "Identifier" && callee.name === "eval") directEvals.push(path);
+      if (callee?.type === "Identifier" && callee.name === "eval" && !path.scope.getBinding("eval"))
+        directEvals.push(path);
     },
   });
   traverse(ast, {
@@ -612,6 +613,10 @@ function lowerInlineFlightAction(
       });
       const { start, end } = action.node;
       const count = captures.size;
+      if (
+        directEvals.some((call) => call.scope.getBinding(actionName.name!) === declarationBinding)
+      )
+        return reject(`${count ? "captured " : "inline "}action is exposed to direct eval`);
       const target = literal(targetId(`inline:${ownerName}:${actionName.name}`));
       const unwrap = (node: SyntaxNode | null | undefined): SyntaxNode | null | undefined => {
         while (
@@ -831,7 +836,9 @@ function lowerInlineFlightAction(
               : undefined;
           const selectedName = selected && propertyName(selected);
           const property =
-            selectedName && objectProperty(binding.path, binding.path.node.init, selectedName);
+            selectedName === undefined
+              ? undefined
+              : objectProperty(binding.path, binding.path.node.init, selectedName);
           let imported = property
             ? statefulCallee(property.path, property.value, new Set(seen))
             : pattern?.type === "ObjectPattern"
@@ -899,10 +906,19 @@ function lowerInlineFlightAction(
         let expression = reference;
         while (expression.parentPath && unwrap(expression.parentPath.node) === reference.node)
           expression = expression.parentPath;
-        const declarator = expression.parentPath;
+        let stored = expression;
+        while (
+          stored.parentPath &&
+          (unwrap(stored.parentPath.node) === stored.node ||
+            ["ObjectProperty", "ObjectExpression", "ArrayExpression", "SpreadElement"].includes(
+              stored.parentPath.node.type,
+            ))
+        )
+          stored = stored.parentPath;
+        const declarator = stored.parentPath;
         if (
           declarator?.node.type === "VariableDeclarator" &&
-          declarator.node.init === expression.node &&
+          declarator.node.init === stored.node &&
           declarator.node.id?.type === "Identifier" &&
           declarator.node.id.name
         ) {
@@ -911,17 +927,27 @@ function lowerInlineFlightAction(
             references.push(
               ...alias.referencePaths.map((reference) => ({
                 reference,
-                safe: safe && alias.constant && alias.kind === "const",
+                safe: safe && stored === expression && alias.constant && alias.kind === "const",
               })),
             );
+          if (
+            alias &&
+            directEvals.some((call) => call.scope.getBinding(declarator.node.id!.name!) === alias)
+          )
+            reject("inline action alias is exposed to direct eval");
         }
         if (
           declarator?.node.type === "AssignmentExpression" &&
-          declarator.node.right === expression.node &&
+          declarator.node.right === stored.node &&
           declarator.node.left?.type === "Identifier" &&
           declarator.node.left.name
         ) {
           const alias = declarator.scope.getBinding(declarator.node.left.name);
+          if (
+            alias &&
+            directEvals.some((call) => call.scope.getBinding(declarator.node.left!.name!) === alias)
+          )
+            reject("inline action alias is exposed to direct eval");
           if (alias)
             references.push(
               ...alias.referencePaths.map((reference) => ({ reference, safe: false })),
@@ -983,6 +1009,16 @@ function lowerInlineFlightAction(
             argumentPath = binding.path;
             argument = unwrap(binding.path.node.init);
           }
+          if (
+            argument &&
+            ["MemberExpression", "OptionalMemberExpression"].includes(argument.type) &&
+            propertyName(argument) &&
+            argument.object?.type === "Identifier" &&
+            argument.object.name &&
+            argumentPath.scope.getBinding(argument.object.name)?.path.node.type ===
+              "ImportNamespaceSpecifier"
+          )
+            return;
           reject(
             "stateful inline action identity is ambiguous; pass an unmodified action directly",
           );
@@ -990,11 +1026,6 @@ function lowerInlineFlightAction(
       });
       if (count) {
         if (count > 32) return reject("too many captured arguments");
-        if (
-          directEvals.some((call) => call.scope.getBinding(actionName.name!) === declarationBinding)
-        ) {
-          return reject("captured action is exposed to direct eval; remove eval or avoid captures");
-        }
         if (declarationBinding.referencePaths.some((reference) => reference.node.start < start)) {
           return reject("captured action is referenced before its declaration");
         }

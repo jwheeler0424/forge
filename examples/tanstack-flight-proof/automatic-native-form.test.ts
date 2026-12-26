@@ -44,6 +44,43 @@ async function runGeneratedFlightScript(source: string) {
 }
 
 test.each([
+  [
+    "alias mutation",
+    "let alias = submit; eval('alias = other'); return statefulFlightAction(alias);",
+  ],
+  ["hidden helper", "eval('statefulFlightAction(submit)'); return submit;"],
+])(
+  "production build rejects inline action direct eval with %s before execution",
+  async (_shape, statement) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-inline-eval-"));
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      await Bun.write(
+        join(root, "src/flight-provider.tsx"),
+        `import { renderServerComponent } from "@tanstack/react-start/rsc";
+      import { statefulFlightAction } from "forge-start:flight-functions";
+      throw new Error("provider executed during build");
+      function Provider() {
+        async function submit(previous) { "use server"; return previous; }
+        ${statement}
+      }
+      export const renderFlight = () => renderServerComponent(Provider());`,
+      );
+      await expect(
+        buildTanStackStart({ root, outdir: "dist", flight: config.tanstackStart.flight }),
+      ).rejects.toThrow(/eval/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
   [false, false, false, false, false],
   [true, false, false, false, false],
   [false, true, false, false, false],

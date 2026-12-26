@@ -1065,7 +1065,7 @@ test.each([
   ],
   [
     "eval with a shadowed object",
-    "const box = { optIn: stateful }; function unrelated(box) { eval('box.optIn = null'); } return { action: box.optIn(increment), ordinary: increment };",
+    "const box = { optIn: stateful }; function unrelated(box, increment) { eval('box.optIn = null'); } return { action: box.optIn(increment), ordinary: increment };",
   ],
 ])("inline stateful %s preregisters without evaluating the provider", async (_shape, statement) => {
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
@@ -1234,6 +1234,76 @@ test.each(["eval('increment');", "function read() { return eval('increment'); } 
   },
 );
 
+test.each([
+  ["action reassignment", "eval('increment = other'); return stateful(increment);", false],
+  [
+    "alias mutation",
+    "let alias = increment; eval('alias = other'); return stateful(alias);",
+    false,
+  ],
+  ["hidden helper", "eval('stateful(increment)'); return increment;", false],
+  [
+    "nested hidden helper",
+    "function invoke() { eval('stateful(increment)'); } return increment;",
+    false,
+  ],
+  [
+    "shadowed action with exposed alias",
+    "const alias = increment; function invoke(increment) { eval('stateful(alias)'); } return alias;",
+    false,
+  ],
+  [
+    "shadowed action with assigned alias",
+    "let alias; alias = increment; function invoke(increment) { eval('alias = other'); } return alias;",
+    false,
+  ],
+  [
+    "shadowed action with object alias",
+    "const box = { action: increment }; function invoke(increment) { eval('stateful(box.action)'); } return box;",
+    false,
+  ],
+  [
+    "shadowed action with array alias",
+    "const box = [increment]; function invoke(increment) { eval('stateful(box[0])'); } return box;",
+    false,
+  ],
+  ["captured hidden helper", "eval('stateful(increment)'); return increment;", true],
+])("inline actions reject direct eval with %s at build", (_shape, statement, captured) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider(value) {
+        async function increment(previous) { "use server"; return previous + ${captured ? "value" : "1"}; }
+        ${statement}
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/eval/i);
+});
+
+test("scope analysis ignores a shadowed eval binding", () => {
+  const parser = loadFlightParser(root);
+  const nonStrictParser = Object.assign(
+    (code: string, options: Parameters<typeof parser>[1]) =>
+      parser(code, { ...options, strictMode: false }),
+    { loadScope: parser.loadScope },
+  );
+  const lowered = lowerFlightServerFile(
+    "provider.js",
+    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    function Provider() {
+      async function increment(previous) { "use server"; return previous + 1; }
+      function invoke(eval) { eval('increment = null'); }
+      return stateful(increment);
+    }`,
+    nonStrictParser,
+    () => "0123456789abcdef01234567",
+  );
+  expect(lowered?.contents).toContain("stateful(__forgeInlineFlightAction)");
+});
+
 test("captured inline actions in indirect stateful arguments fail at build", () => {
   expect(() =>
     lowerFlightServerFile(
@@ -1264,6 +1334,55 @@ test("inline providers can opt into an unrelated module-level action", () => {
   );
   expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
 });
+
+test.each([false, true])(
+  "inline providers preserve unrelated namespace actions (captured: %s)",
+  async (captured) => {
+    const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+      "rsc",
+      "forge-start:flight-functions",
+    );
+    const lowered = lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    import * as actions from "./actions";
+    function Provider(value) {
+      async function increment(previous) { "use server"; return previous + ${captured ? "value" : "1"}; }
+      return { ordinary: increment, other: stateful(actions.other) };
+    }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    );
+    expect(lowered?.contents).toContain("stateful(actions.other)");
+    expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
+    const provider = lowered!.contents
+      .replace(
+        'import { statefulFlightAction as stateful } from "forge-start:flight-functions";',
+        "const stateful = statefulFlightAction;",
+      )
+      .replace('import * as actions from "./actions";', "")
+      .replace(
+        /import \{ registerFlightFileFunction as __forgeRegisterFlightFile(?:, bindFlightFileFunction as __forgeBindFlightAction)? \} from "forge-start:flight-functions";/,
+        "const __forgeRegisterFlightFile = registerFlightFileFunction, __forgeBindFlightAction = bindFlightFileFunction;",
+      );
+    const result = await run(
+      `${generated}
+    const other = async value => value + 2;
+    registerFlightServerFunction("other", other);
+    const registeredOther = statefulFlightAction(other);
+    {
+    const actions = { other };
+    ${provider}
+    sealFlightServerFunctions();
+    const result = Provider(1);
+    console.log(JSON.stringify({ same: result.other === registeredOther,
+      other: await result.other(1), ordinary: await result.ordinary(1) }));
+    }`,
+      true,
+    );
+    expect(result).toEqual({ same: true, other: 3, ordinary: 2 });
+  },
+);
 
 test("inline providers preserve indirect calls for unrelated module actions", () => {
   const lowered = lowerFlightServerFile(

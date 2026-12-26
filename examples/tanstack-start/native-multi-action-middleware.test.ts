@@ -177,14 +177,20 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
       rustCompiler,
       serverFunctionModules: ["src/actions.ts"],
     });
+    let clientScripts = 0;
     for await (const asset of new Bun.Glob("**/*").scan({
       cwd: join(root, "dist/public"),
       onlyFiles: true,
     })) {
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toMatch(
-        /private-(middleware|client-server|first|second)/,
-      );
+      expect(asset).not.toMatch(/\.map$/i);
+      const contents = await Bun.file(join(root, "dist/public", asset)).text();
+      expect(contents).not.toMatch(/private-(middleware|client-server|first|second)/);
+      if (asset.endsWith(".js")) {
+        clientScripts++;
+        expect(contents).not.toMatch(/sourceMappingURL\s*=|data:application\/json/i);
+      }
     }
+    expect(clientScripts).toBeGreaterThan(0);
     const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
@@ -256,13 +262,19 @@ test("dev rebuilds shared imported middleware when the server leaf changes", asy
         [join(root, "src/routes/index.tsx")]:
           'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });',
         [join(root, "src/actions.ts")]:
-          'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { guard } from "./guard"; const choice = globalThis.__forgeSharedDevChoice; const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value);',
-        [join(root, "src/guard.ts")]: guard("before"),
+          'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { guard } from "./guard"; const choice = globalThis.__forgeSharedDevChoice; const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-dev-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-dev-second");',
+        [join(root, "src/guard.ts")]: guard("private-dev-before"),
       }).map(([file, source]) => Bun.write(file, source)),
     );
     child = Bun.spawn(
       [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
-      { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "inherit" },
+      {
+        cwd: root,
+        env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "inherit",
+      },
     );
     const deadline = AbortSignal.timeout(90_000);
     deadline.addEventListener("abort", () => child?.kill(), { once: true });
@@ -279,7 +291,47 @@ test("dev rebuilds shared imported middleware when the server leaf changes", asy
     } finally {
       reader.releaseLock();
     }
-    expect(await (await fetch(url)).text()).toContain("before|before");
+    let previousPublicDir: string | undefined;
+    const checkClientArtifacts = async (html: string) => {
+      const clientUrl = html.match(/src="(\/_forge\/start\/client-[\w-]+\.js)"/)?.[1];
+      expect(clientUrl).toBeDefined();
+      const files = await Array.fromAsync(
+        new Bun.Glob("forge-start-dev-*/generation-*/public/**/*").scan({
+          cwd: root,
+          onlyFiles: true,
+        }),
+      );
+      const entry = files.find((file) => {
+        const path = file.replaceAll("\\", "/");
+        return (
+          path.endsWith(`/public${clientUrl}`) &&
+          path.slice(0, -clientUrl!.length) !== previousPublicDir
+        );
+      });
+      expect(entry).toBeDefined();
+      const publicDir = entry!.replaceAll("\\", "/").slice(0, -clientUrl!.length);
+      previousPublicDir = publicDir;
+      const assets = files.filter((file) => file.replaceAll("\\", "/").startsWith(`${publicDir}/`));
+      expect(assets.some((file) => file.endsWith(".js"))).toBe(true);
+      for (const asset of assets) {
+        expect(asset).not.toMatch(/\.map$/i);
+        if (!asset.endsWith(".js")) continue;
+        const path = asset.replaceAll("\\", "/").slice(publicDir.length);
+        const contents = await Bun.file(join(root, asset)).text();
+        expect(contents).not.toMatch(/private-dev-(before|after|first|second)/);
+        expect(contents).not.toMatch(/sourceMappingURL\s*=|data:application\/json/i);
+        const response = await fetch(new URL(path, url));
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe(contents);
+        const mapResponse = await fetch(new URL(`${path}.map`, url));
+        expect(await mapResponse.text()).not.toMatch(/private-dev-(before|after|first|second)/);
+      }
+    };
+    const initialHtml = await (await fetch(url)).text();
+    expect(initialHtml).toContain(
+      "private-dev-before:private-dev-first|private-dev-before:private-dev-second",
+    );
+    await checkClientArtifacts(initialHtml);
     const endpoint = new URL("/_hmr", url);
     endpoint.protocol = "ws:";
     socket = new WebSocket(endpoint);
@@ -294,9 +346,13 @@ test("dev rebuilds shared imported middleware when the server leaf changes", asy
       });
       deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
     });
-    await Bun.write(join(root, "src/guard.ts"), guard("after"));
+    await Bun.write(join(root, "src/guard.ts"), guard("private-dev-after"));
     expect(JSON.parse((await update).data).type).toBe("update");
-    expect(await (await fetch(url)).text()).toContain("after|after");
+    const rebuiltHtml = await (await fetch(url)).text();
+    expect(rebuiltHtml).toContain(
+      "private-dev-after:private-dev-first|private-dev-after:private-dev-second",
+    );
+    await checkClientArtifacts(rebuiltHtml);
   } finally {
     socket?.close();
     if (child) {
