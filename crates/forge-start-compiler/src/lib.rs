@@ -1277,6 +1277,7 @@ fn is_shadowed_runtime_root(expression: &Expression<'_>, scoping: &Scoping) -> b
         Expression::ComputedMemberExpression(member) => {
             is_shadowed_runtime_root(&member.object, scoping)
         }
+        Expression::CallExpression(call) => is_shadowed_runtime_root(&call.callee, scoping),
         _ => false,
     }
 }

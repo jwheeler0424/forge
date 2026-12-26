@@ -1287,7 +1287,7 @@ test("scope analysis ignores a shadowed eval binding", () => {
   const parser = loadFlightParser(root);
   const nonStrictParser = Object.assign(
     (code: string, options: Parameters<typeof parser>[1]) =>
-      parser(code, { ...options, strictMode: false }),
+      parser(code, Object.assign({}, options, { strictMode: false })),
     { loadScope: parser.loadScope },
   );
   const lowered = lowerFlightServerFile(
