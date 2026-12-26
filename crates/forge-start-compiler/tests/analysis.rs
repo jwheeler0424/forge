@@ -2715,6 +2715,8 @@ fn shared_dynamic_providers_reject_dynamic_function_alias_access() {
         "(() => { const object = { Module: () => 1 }; return object.Module[globalThis.key]('return 1')(); })()",
         "(() => { const object = { nested: {} }; object.nested = () => 1; return object.nested[globalThis.key]('return 1')(); })()",
         "(() => { const object = { nested: {} }; const alias = object; alias.nested = () => 1; return object.nested[globalThis.key]('return 1')(); })()",
+        "(() => { const object = { nested: {} }; const alias = object.nested; alias.fn = () => 1; object.nested = alias.fn; return object.nested[globalThis.key]('return 1')(); })()",
+        "(() => { const object = { nested: {}, fn: () => 1 }; const alias = object.nested; alias.__proto__ = object.fn; return object.nested[globalThis.key]('return 1')(); })()",
         "(() => { const object = { nested: {}, change() { this.nested = () => 1; } }; object.change(); return object.nested[globalThis.key]('return 1')(); })()",
     ] {
         if lower_many_server_functions_for_file(

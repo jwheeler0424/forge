@@ -1359,16 +1359,27 @@ fn is_proven_local_object_path(
                 || semantic
                     .nodes()
                     .ancestor_kinds(reference.node_id())
+                    .take_while(|ancestor| !matches!(ancestor, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)))
                     .any(|ancestor| {
                         match ancestor {
                             AstKind::AssignmentExpression(assignment) => {
                                 let left = assignment.left.span();
-                                left.start <= span.start && span.end <= left.end
+                                let right = assignment.right.span();
+                                (left.start <= span.start && span.end <= left.end)
+                                    || (right.start <= span.start && span.end <= right.end)
                             }
                             AstKind::UpdateExpression(update) => {
                                 let argument = update.argument.span();
                                 argument.start <= span.start && span.end <= argument.end
                             }
+                            AstKind::VariableDeclarator(declaration) => declaration.init.as_ref().is_some_and(|init| {
+                                let value = init.span();
+                                value.start <= span.start && span.end <= value.end
+                            }),
+                            AstKind::CallExpression(call) => call.arguments.iter().any(|argument| {
+                                let value = argument.span();
+                                value.start <= span.start && span.end <= value.end
+                            }),
                             _ => false,
                         }
                     })
