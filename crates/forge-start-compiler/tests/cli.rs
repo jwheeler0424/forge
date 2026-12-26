@@ -29,6 +29,92 @@ fn run(args: &[&str], source: &[u8]) -> Output {
 }
 
 #[test]
+fn lower_many_imported_middleware_uses_many_frame() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as external } from './layers';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, external] : [client]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let output = run(
+        &[
+            "lower-many-imported-v1",
+            "ts",
+            "src/actions.ts",
+            "forge-start:middleware:guard",
+        ],
+        source.as_bytes(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        forge_start_compiler::Framework::React,
+    )
+    .unwrap();
+    let mut expected = format!(
+        "FORGE_START_LOWER_MANY 1\n{} {} {}\n{}{}",
+        lowered.browser.len(),
+        lowered.ssr.len(),
+        lowered.providers.len(),
+        lowered.browser,
+        lowered.ssr
+    );
+    for provider in lowered.providers {
+        write!(
+            expected,
+            "{} {} {} {}\n{}{}{}{}",
+            provider.binding.len(),
+            provider.id.len(),
+            provider.provider.export_name.len(),
+            provider.provider.code.len(),
+            provider.binding,
+            provider.id,
+            provider.provider.export_name,
+            provider.provider.code
+        )
+        .unwrap();
+    }
+    assert_eq!(output.stdout, expected.as_bytes());
+    for args in [
+        vec!["lower-many-imported-v1", "ts", "src/actions.ts"],
+        vec![
+            "lower-many-imported-v1",
+            "ts",
+            "src/actions.ts",
+            "projection",
+            "extra",
+        ],
+    ] {
+        let output = run(&args, source.as_bytes());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+    let invalid = source.replace("[client, external]", "[external, external]");
+    let output = run(
+        &[
+            "lower-many-imported-v1",
+            "ts",
+            "src/actions.ts",
+            "projection",
+        ],
+        invalid.as_bytes(),
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn lowering_graph_unrelated_import_does_not_report_shared_dynamic_middleware() {
     let entry = "src/action.ts";
     let source = "import './unrelated'; import { createServerFn } from '@tanstack/react-start'; export const action = createServerFn().handler(notInline);";

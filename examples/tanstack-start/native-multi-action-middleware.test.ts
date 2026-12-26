@@ -33,10 +33,10 @@ test.each(["direct", "transitive", "dynamic"])(
       await Bun.write(
         join(root, "src/guard.ts"),
         `import { createMiddleware } from "@tanstack/react-start";
-       ${kind === "direct" ? 'import "./actions";' : kind === "transitive" ? 'import "./bridge";' : ""}
+      ${kind === "direct" ? 'import { first } from "./actions";' : kind === "transitive" ? 'import "./bridge";' : ""}
        export const guard = createMiddleware({ type: "function" })
          .client(({ next }) => next({ sendContext: { trace: "ssr:" } }))
-         .server(({ context, next }) => { ${kind === "dynamic" ? 'void import("./actions");' : ""} return next({ context: { trace: context.trace + "private-guard:" } }); });`,
+         .server(({ context, next }) => { ${kind === "direct" ? "void first;" : kind === "dynamic" ? 'void import("./actions");' : ""} return next({ context: { trace: context.trace + "private-guard:" } }); });`,
       );
       await Bun.write(join(root, "src/bridge.ts"), 'export { first } from "./actions";');
       await Bun.write(

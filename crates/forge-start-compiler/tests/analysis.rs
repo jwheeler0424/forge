@@ -1063,6 +1063,195 @@ fn exported_middleware_projection_rejects_opaque_and_cyclic_modules() {
 }
 
 #[test]
+fn shared_dynamic_imported_middleware_uses_projected_browser_and_shared_providers() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as external } from './layers';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, external] : [client]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(!lowered.browser.contains("'./layers'"));
+    assert!(!lowered.browser.contains("private-"));
+    assert!(lowered.ssr.contains("'./layers'"));
+    assert!(!lowered.ssr.contains("forge-start:middleware:guard"));
+    assert_eq!(lowered.providers.len(), 2);
+    assert_eq!(lowered.providers[0].binding, "first");
+    assert_eq!(lowered.providers[1].binding, "second");
+    assert!(lowered.providers[0].provider.code.contains("'./layers'"));
+    assert!(
+        !lowered.providers[0]
+            .provider
+            .code
+            .contains("forge-start:middleware:guard")
+    );
+    assert!(
+        lowered.providers[1]
+            .provider
+            .code
+            .contains(&format!("forge-start:provider:{}", lowered.providers[0].id))
+    );
+    assert_ne!(lowered.providers[0].id, lowered.providers[1].id);
+}
+
+#[test]
+fn shared_dynamic_imported_middleware_preserves_import_and_declaration_order() {
+    let source = r"
+        import { guard as external } from './layers';
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [external, client] : [client]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    for (code, import) in [
+        (&lowered.browser, "forge-start:middleware:guard"),
+        (&lowered.ssr, "'./layers'"),
+        (&lowered.providers[0].provider.code, "'./layers'"),
+    ] {
+        assert!(
+            code.find(import).unwrap() < code.find("@tanstack/react-start").unwrap(),
+            "{code}"
+        );
+        assert!(
+            code.find("const client").unwrap() < code.find("const choice").unwrap(),
+            "{code}"
+        );
+        assert!(
+            code.find("const choice").unwrap() < code.find("const group").unwrap(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn shared_dynamic_imported_middleware_preserves_target_specific_behavior() {
+    let template = r"
+        import { createMiddleware as middleware, createServerFn } from 'START_MODULE';
+        import { guard as external } from './layers';
+        const client = middleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-marker' } }));
+        const server = middleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const choice = globalThis.choice;
+        const group = middleware({ type: 'function' }).middleware(choice ? [external, client, server] : [client, server]);
+        export const first = createServerFn().middleware([group]).validator((value) => 'private-validator:' + value).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+        export const third = createServerFn().middleware([group]).handler(() => 'private-third');
+    ";
+    for (framework, start_module) in [
+        (Framework::React, "@tanstack/react-start"),
+        (Framework::Vue, "@tanstack/vue-start"),
+        (Framework::Solid, "@tanstack/solid-start"),
+    ] {
+        let source = template.replace("START_MODULE", start_module);
+        let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+            &source,
+            Syntax::Ts,
+            "src/actions.ts",
+            "forge-start:middleware:guard",
+            framework,
+        )
+        .unwrap();
+        assert!(lowered.browser.contains("client-marker"));
+        assert!(!lowered.browser.contains("private-"));
+        assert!(lowered.ssr.contains("private-middleware"));
+        assert!(lowered.ssr.contains("private-validator"));
+        assert!(!lowered.ssr.contains("private-first"));
+        assert_eq!(lowered.browser.matches("globalThis.choice").count(), 1);
+        assert_eq!(lowered.ssr.matches("globalThis.choice").count(), 1);
+        let canonical = &lowered.providers[0];
+        assert_eq!(canonical.id, "c3JjL2FjdGlvbnMudHMAZmlyc3Q");
+        assert_eq!(
+            canonical.provider.code.matches("globalThis.choice").count(),
+            1
+        );
+        for provider in lowered.providers.iter().skip(1) {
+            assert_eq!(
+                provider.provider.code,
+                format!(
+                    "export {{ {} }} from \"forge-start:provider:{}\";\n",
+                    provider.provider.export_name, canonical.id,
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_dynamic_imported_middleware_rejects_unbounded_uses() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as external } from './layers';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, external] : [client]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    for invalid in [
+        source.replace(
+            "const choice = globalThis.choice;",
+            "const choice = external;",
+        ),
+        source.replace("[client, external]", "[client, external, external]"),
+        source.replace("'private-first'", "external"),
+        source.replace(
+            "const choice = globalThis.choice;",
+            "external = client; const choice = globalThis.choice;",
+        ),
+        source.replace(
+            "const choice = globalThis.choice;",
+            "import { other } from './other'; const choice = globalThis.choice;",
+        ),
+        source.replace("'private-first'", "import('./private')"),
+        source.replace("'private-first'", "require('./private')"),
+        source.replace("'private-first'", "globalThis['require']('./private')"),
+        source.replace(
+            "const choice = globalThis.choice;",
+            "const choice = unknownSelector();",
+        ),
+        source.replace("const client =", "const stolen = external; const client ="),
+        source.replace("next())", "next({ context: external }))"),
+        source.replace("'./layers'", "'./layers?unsafe'"),
+        source
+            .replace("[client, external]", "[client, external, external]")
+            .replace("const choice = globalThis.choice;", "const choice = true;"),
+        source.replace("guard as external", "guard as \\u0065xternal"),
+    ] {
+        assert!(
+            forge_start_compiler::lower_many_imported_middleware_actions(
+                &invalid,
+                Syntax::Ts,
+                "src/actions.ts",
+                "forge-start:middleware:guard",
+                Framework::React,
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn imported_middleware_action_uses_projected_caller_and_original_provider() {
     let source = r"
         import { createServerFn } from '@tanstack/react-start';

@@ -509,6 +509,194 @@ fn valid_middleware_import(import: &ImportDeclaration<'_>) -> bool {
         && !specifier.chars().any(char::is_control)
 }
 
+/// Lowers shared dynamic middleware with one caller-verified imported leaf.
+///
+/// The caller must supply the browser projection and separately prove any host graph
+/// re-entry properties. This function validates only the entry module.
+///
+/// # Errors
+///
+/// Rejects invalid syntax and modules outside the bounded shared middleware subset.
+pub fn lower_many_imported_middleware_actions(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    projected_import: &str,
+    framework: Framework,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    if filename.contains('\0') || projected_import.is_empty() {
+        return Err(UnsupportedModule);
+    }
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let scoping = semantic.scoping();
+    if program.hashbang.is_some()
+        || !program.directives.is_empty()
+        || scoping.root_scope_flags().contains_direct_eval()
+        || has_unproven_runtime_module_load(&semantic)
+    {
+        return Err(UnsupportedModule);
+    }
+    let mut start = None;
+    let mut external = None;
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement {
+            if import.import_kind.is_type() && import.with_clause.is_none() {
+                continue;
+            }
+            if valid_start_import(import, true, framework.start_module()) {
+                if start.replace(&**import).is_some() {
+                    return Err(UnsupportedModule);
+                }
+            } else if external.replace(&**import).is_some() {
+                return Err(UnsupportedModule);
+            }
+        }
+    }
+    let start = start.ok_or(UnsupportedModule)?;
+    let external = external.ok_or(UnsupportedModule)?;
+    let (binding, named) = imported_middleware_binding(external).ok_or(UnsupportedModule)?;
+    let local = named.local.name.as_str();
+    let local_source =
+        source_slice(source, SourceSpan::from_oxc(named.local.span)).ok_or(UnsupportedModule)?;
+    if local_source != local || !local.is_ascii() || matches!(local, "eval" | "arguments") {
+        return Err(UnsupportedModule);
+    }
+    let references: Vec<_> = scoping.get_resolved_references(binding.symbol).collect();
+    if references.len() != 1 || references[0].is_write() || !references[0].is_value() {
+        return Err(UnsupportedModule);
+    }
+    let factory = scoping.symbol_name(middleware_import_symbol(start).ok_or(UnsupportedModule)?);
+    let dummy = format!(
+        "const {local} = {factory}({{ type: 'function' }}).client(({{ next }}) => next());"
+    );
+    let start_span = SourceSpan::from_oxc(start.span);
+    let import_span = SourceSpan::from_oxc(external.span);
+    let original_import = source_slice(source, import_span).ok_or(UnsupportedModule)?;
+    let mut transformed = source.to_owned();
+    transformed.replace_range(import_span.start as usize..import_span.end as usize, "");
+    let insertion = if import_span.start < start_span.start {
+        start_span.end as usize - (import_span.end - import_span.start) as usize
+    } else {
+        import_span.start as usize
+    };
+    transformed.insert_str(insertion, &format!("\n{dummy}\n"));
+    let mut lowered = lower_many_server_functions_for_file_for_framework(
+        &transformed,
+        syntax,
+        filename,
+        framework,
+    )?;
+    if lowered.providers.len() < 2 {
+        return Err(UnsupportedModule);
+    }
+    let canonical = &lowered.providers[0].id;
+    if lowered.providers.iter().skip(1).any(|provider| {
+        provider.provider.code
+            != format!(
+                "export {{ {} }} from \"forge-start:provider:{canonical}\";\n",
+                provider.provider.export_name
+            )
+    }) {
+        return Err(UnsupportedModule);
+    }
+    let projected = format!(
+        "import {{ {} as {local} }} from {};",
+        js_string(named.imported.name().as_str()),
+        js_string(projected_import)
+    );
+    let before_start = import_span.start < start_span.start;
+    lowered.browser = replace_synthetic_middleware(
+        &lowered.browser,
+        syntax,
+        local,
+        &projected,
+        before_start,
+        framework.start_module(),
+    )?;
+    lowered.ssr = replace_synthetic_middleware(
+        &lowered.ssr,
+        syntax,
+        local,
+        original_import,
+        before_start,
+        framework.start_module(),
+    )?;
+    lowered.providers[0].provider.code = replace_synthetic_middleware(
+        &lowered.providers[0].provider.code,
+        syntax,
+        local,
+        original_import,
+        before_start,
+        framework.start_module(),
+    )?;
+    for code in std::iter::once(&lowered.browser)
+        .chain(std::iter::once(&lowered.ssr))
+        .chain(
+            lowered
+                .providers
+                .iter()
+                .map(|provider| &provider.provider.code),
+        )
+    {
+        let allocator = Allocator::default();
+        let program =
+            parse_module(&allocator, code, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+        module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    }
+    Ok(lowered)
+}
+
+fn replace_synthetic_middleware(
+    source: &str,
+    syntax: Syntax,
+    local: &str,
+    replacement: &str,
+    before_start: bool,
+    start_module: &str,
+) -> Result<String, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let mut found = None;
+    let mut start = None;
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement
+            && import.source.value == start_module
+        {
+            start = Some(SourceSpan::from_oxc(import.span));
+        }
+        if let Statement::VariableDeclaration(declaration) = statement
+            && let [declarator] = declaration.declarations.as_slice()
+            && matches!(&declarator.id, BindingPattern::BindingIdentifier(binding) if binding.name == local)
+            && found
+                .replace(SourceSpan::from_oxc(declaration.span))
+                .is_some()
+        {
+            return Err(UnsupportedModule);
+        }
+    }
+    let span = found.ok_or(UnsupportedModule)?;
+    let mut output = source.to_owned();
+    if before_start {
+        let start = start.ok_or(UnsupportedModule)?;
+        if start.start >= span.start {
+            return Err(UnsupportedModule);
+        }
+        output.replace_range(span.start as usize..span.end as usize, "");
+        output.insert_str(start.start as usize, &format!("{replacement}\n"));
+    } else {
+        output.replace_range(span.start as usize..span.end as usize, replacement);
+    }
+    Ok(output)
+}
+
 /// Lowers a module with IDs derived from its logical filename and bindings.
 /// A single action uses base64url of the filename's UTF-8 bytes; multiple
 /// actions use base64url of filename, a zero byte, and binding name.

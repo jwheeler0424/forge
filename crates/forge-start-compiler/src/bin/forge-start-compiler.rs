@@ -9,15 +9,15 @@ use forge_start_compiler::{
     EnvironmentTarget, Framework, LoweringGraphModule, LoweringGraphResolution,
     MiddlewareGraphModule, MiddlewareGraphResolution, Syntax,
     analyze_server_functions_for_framework, lower_browser_caller_for_framework,
-    lower_imported_middleware_action, lower_many_server_functions_for_file_for_framework,
-    lower_route_handler_for_framework, lower_server_provider_for_framework,
-    lower_ssr_caller_for_framework, plan_middleware_graph, project_exported_middleware,
-    transform_environment_functions, validate_lowering_graph,
+    lower_imported_middleware_action, lower_many_imported_middleware_actions,
+    lower_many_server_functions_for_file_for_framework, lower_route_handler_for_framework,
+    lower_server_provider_for_framework, lower_ssr_caller_for_framework, plan_middleware_graph,
+    project_exported_middleware, transform_environment_functions, validate_lowering_graph,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const USAGE: &str = "usage: forge-start-compiler --help | --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | lower-imported-v1 <ts|tsx> <filename> <projected> | lower-graph-v1 <ts|tsx> | middleware-v1 <ts|tsx> <name> | graph-v1 <ts|tsx> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
+const USAGE: &str = "usage: forge-start-compiler --help | --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | lower-imported-v1 <ts|tsx> <filename> <projected> | lower-many-imported-v1 <ts|tsx> <filename> <projected> | lower-graph-v1 <ts|tsx> | middleware-v1 <ts|tsx> <name> | graph-v1 <ts|tsx> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
 const GRAPH_HELP: &str = "lower-graph-v1: experimental graph validation followed by ordinary entry lowering; target assignments are not used for emission and this is not graph-aware middleware support";
 
 fn main() -> ExitCode {
@@ -37,8 +37,15 @@ fn run() -> io::Result<ExitCode> {
     let syntax_arg;
     let syntax = match first {
         Some(
-            "lower-v1" | "lower-many-v1" | "lower-imported-v1" | "lower-graph-v1" | "middleware-v1"
-            | "graph-v1" | "route-v1" | "env-v1",
+            "lower-v1"
+            | "lower-many-v1"
+            | "lower-imported-v1"
+            | "lower-many-imported-v1"
+            | "lower-graph-v1"
+            | "middleware-v1"
+            | "graph-v1"
+            | "route-v1"
+            | "env-v1",
         ) => {
             syntax_arg = args.next();
             syntax_arg.as_deref().and_then(OsStr::to_str)
@@ -114,8 +121,11 @@ fn run() -> io::Result<ExitCode> {
         return write_many_lowering(source, syntax, &filename, framework);
     }
     if let Some((filename, projected)) = imported_arguments {
-        let result =
-            lower_imported_middleware_action(source, syntax, &filename, &projected, framework);
+        let result = if first == Some("lower-many-imported-v1") {
+            lower_many_imported_middleware_actions(source, syntax, &filename, &projected, framework)
+        } else {
+            lower_imported_middleware_action(source, syntax, &filename, &projected, framework)
+        };
         return write_many_result(result);
     }
     if let Some(name) = middleware_name {
@@ -154,7 +164,10 @@ fn projection_arguments(
     command: Option<&str>,
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<ProjectionArguments, ExitCode> {
-    if command == Some("lower-imported-v1") {
+    if matches!(
+        command,
+        Some("lower-imported-v1" | "lower-many-imported-v1")
+    ) {
         let (Some(filename), Some(projected)) = (args.next(), args.next()) else {
             return Err(fail(
                 2,
