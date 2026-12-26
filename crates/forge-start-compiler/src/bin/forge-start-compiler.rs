@@ -6,17 +6,19 @@ use std::{
 };
 
 use forge_start_compiler::{
-    EnvironmentTarget, Framework, MiddlewareGraphModule, MiddlewareGraphResolution, Syntax,
+    EnvironmentTarget, Framework, LoweringGraphModule, LoweringGraphResolution,
+    MiddlewareGraphModule, MiddlewareGraphResolution, Syntax,
     analyze_server_functions_for_framework, lower_browser_caller_for_framework,
     lower_imported_middleware_action, lower_many_server_functions_for_file_for_framework,
     lower_route_handler_for_framework, lower_server_provider_for_framework,
     lower_ssr_caller_for_framework, plan_middleware_graph, project_exported_middleware,
-    transform_environment_functions,
+    transform_environment_functions, validate_lowering_graph,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const USAGE: &str = "usage: forge-start-compiler --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
+const USAGE: &str = "usage: forge-start-compiler --help | --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | lower-imported-v1 <ts|tsx> <filename> <projected> | lower-graph-v1 <ts|tsx> | middleware-v1 <ts|tsx> <name> | graph-v1 <ts|tsx> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
+const GRAPH_HELP: &str = "lower-graph-v1: experimental graph validation followed by ordinary entry lowering; target assignments are not used for emission and this is not graph-aware middleware support";
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|_| fail(4, "could not write stdout"))
@@ -26,20 +28,17 @@ fn run() -> io::Result<ExitCode> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
     let first = first.as_deref().and_then(OsStr::to_str);
-    if first == Some("--abi") {
+    if matches!(first, Some("--help" | "--abi")) {
         if args.next().is_some() {
             return Ok(fail(2, USAGE));
         }
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(ABI_HEADER)?;
-        stdout.flush()?;
-        return Ok(ExitCode::SUCCESS);
+        return write_help_or_abi(first == Some("--abi"));
     }
     let syntax_arg;
     let syntax = match first {
         Some(
-            "lower-v1" | "lower-many-v1" | "lower-imported-v1" | "middleware-v1" | "graph-v1"
-            | "route-v1" | "env-v1",
+            "lower-v1" | "lower-many-v1" | "lower-imported-v1" | "lower-graph-v1" | "middleware-v1"
+            | "graph-v1" | "route-v1" | "env-v1",
         ) => {
             syntax_arg = args.next();
             syntax_arg.as_deref().and_then(OsStr::to_str)
@@ -96,6 +95,9 @@ fn run() -> io::Result<ExitCode> {
     };
     let source = input.as_str();
 
+    if first == Some("lower-graph-v1") {
+        return write_graph_lowering(source, syntax, framework);
+    }
     if first == Some("graph-v1") {
         return write_graph(source, framework);
     }
@@ -120,6 +122,17 @@ fn run() -> io::Result<ExitCode> {
         return write_middleware(source, syntax, &name, framework);
     }
     write_analysis(source, syntax, framework)
+}
+
+fn write_help_or_abi(abi: bool) -> io::Result<ExitCode> {
+    let mut stdout = io::stdout().lock();
+    if abi {
+        stdout.write_all(ABI_HEADER)?;
+    } else {
+        writeln!(stdout, "{USAGE}\n{GRAPH_HELP}")?;
+    }
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_framework(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Option<Framework> {
@@ -208,6 +221,96 @@ struct GraphInputModule<'input> {
 
 struct GraphFrame<'input> {
     remaining: &'input str,
+}
+
+struct LoweringGraphInputModule<'input> {
+    id: &'input str,
+    source: &'input str,
+    syntax: Syntax,
+    resolutions: Vec<LoweringGraphResolution<'input>>,
+}
+
+fn write_graph_lowering(input: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {
+    let Some(input) = input.strip_prefix("FORGE_START_LOWER_GRAPH_INPUT 1\n") else {
+        return Ok(fail(1, "invalid lowering graph frame"));
+    };
+    let Some((modules, entry)) = read_lowering_graph(input) else {
+        return Ok(fail(1, "invalid lowering graph frame"));
+    };
+    let borrowed: Vec<_> = modules
+        .iter()
+        .map(|module| LoweringGraphModule {
+            id: module.id,
+            source: module.source,
+            syntax: module.syntax,
+            resolutions: &module.resolutions,
+        })
+        .collect();
+    if let Err(error) = validate_lowering_graph(&borrowed, entry, framework) {
+        return Ok(fail(1, &format!("invalid lowering graph: {error}")));
+    }
+    let Some(root) = modules
+        .iter()
+        .find(|module| module.id == entry && module.syntax == syntax)
+    else {
+        return Ok(fail(1, "invalid lowering graph entry"));
+    };
+    let result =
+        lower_many_server_functions_for_file_for_framework(root.source, syntax, entry, framework);
+    if result.is_err() {
+        writeln!(
+            io::stderr().lock(),
+            "experimental graph validation succeeded; ordinary entry lowering failed for {entry} (target assignments are not used for emission; not graph-aware middleware support)"
+        )?;
+    }
+    write_many_result(result)
+}
+
+fn read_lowering_graph(input: &str) -> Option<(Vec<LoweringGraphInputModule<'_>>, &str)> {
+    let mut frame = GraphFrame { remaining: input };
+    let header = frame.lengths(2)?;
+    if header[0] == 0 || header[0] > 4096 || header[1] == 0 {
+        return None;
+    }
+    let entry = frame.field(header[1])?;
+    let mut modules = Vec::with_capacity(header[0]);
+    let mut edge_count = 0_usize;
+    for _ in 0..header[0] {
+        let lengths = frame.lengths(4)?;
+        if lengths[0] == 0 || lengths[1] > 4 * 1024 * 1024 {
+            return None;
+        }
+        let syntax = match lengths[2] {
+            0 => Syntax::Ts,
+            1 => Syntax::Tsx,
+            _ => return None,
+        };
+        edge_count = edge_count.checked_add(lengths[3])?;
+        if edge_count > 16384 {
+            return None;
+        }
+        let id = frame.field(lengths[0])?;
+        let source = frame.field(lengths[1])?;
+        let mut resolutions = Vec::with_capacity(lengths[3]);
+        for _ in 0..lengths[3] {
+            let lengths = frame.lengths(3)?;
+            if lengths.contains(&0) {
+                return None;
+            }
+            resolutions.push(LoweringGraphResolution {
+                specifier: frame.field(lengths[0])?,
+                browser: frame.field(lengths[1])?,
+                server: frame.field(lengths[2])?,
+            });
+        }
+        modules.push(LoweringGraphInputModule {
+            id,
+            source,
+            syntax,
+            resolutions,
+        });
+    }
+    frame.remaining.is_empty().then_some((modules, entry))
 }
 
 impl<'input> GraphFrame<'input> {
@@ -504,7 +607,9 @@ fn write_many_result(
 fn lowering_failure(error: &forge_start_compiler::ServerFunctionLoweringError) -> ExitCode {
     let code = match error {
         forge_start_compiler::ServerFunctionLoweringError::UnstableMiddlewarePredicate => 5,
-        forge_start_compiler::ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport => 6,
+        forge_start_compiler::ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport => {
+            6
+        }
         _ => 1,
     };
     fail(code, &error.to_string())

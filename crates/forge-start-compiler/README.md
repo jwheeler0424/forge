@@ -186,6 +186,14 @@ when a missing local candidate within the admitted app or package boundary is
 created. A successful graph change removes stale watches; unrelated siblings
 do not trigger rebuilds.
 
+`lower-graph-v1` is experimental graph validation followed by ordinary entry
+lowering. Browser and server target assignments are checked for graph validity,
+but are not used during emission. This command does not provide graph-aware
+middleware lowering; unsupported entry modules fail without output. The host
+remains responsible for filesystem and target ownership. Direct default-export
+identifiers must resolve to proven runtime bindings; unresolved globals are
+rejected even when they might exist at runtime.
+
 `graph-v1` retains its existing `FORGE_START_GRAPH_INPUT 1` and
 `FORGE_START_GRAPH 1` byte framing. The host resolves each dependency under
 browser conditions, rewrites every returned UTF-8 byte span to its aligned

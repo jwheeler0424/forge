@@ -44,15 +44,19 @@ async function runGeneratedFlightScript(source: string) {
 }
 
 test.each([
-  [false, false, false],
-  [true, false, false],
-  [false, true, false],
-  [true, true, false],
-  [false, true, true],
-  [true, true, true],
+  [false, false, false, false],
+  [true, false, false, false],
+  [false, true, false, false],
+  [true, true, false, false],
+  [false, true, true, false],
+  [true, true, true, false],
+  [false, false, true, true],
+  [true, false, true, true],
+  [false, true, true, true],
+  [true, true, true, true],
 ])(
-  "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s; prebound rejection: no retries within 500ms)",
-  async (mapped, transition, prebound) => {
+  "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s; prebound rejection: no retries within 500ms)",
+  async (mapped, transition, prebound, stateful) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-progressive-binary-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -102,9 +106,11 @@ test.each([
           join(root, "src/flight-provider.tsx"),
           `
         import { renderServerComponent } from "@tanstack/react-start/rsc";
+        ${stateful ? 'import { statefulFlightAction } from "forge-start:flight-functions";' : ""}
         import { increment } from "./native-form-action";
         import { Form } from "../counter";
-        export const renderFlight = () => renderServerComponent(<Form action={${prebound ? 'increment.bind(null, "fixed")' : "increment"}} />);`,
+        ${stateful ? "const statefulIncrement = statefulFlightAction(increment);" : ""}
+        export const renderFlight = () => renderServerComponent(<Form action={${prebound ? `${stateful ? "statefulIncrement" : "increment"}.bind(null, "fixed")` : "increment"}} />);`,
         ),
         Bun.write(
           join(root, "counter.tsx"),
@@ -112,11 +118,12 @@ test.each([
         import { useActionState, useEffect, useState } from "react";
         export function Form({ action }) {
           const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
-          const [state, submit] = useActionState(action, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
+          ${stateful && !transition ? 'const blob = new Blob(["blob"]), bytes = new Uint16Array([1, 257]);' : ""}
+          const [state, submit] = useActionState(action, ${transition ? "{ count: 0 }" : stateful ? "{ file, alias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes, count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
           ${prebound ? "globalThis.__progressiveBinaryState = state;" : ""}
-          const valid = (${transition} && state.count === 0) || (${prebound} && state.count > 1 ?
+          const valid = (${transition} && state.count === 0) || (${prebound && !stateful} && state.count > 1 ?
             state.file instanceof Blob && !(state.file instanceof File) && state.file.type === "text/plain" && state.file.name === undefined &&
             state.file.lastModified === undefined && state.alias === null && state.blob instanceof Blob && !(state.blob instanceof File) && state.blobAlias === null &&
             state.bytes instanceof Uint16Array && state.bytes === state.bytesAlias && state.bytes[1] === 257 :
@@ -183,8 +190,11 @@ test.each([
       if (prebound) expect(await page.locator("form").getAttribute("action")).toBe("/");
       if (prebound) expect(await page.locator("form").getAttribute("method")).toBe("POST");
       if (prebound) expect(await page.locator('input[name^="$ACTION_REF_"]').count()).toBe(1);
-      if (!transition) expect(await page.locator('input[name$=":forge-state-v1"]').count()).toBe(1);
-      for (const count of prebound ? [] : [1, 2]) {
+      if (!transition)
+        expect(
+          await page.locator(`input[name$=":forge-${prebound ? "args" : "state"}-v1"]`).count(),
+        ).toBe(1);
+      for (const count of prebound && !stateful ? [] : [1, 2]) {
         const response = page.waitForResponse((value) => value.request().method() === "POST");
         await page.getByRole("button", { name: "Increment" }).click();
         expect((await response).status()).toBe(200);
@@ -199,20 +209,21 @@ test.each([
       await page.getByRole("button", { name: "Increment" }).click();
       expect((await native).status()).toBe(200);
       await page.locator('button[data-hydrated="true"]').waitFor();
-      expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "1" : "3");
-      expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 1 : 3);
+      const nativeCount = prebound && !stateful ? 1 : 3;
+      expect(await page.locator("#binary-result").textContent()).toBe(String(nativeCount));
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(nativeCount);
       const enhanced = page.waitForResponse((value) => value.request().method() === "POST");
       await page.getByRole("button", { name: "Increment" }).click();
       expect((await enhanced).status()).toBe(200);
       await page.waitForFunction(
         (previous) => document.querySelector("#binary-result")?.textContent !== previous,
-        prebound ? "1" : "3",
+        String(nativeCount),
       );
-      expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 2 : 4);
-      expect(posts).toHaveLength(prebound ? 2 : 4);
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(nativeCount + 1);
+      expect(posts).toHaveLength(nativeCount + 1);
       expect(errors).toEqual([]);
-      expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "2" : "4");
-      if (prebound) {
+      expect(await page.locator("#binary-result").textContent()).toBe(String(nativeCount + 1));
+      if (prebound && !stateful) {
         expect(
           await page.evaluate(async () => {
             const state = Reflect.get(globalThis, "__progressiveBinaryState");
@@ -243,6 +254,22 @@ test.each([
             /^Error: Forge Flight Server Function request failed: 500\n    at http:\/\/127\.0\.0\.1:\d+\/_forge\/start\/forge-flight-client\.js:\d+:\d+$/,
           ),
         ]);
+      }
+      if (stateful) {
+        for (const count of [5, 6]) {
+          const nextEnhanced = page.waitForResponse((value) => value.request().method() === "POST");
+          await page.getByRole("button", { name: "Increment" }).click();
+          expect((await nextEnhanced).status()).toBe(200);
+          await page.waitForFunction(
+            (expected) => document.querySelector("#binary-result")?.textContent === expected,
+            String(count),
+          );
+          expect(await (await fetch(new URL("/calls", url))).json()).toBe(count);
+        }
+        expect(posts).toHaveLength(6);
+        expect(errors).toEqual([]);
+        expect(consoleErrors).toEqual([]);
+        expect(failedRequests).toEqual([]);
       }
       await context.close();
     } finally {

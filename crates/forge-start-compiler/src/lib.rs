@@ -22,6 +22,7 @@ use oxc_semantic::{Scoping, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 
 mod environment;
+mod lower_graph;
 mod route_handler;
 pub use environment::{
     EnvironmentTarget, EnvironmentTransformError, transform_environment_functions,
@@ -195,6 +196,8 @@ pub enum ServerFunctionLoweringError {
     Syntax(AnalysisError),
     /// The module is not entirely within the isolated lowering subset.
     UnsupportedModule,
+    /// The lowering graph contains an invalid or unsupported binding.
+    UnsupportedGraphBinding(String),
     /// A middleware predicate cannot safely be evaluated in multiple modules.
     UnstableMiddlewarePredicate,
     /// A shared dynamic provider has an unproven runtime import.
@@ -209,6 +212,9 @@ impl fmt::Display for ServerFunctionLoweringError {
             Self::Syntax(error) => error.fmt(formatter),
             Self::UnsupportedModule => {
                 formatter.write_str("Unsupported isolated server function module")
+            }
+            Self::UnsupportedGraphBinding(detail) => {
+                write!(formatter, "Unsupported lowering graph binding: {detail}")
             }
             Self::UnstableMiddlewarePredicate => formatter.write_str(
                 "Unstable middleware predicate would be evaluated more than once; use a predicate built from boolean constants or move the decision into middleware callbacks",
@@ -944,8 +950,10 @@ fn is_safe_create_require_object(expression: &Expression<'_>) -> bool {
             return false;
         };
         if name == "createRequire" {
-            if !matches!(property.value.get_inner_expression(),
-                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)) {
+            if !matches!(
+                property.value.get_inner_expression(),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            ) {
                 return false;
             }
             found = true;
@@ -964,16 +972,23 @@ fn has_unproven_create_require_pattern<'a>(
                 if let Some(init) = &declaration.init {
                     return declaration.id.span() != span || !is_safe_create_require_object(init);
                 }
-                return !ancestors.any(|parent| matches!(parent,
-                    AstKind::VariableDeclaration(declaration) if declaration.declare));
+                return !ancestors.any(|parent| {
+                    matches!(parent,
+                    AstKind::VariableDeclaration(declaration) if declaration.declare)
+                });
             }
             AstKind::FormalParameters(parameters) => {
-                if matches!(parameters.kind, oxc_ast::ast::FormalParameterKind::Signature) {
+                if matches!(
+                    parameters.kind,
+                    oxc_ast::ast::FormalParameterKind::Signature
+                ) {
                     return false;
                 }
-                let Some(index) = parameters.items.iter().position(|parameter| {
-                    parameter.pattern.span() == span
-                }) else {
+                let Some(index) = parameters
+                    .items
+                    .iter()
+                    .position(|parameter| parameter.pattern.span() == span)
+                else {
                     return true;
                 };
                 for parent in ancestors.by_ref() {
@@ -983,7 +998,8 @@ fn has_unproven_create_require_pattern<'a>(
                         AstKind::ArrowFunctionExpression(function) => function.span,
                         _ => continue,
                     };
-                    let parent = ancestors.find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)));
+                    let parent = ancestors
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)));
                     return !matches!(parent, Some(AstKind::CallExpression(call))
                         if call.callee.get_inner_expression().span() == function_span
                             && call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
@@ -1043,7 +1059,8 @@ fn has_computed_loader_pattern<'a>(
             }
             AstKind::AssignmentExpression(assignment) => {
                 let left = assignment.left.span();
-                return left.start <= span.start && span.end <= left.end
+                return left.start <= span.start
+                    && span.end <= left.end
                     && is_process_module_loader_context(&assignment.right, scoping);
             }
             AstKind::FormalParameters(parameters) => {
@@ -2177,6 +2194,138 @@ pub struct MiddlewareGraphResolution<'source> {
     pub specifier: &'source str,
     /// Canonical target identity, present in the input graph.
     pub target: &'source str,
+}
+
+/// A source module and its target-specific static import resolutions.
+pub struct LoweringGraphModule<'source> {
+    pub id: &'source str,
+    pub source: &'source str,
+    pub syntax: Syntax,
+    pub resolutions: &'source [LoweringGraphResolution<'source>],
+}
+
+/// Browser and server targets for one static import specifier.
+pub struct LoweringGraphResolution<'source> {
+    pub specifier: &'source str,
+    pub browser: &'source str,
+    pub server: &'source str,
+}
+
+/// Checks structure, static import coverage, and a bounded subset of bindings.
+///
+/// This does not establish filesystem or target ownership or authorize runtime imports.
+/// Only recognized framework imports are treated as host-provided bindings.
+///
+/// # Errors
+/// Rejects invalid syntax, untracked imports, inconsistent edges, and unreachable modules.
+pub fn validate_lowering_graph(
+    modules: &[LoweringGraphModule<'_>],
+    entry: &str,
+    framework: Framework,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    if modules.is_empty() || modules.len() > 4096 || entry.is_empty() {
+        return Err(UnsupportedModule);
+    }
+    let mut indexed = HashMap::new();
+    let mut bytes = entry.len();
+    let mut edges = 0_usize;
+    for module in modules {
+        bytes = bytes
+            .checked_add(module.id.len())
+            .and_then(|size| size.checked_add(module.source.len()))
+            .ok_or(UnsupportedModule)?;
+        edges = edges
+            .checked_add(module.resolutions.len())
+            .ok_or(UnsupportedModule)?;
+        for edge in module.resolutions {
+            bytes = bytes
+                .checked_add(edge.specifier.len())
+                .and_then(|size| size.checked_add(edge.browser.len()))
+                .and_then(|size| size.checked_add(edge.server.len()))
+                .ok_or(UnsupportedModule)?;
+        }
+        if bytes > 4 * 1024 * 1024
+            || edges > 16384
+            || module.id.is_empty()
+            || module.id.contains('\0')
+            || indexed.insert(module.id, module).is_some()
+        {
+            return Err(UnsupportedModule);
+        }
+    }
+    for module in modules {
+        let allocator = Allocator::default();
+        let program = parse_module(&allocator, module.source, module.syntax)
+            .map_err(ServerFunctionLoweringError::Syntax)?;
+        let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+        if has_unproven_runtime_module_load(&semantic) {
+            return Err(UnsupportedModule);
+        }
+        let mut imports = HashSet::new();
+        for node in semantic.nodes().iter() {
+            let source = match node.kind() {
+                AstKind::ImportDeclaration(import) if !import.import_kind.is_type() => {
+                    if import.with_clause.is_some() {
+                        return Err(UnsupportedModule);
+                    }
+                    Some(&import.source)
+                }
+                AstKind::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
+                    if export.with_clause.is_some() {
+                        return Err(UnsupportedModule);
+                    }
+                    Some(&export.source)
+                }
+                AstKind::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
+                    if export.with_clause.is_some() {
+                        return Err(UnsupportedModule);
+                    }
+                    Some(&export.source)
+                }
+                _ => None,
+            };
+            if let Some(source) = source {
+                let specifier = source.value.as_str().ok_or(UnsupportedModule)?;
+                if specifier != framework.start_module() {
+                    imports.insert(specifier);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for edge in module.resolutions {
+            if edge.specifier.is_empty()
+                || !seen.insert(edge.specifier)
+                || !imports.contains(edge.specifier)
+                || !indexed.contains_key(edge.browser)
+                || !indexed.contains_key(edge.server)
+            {
+                return Err(UnsupportedModule);
+            }
+        }
+        if seen.len() != imports.len() {
+            return Err(UnsupportedModule);
+        }
+    }
+    let mut reachable = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![(entry, true), (entry, false)];
+    while let Some((id, browser)) = pending.pop() {
+        if !visited.insert((id, browser)) {
+            continue;
+        }
+        reachable.insert(id);
+        let module = indexed.get(id).ok_or(UnsupportedModule)?;
+        for edge in module.resolutions {
+            pending.push((if browser { edge.browser } else { edge.server }, browser));
+        }
+    }
+    if reachable.len() != modules.len() {
+        return Err(UnsupportedModule);
+    }
+    lower_graph::validate_bindings(modules, entry, framework)?;
+    Ok(())
 }
 
 /// A projected module and its resolved edges in dependency order.

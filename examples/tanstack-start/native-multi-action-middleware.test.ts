@@ -40,6 +40,115 @@ test("Bun server bundles permit builtin named imports to be redirected to applic
   expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
 });
 
+test("fails closed for shared dynamic middleware with target-specific imported selectors", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-target-selector-"));
+  try {
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","browser":{"./src/selector.ts":"./src/selector.client.ts"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      'import { createRootRoute, Outlet } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <Outlet/> });',
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => null });',
+    );
+    await Bun.write(
+      join(root, "src/selector.ts"),
+      'export const choose = true; export const secret = "server-private-selector";',
+    );
+    await Bun.write(join(root, "src/selector.client.ts"), "export const choose = true;");
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => "private-first"); export const second = createServerFn().middleware([group]).handler(() => "private-second");',
+    );
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    await expect(
+      buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      }),
+    ).rejects.toThrow("could not project middleware choose");
+    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("rejects side effects in a browser-mapped shared selector without executing them", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-public-selector-"));
+  const name = "__forgePublicSelectorExecuted";
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+  const writes: unknown[] = [];
+  try {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      set(value) {
+        writes.push(value);
+      },
+    });
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","browser":{"./src/selector.ts":"./src/selector.client.ts"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      'import { createRootRoute, Outlet } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <Outlet/> });',
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: Page }); function Page() { return <p>{Route.useLoaderData().join("|")}</p>; }',
+    );
+    await Bun.write(
+      join(root, "src/selector.ts"),
+      'export const choose = true; export const secret = "server-private-selector";',
+    );
+    await Bun.write(
+      join(root, "src/selector.client.ts"),
+      "globalThis.__forgePublicSelectorExecuted = true; export const choose = false;",
+    );
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { value: "public-client" } })).server(({ context, next }) => next({ context: { value: context.value + ":private-middleware" } })); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-second");',
+    );
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+    );
+    await expect(
+      buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      }),
+    ).rejects.toThrow("could not project middleware choose");
+    expect(writes).toEqual([]);
+    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("runs shared nested middleware in each Rust-compiled action's order during React SSR", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-multi-middleware-"));
   try {
@@ -893,6 +1002,68 @@ test("matches upstream shared-provider identity through a global loader", async 
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("fails closed for a server-only imported selector shared by actions", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-imported-selector-"));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgePrivateSelector");
+  try {
+    Reflect.deleteProperty(globalThis, "__forgePrivateSelector");
+    await Bun.write(join(root, "package.json"), '{"type":"module"}');
+    await Bun.write(
+      join(root, "node_modules/selector-fixture/package.json"),
+      JSON.stringify({
+        name: "selector-fixture",
+        type: "module",
+        exports: "./server.js",
+      }),
+    );
+    await Bun.write(
+      join(root, "node_modules/selector-fixture/server.js"),
+      'export const choice = globalThis.__forgeSelectorChoice; globalThis.__forgePrivateSelector = "private-selector-marker";',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });',
+    );
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      `
+      import { createServerFn, createMiddleware } from "@tanstack/react-start";
+      import { choice } from "selector-fixture";
+      const selected = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: "private-selected" } }));
+      const alternate = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { value: "private-alternate" } }));
+      const group = createMiddleware({ type: "function" }).middleware(choice ? [selected] : [alternate]);
+      export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + ":first");
+      export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + ":second");
+    `,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });',
+    );
+    const rustCompiler = join(
+      import.meta.dir,
+      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    await expect(
+      buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      }),
+    ).rejects.toThrow("Unsupported middleware path");
+    expect(Reflect.has(globalThis, "__forgePrivateSelector")).toBe(false);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "__forgePrivateSelector", descriptor);
+    else Reflect.deleteProperty(globalThis, "__forgePrivateSelector");
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test.each([false, true])(
   "shares dynamic middleware across provider calls in SSR and the browser (cyclic: %s)",

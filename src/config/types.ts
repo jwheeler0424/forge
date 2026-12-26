@@ -39,6 +39,8 @@ export interface TanStackStartFlightConfig {
   clientBoundary?: string;
   /** Exact document paths mapped to app-relative `use server` module#export targets. */
   nativeForms?: Readonly<Record<string, string>>;
+  /** Opt in to upstream React Start early shell streaming. */
+  streaming?: "upstream";
 }
 
 export interface ForgeConfig {

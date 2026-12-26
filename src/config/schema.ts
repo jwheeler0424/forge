@@ -163,8 +163,16 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
           }
         }
       }
+      if (flight.streaming !== undefined && flight.streaming !== "upstream") {
+        fail(file, "tanstackStart.flight.streaming", 'expected "upstream"');
+      }
       for (const key of Object.keys(flight)) {
-        if (key !== "entry" && key !== "clientBoundary" && key !== "nativeForms") {
+        if (
+          key !== "entry" &&
+          key !== "clientBoundary" &&
+          key !== "nativeForms" &&
+          key !== "streaming"
+        ) {
           fail(file, `tanstackStart.flight.${key}`, "unsupported Flight option");
         }
       }

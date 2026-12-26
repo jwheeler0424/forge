@@ -10,6 +10,8 @@ import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
 import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
+const streamingUserAgent =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 test("pinned React allReady and infinite chunks render an unread suspended stream visibly", async () => {
   const reactModule: string = "react";
@@ -1384,6 +1386,23 @@ test("Flight config makes the legacy client boundary assertion optional", () => 
   ).toThrow("tanstackStart.flight.clientBoundary");
 });
 
+test("Flight streaming accepts only the explicit upstream option", async () => {
+  const valid = { tanstackStart: { flight: { ...flight, streaming: "upstream" } } };
+  expect(validateForgeConfig(valid)).toEqual(valid);
+  for (const streaming of [null, false, true, "", "buffered", "UPSTREAM", 1, {}]) {
+    expect(() =>
+      validateForgeConfig({ tanstackStart: { flight: { ...flight, streaming } } }),
+    ).toThrow("tanstackStart.flight.streaming");
+    await expect(
+      buildTanStackStart({
+        root: import.meta.dir,
+        outdir: "unused-flight-test-output",
+        flight: { ...flight, streaming } as unknown as typeof flight,
+      }),
+    ).rejects.toThrow('flight.streaming must be "upstream"');
+  }
+});
+
 test("Forge rejects implicit Flight", async () => {
   const options = {
     root: import.meta.dir,
@@ -1391,6 +1410,412 @@ test("Forge rejects implicit Flight", async () => {
   };
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
 });
+
+test("Flight upstream streaming sends the action-capable shell before suspension resolves", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-upstream-stream-"));
+  const gate = Promise.withResolvers<void>();
+  const errorGate = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  let actionCalls = 0;
+  const gateServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname === "/action") {
+        actionCalls++;
+        return new Response("counted");
+      }
+      if (new URL(request.url).pathname === "/error") {
+        await errorGate.promise;
+        return new Response("ready");
+      }
+      requested.resolve();
+      await gate.promise;
+      return new Response("ready");
+    },
+  });
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    const actionPath = join(root, "src/native-form-action.ts");
+    await Bun.write(
+      actionPath,
+      (await Bun.file(actionPath).text()).replace(
+        "  return ++mutations;",
+        `  await fetch(${JSON.stringify(new URL("/action", gateServer.url).href)}, { method: "POST" });\n  return ++mutations;`,
+      ),
+    );
+    const routerPath = join(root, "src/router.tsx");
+    const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+    await Bun.write(
+      routerPath,
+      router
+        .replace(
+          'import { Suspense, useActionState, useEffect, useState } from "react";',
+          'import { Suspense, use, useActionState, useEffect, useState } from "react";',
+        )
+        .replace(
+          'const nativeFormPath = "/native-form";',
+          'let formGate: Promise<unknown> | undefined;\nconst nativeFormPath = "/native-form";',
+        )
+        .replace(
+          "const rootRoute = createRootRoute({",
+          `const rootRoute = createRootRoute({ headers: () => ({ "content-security-policy": "script-src 'nonce-flight-test-nonce' 'strict-dynamic'; object-src 'none'" }),`,
+        )
+        .replace(
+          "  return createRouter({",
+          '  return createRouter({ ssr: { nonce: "flight-test-nonce" },',
+        )
+        .replace(
+          "  component: function NativeForm() {",
+          `  component: function NativeForm() {
+    return <><h1>Flight shell</h1><Suspense fallback={<p>Form pending</p>}><DeferredNativeForm /></Suspense></>;
+  },
+});
+function DeferredNativeForm() {
+  use(formGate ??= typeof window === "undefined" ? fetch(${JSON.stringify(gateServer.url.href)}) : Promise.resolve());`,
+        )
+        .replace(
+          "  },\n});\n\nexport function getRouter()",
+          `}
+      let errorGate: Promise<unknown> | undefined;
+      function FailedChild() {
+        use(errorGate ??= fetch(${JSON.stringify(new URL("/error", gateServer.url).href)}).then(() => { throw new Error("streamed renderer failure"); }));
+        return <p>unexpected success</p>;
+      }
+      const errorRoute = createRoute({ getParentRoute: () => rootRoute, path: "/renderer-error", component: () => <><h1>Error shell</h1><Suspense fallback={<p>Error pending</p>}><FailedChild /></Suspense></> });
+      export function getRouter()`,
+        )
+        .replace("      plainRoute,", "      plainRoute,\n      errorRoute,"),
+    );
+    const streamingFlight = { ...flight, streaming: "upstream" as const };
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      flight: streamingFlight,
+    });
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const url = new URL("/native-form", server.url);
+      const responsePromise = fetch(url, {
+        signal: AbortSignal.timeout(8_000),
+        headers: { "user-agent": streamingUserAgent },
+      });
+      await Promise.race([
+        requested.promise,
+        Bun.sleep(6_000).then(() => {
+          throw new Error("Deferred form did not reach the gate");
+        }),
+      ]);
+      const response = await Promise.race([
+        responsePromise,
+        Bun.sleep(2_000).then(() => {
+          throw new Error("Flight shell was buffered behind the gate");
+        }),
+      ]);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-security-policy")).toContain(
+        "'nonce-flight-test-nonce'",
+      );
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let html = "";
+      while (!html.includes("Form pending")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Flight stream ended before its fallback");
+        html += decoder.decode(value, { stream: true });
+      }
+      expect(html).toContain("Flight shell");
+      expect(html).not.toContain("<form");
+      const botResponse = fetch(url, {
+        signal: AbortSignal.timeout(8_000),
+        headers: { "user-agent": "Googlebot" },
+      });
+      expect(
+        await Promise.race([
+          botResponse.then(() => "settled"),
+          Bun.sleep(200).then(() => "pending"),
+        ]),
+      ).toBe("pending");
+      const abandoned = new AbortController();
+      const abandonedResponse = await fetch(url, {
+        signal: abandoned.signal,
+        headers: { "user-agent": streamingUserAgent },
+      });
+      const abandonedReader = abandonedResponse.body!.getReader();
+      expect((await abandonedReader.read()).done).toBe(false);
+      abandoned.abort();
+      await expect(abandonedReader.read()).rejects.toThrow();
+      const errorResponse = await fetch(new URL("/renderer-error", server.url), {
+        signal: AbortSignal.timeout(8_000),
+        headers: { "user-agent": streamingUserAgent },
+      });
+      expect(errorResponse.status).toBe(200);
+      const errorReader = errorResponse.body!.getReader();
+      let errorHtml = "";
+      while (!errorHtml.includes("Error pending")) {
+        const { done, value } = await errorReader.read();
+        if (done) throw new Error("Error stream ended before its fallback");
+        errorHtml += decoder.decode(value, { stream: true });
+      }
+      expect(errorHtml).toContain("Error shell");
+      errorGate.resolve();
+      for (;;) {
+        const { done, value } = await errorReader.read();
+        if (done) break;
+        errorHtml += decoder.decode(value, { stream: true });
+      }
+      expect(errorHtml).toContain("$RX(");
+      expect(errorHtml).not.toContain("unexpected success");
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const noJavaScript = await browser.newPage({
+          javaScriptEnabled: false,
+          userAgent: streamingUserAgent,
+        });
+        const page = await browser.newPage({ userAgent: streamingUserAgent });
+        page.setDefaultTimeout(8_000);
+        noJavaScript.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text());
+        });
+        await Promise.all([
+          noJavaScript.goto(url.href, { waitUntil: "commit" }),
+          page.goto(url.href, { waitUntil: "commit" }),
+        ]);
+        await Promise.all([
+          noJavaScript.getByText("Form pending", { exact: true }).waitFor(),
+          page.getByText("Form pending", { exact: true }).waitFor(),
+        ]);
+        gate.resolve();
+        expect((await botResponse).status).toBe(200);
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          html += decoder.decode(value, { stream: true });
+        }
+        expect(html).toContain("<div hidden");
+        expect(html).toContain('<script nonce="flight-test-nonce">');
+        await noJavaScript.waitForLoadState("load");
+        expect(await noJavaScript.locator("form").count()).toBe(1);
+        expect(await noJavaScript.locator("form").isVisible()).toBe(false);
+        await page.locator('button[data-hydrated="true"]').waitFor();
+        expect(await page.locator("form").count()).toBe(1);
+        const posted = page.waitForResponse((result) => result.request().method() === "POST");
+        await page.getByRole("button", { name: "Increment" }).click();
+        expect((await posted).status()).toBe(200);
+        await page.locator("#native-form-state").filter({ hasText: /^1$/ }).waitFor();
+        expect(actionCalls).toBe(1);
+        expect(errors).toEqual([]);
+        const fields = await noJavaScript
+          .locator("form input")
+          .evaluateAll((inputs) =>
+            inputs.map(
+              (input) => [input.getAttribute("name"), input.getAttribute("value")] as const,
+            ),
+          );
+        const formData = new FormData();
+        for (const [name, value] of fields) if (name) formData.append(name, value ?? "");
+        const document = await fetch(url, {
+          method: "POST",
+          body: formData,
+          headers: { origin: url.origin },
+        });
+        expect(document.status).toBe(200);
+        expect(document.headers.get("cache-control")).toBe("no-store");
+        const postedHtml = await document.text();
+        expect(postedHtml).toContain('id="native-form-state">2</output>');
+        expect(postedHtml).toContain('id="native-form-loader">2</output>');
+        expect(postedHtml).toContain("globalThis.__forgeNativeFormState=");
+        expect(actionCalls).toBe(2);
+        const ordinary = await fetch(url, {
+          method: "POST",
+          body: "ordinary",
+          headers: { origin: url.origin, "content-type": "text/plain; charset=UTF-8" },
+        });
+        expect(await ordinary.text()).toBe("ordinary POST");
+        expect(actionCalls).toBe(2);
+      } finally {
+        gate.resolve();
+        await browser.close();
+      }
+    } finally {
+      gate.resolve();
+      await server.stop();
+    }
+  } finally {
+    gate.resolve();
+    errorGate.resolve();
+    await gateServer.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 35_000);
+
+test("stock Start handler streams a suspended form shell before completion", async () => {
+  expect(
+    (
+      await Bun.file(
+        join(import.meta.dir, "node_modules/@tanstack/react-start/package.json"),
+      ).json()
+    ).version,
+  ).toBe("1.170.1");
+  const root = await mkdtemp(join(tmpdir(), "forge-stock-start-stream-"));
+  const gate = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const gateServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch() {
+      requested.resolve();
+      await gate.promise;
+      return new Response("ready");
+    },
+  });
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    await Bun.write(
+      join(root, "src/router.tsx"),
+      `import { createRootRoute, createRoute, createRouter, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
+       import { Suspense, use, useEffect, useState } from "react";
+       let ready: Promise<unknown> | undefined;
+       function DeferredForm() {
+         use(ready ??= typeof window === "undefined" ? fetch(${JSON.stringify(gateServer.url.href)}) : Promise.resolve());
+         return <form action="/submit" method="post"><button>Submit</button></form>;
+       }
+       function Page() {
+         const [count, setCount] = useState(0);
+         const [hydrated, setHydrated] = useState(false);
+         useEffect(() => setHydrated(true), []);
+         return <main><h1>Stock shell</h1><button data-hydrated={hydrated} onClick={() => setCount(count + 1)}>Count: {count}</button><Suspense fallback={<p>Form pending</p>}><DeferredForm /></Suspense></main>;
+       }
+       const root = createRootRoute({ component: () => <html><head><HeadContent /></head><body><Outlet /><Scripts /></body></html> });
+       const page = createRoute({ getParentRoute: () => root, path: "/", component: Page });
+       export function getRouter() { return createRouter({ routeTree: root.addChildren([page]) }); }`,
+    );
+    const { serverEntry } = await buildTanStackStart({ root, outdir: "dist" });
+    const server = await serveBuiltStart(serverEntry);
+    try {
+      const responsePromise = fetch(server.url, {
+        signal: AbortSignal.timeout(10_000),
+        headers: { "user-agent": streamingUserAgent },
+      });
+      await Promise.race([
+        requested.promise,
+        Bun.sleep(8_000).then(() => {
+          throw new Error("Stock form did not reach the gate");
+        }),
+      ]);
+      const response = await responsePromise;
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let html = "";
+      while (!html.includes("Form pending")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Stock stream ended before its fallback");
+        html += decoder.decode(value, { stream: true });
+      }
+      expect(html).toContain("Stock shell");
+      expect(html).not.toContain("<form");
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const scriptsGate = Promise.withResolvers<void>();
+      try {
+        const noJavaScript = await browser.newPage({
+          javaScriptEnabled: false,
+          userAgent: streamingUserAgent,
+        });
+        const enabled = await browser.newPage({ userAgent: streamingUserAgent });
+        const normal = await browser.newPage({ userAgent: streamingUserAgent });
+        noJavaScript.setDefaultTimeout(8_000);
+        enabled.setDefaultTimeout(8_000);
+        normal.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        const posts: string[] = [];
+        for (const page of [enabled, normal]) {
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          page.on("request", (request) => {
+            if (request.method() === "POST") posts.push(request.url());
+          });
+        }
+        await enabled.route("**/*", async (route) => {
+          if (route.request().resourceType() === "script") await scriptsGate.promise;
+          await route.continue();
+        });
+        await Promise.all([
+          noJavaScript.goto(server.url.href, { waitUntil: "commit" }),
+          enabled.goto(server.url.href, { waitUntil: "commit" }),
+          normal.goto(server.url.href, { waitUntil: "commit" }),
+        ]);
+        await Promise.all([
+          noJavaScript.getByText("Form pending", { exact: true }).waitFor(),
+          enabled.getByText("Form pending", { exact: true }).waitFor(),
+        ]);
+        expect(await noJavaScript.locator("form").count()).toBe(0);
+        expect(await enabled.locator("form").count()).toBe(0);
+        gate.resolve();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          html += decoder.decode(value, { stream: true });
+        }
+        html += decoder.decode();
+        expect(html).toContain("<form");
+        expect(html).toContain("<div hidden");
+        await noJavaScript.waitForLoadState("load");
+        expect(await noJavaScript.locator("form").count()).toBe(1);
+        expect(await noJavaScript.locator("form").isVisible()).toBe(false);
+        expect(await noJavaScript.getByText("Form pending", { exact: true }).isVisible()).toBe(
+          true,
+        );
+        await enabled.locator("form").waitFor({ state: "visible" });
+        const serverForm = await enabled.locator("form").elementHandle();
+        expect(serverForm).not.toBeNull();
+        expect(await enabled.locator('button[data-hydrated="false"]').count()).toBe(1);
+        scriptsGate.resolve();
+        await enabled.locator('button[data-hydrated="true"]').waitFor();
+        expect(await enabled.locator("form").count()).toBe(1);
+        expect(await serverForm!.evaluate((form) => form === document.querySelector("form"))).toBe(
+          true,
+        );
+        await enabled.getByRole("button", { name: "Count: 0" }).click();
+        expect(await enabled.getByRole("button", { name: "Count: 1" }).count()).toBe(1);
+        await normal.waitForLoadState("load");
+        await normal.locator('button[data-hydrated="true"]').waitFor();
+        expect(await normal.locator("form").count()).toBe(1);
+        expect(await normal.locator("form").isVisible()).toBe(true);
+        await normal.getByRole("button", { name: "Count: 0" }).click();
+        expect(await normal.getByRole("button", { name: "Count: 1" }).count()).toBe(1);
+        expect(posts).toEqual([]);
+        expect(errors).toEqual([]);
+      } finally {
+        gate.resolve();
+        scriptsGate.resolve();
+        await browser.close();
+      }
+    } finally {
+      gate.resolve();
+      await server.stop();
+    }
+  } finally {
+    gate.resolve();
+    await gateServer.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 35_000);
 
 test("Flight renders a deferred native form without JavaScript and hydrates", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-flight-early-form-"));
@@ -1471,7 +1896,7 @@ function DeferredNativeForm() {
       const scriptRequested = Promise.withResolvers<void>();
       try {
         const url = new URL("/native-form", server.url);
-        const page = await browser.newPage();
+        const page = await browser.newPage({ userAgent: streamingUserAgent });
         page.setDefaultTimeout(8_000);
         const posts: string[] = [];
         const navigations: string[] = [];

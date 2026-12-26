@@ -659,6 +659,349 @@ test("dispatches projected multi-bound File and Blob arguments before mutation c
   });
 });
 
+test("explicit stateful multi-bound actions project repeated binary results on both routes", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    const action = registerFlightServerFunction("submit", async (fixed, previous, fields) => {
+      if (fixed !== "fixed" || previous.file !== previous.alias || previous.file.name !== "state.txt" ||
+          previous.file.type !== "text/plain" || previous.file.lastModified !== 123 ||
+          await previous.file.text() !== "contents" || fields.get("intent") !== "increment") throw Error("Invalid state");
+      calls++;
+        if (fields.has("oversized-result")) return new File([new Uint8Array(16_385)], "large.txt");
+      const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
+      return { file, alias: file, count: previous.count + 1 };
+    });
+    const stateful = statefulFlightAction(action);
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const results = [];
+    for (const kind of ["endpoint", "mapped"]) for (const probe of ["valid", "valid", "metadata", "duplicate", "origin", "oversized-result"]) {
+      const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
+      const projected = await projectFlightFormValue(["fixed", { file, alias: file, count: 0 }]);
+      if (probe === "metadata") projected[1].file.$forge[1][1] = "TEXT/PLAIN";
+      const fields = new BrowserFormData(); fields.set("intent", "increment");
+      if (probe === "oversized-result") fields.set("oversized-result", "1");
+      const body = await encodeReply([projected, fields]);
+      body.append("$ACTION_FORGE_ARGUMENTS", "1");
+      if (probe === "duplicate") body.append("$ACTION_FORGE_ARGUMENTS", "1");
+      const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+        method: "POST", headers: { origin: probe === "origin" ? "https://evil.test" : "https://example.test", "x-forge-flight-action": stateful.$$id }, body,
+      });
+      const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+      results.push([response.status, response.headers.get("x-forge-flight-form-state"), calls]);
+      await response.text();
+    }
+    console.log(JSON.stringify({ results }));`,
+    true,
+  );
+  expect(result.results).toEqual([
+    [200, "1", 1],
+    [200, "1", 2],
+    [400, null, 2],
+    [400, null, 2],
+    [403, null, 2],
+    [500, null, 3],
+    [200, "1", 4],
+    [200, "1", 5],
+    [400, null, 5],
+    [400, null, 5],
+    [403, null, 5],
+    [500, null, 6],
+  ]);
+});
+
+test("stateful projected results remain submitable across mapped and unmapped requests", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply, createFromReadableStream } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    const action = registerFlightServerFunction("submit", async (...args) => {
+      const fields = args.at(-1), previous = args.at(-2);
+      if ((args.length === 3 && args[0] !== "fixed") || fields.get("intent") !== "increment" ||
+          (previous.count > 0 && previous.text !== "small")) throw Error("Invalid arguments");
+      calls++;
+      return { count: previous.count + 1, text: previous.count === 2 ? "x".repeat(70_000) : "small" };
+    });
+    const stateful = statefulFlightAction(action);
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const results = [];
+    for (const kind of ["endpoint", "mapped"]) for (const prebound of [false, true]) {
+      let previous = { count: 0 };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const fields = new BrowserFormData(); fields.set("intent", "increment");
+        const body = await encodeReply([await projectFlightFormValue(prebound ? ["fixed", previous] : previous), fields]);
+        body.append(prebound ? "$ACTION_FORGE_ARGUMENTS" : "$ACTION_FORGE_PROJECTION", "1");
+        const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+          method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": stateful.$$id }, body,
+        });
+        const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+        results.push([response.status, calls]);
+        if (response.ok) previous = decodeFlightFormState(JSON.parse(await createFromReadableStream(response.body)));
+      }
+    }
+    console.log(JSON.stringify({ results }));`,
+    true,
+  );
+  expect(result.results).toEqual([
+    [200, 1],
+    [200, 2],
+    [500, 3],
+    [200, 4],
+    [200, 5],
+    [500, 6],
+    [200, 7],
+    [200, 8],
+    [500, 9],
+    [200, 10],
+    [200, 11],
+    [500, 12],
+  ]);
+});
+
+test("stateful projected results account for prebound arguments in the next request", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    const stateful = statefulFlightAction(registerFlightServerFunction("submit", async (fixed, previous) => {
+      if (fixed.length !== 33_000 || previous !== 0) throw Error("Invalid arguments");
+      calls++;
+      return "y".repeat(33_000);
+    }));
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const results = [];
+    for (const kind of ["endpoint", "mapped"]) {
+      const body = await encodeReply([await projectFlightFormValue(["x".repeat(33_000), 0]), new BrowserFormData()]);
+      body.append("$ACTION_FORGE_ARGUMENTS", "1");
+      const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": stateful.$$id }, body,
+      });
+      const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+      results.push([response.status, calls]);
+    }
+    console.log(JSON.stringify({ results }));`,
+    true,
+  );
+  expect(result.results).toEqual([
+    [500, 1],
+    [500, 2],
+  ]);
+});
+
+test.each(["mutated binding", "unchanged fields"])(
+  "stateful preflight includes %s in the next request budget",
+  async (probe) => {
+    const generated = createTanStackFlightModules({
+      root,
+      boundaries: [],
+      nativeForms: new Map([["/form", "forge:action#submit"]]),
+    }).source("rsc", "forge-start:flight-functions");
+    const result = await run(
+      `import { encodeReply } from "react-server-dom-parcel/client.browser";
+      ${generated}
+      let calls = 0;
+      const stateful = statefulFlightAction(registerFlightServerFunction("submit", async (fixed, previous, fields) => {
+        calls++;
+        if (fixed.value.length === 33_000) fixed.value = "";
+        return "y".repeat(fields.get("result-size") === "large" ? 61_000 : 33_000);
+      }));
+      sealFlightServerFunctions();
+      class BrowserFormData extends FormData { toJSON() { return this; } }
+      const results = [];
+      for (const kind of ["endpoint", "mapped"]) {
+        const fields = new BrowserFormData();
+        fields.set("result-size", ${JSON.stringify(probe)} === "unchanged fields" ? "large" : "small");
+        if (${JSON.stringify(probe)} === "unchanged fields") fields.set("payload", "f".repeat(6_000));
+        const fixed = { value: ${JSON.stringify(probe)} === "mutated binding" ? "x".repeat(33_000) : "fixed" };
+        const body = await encodeReply([await projectFlightFormValue([fixed, 0]), fields]);
+        body.append("$ACTION_FORGE_ARGUMENTS", "1");
+        const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+          method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": stateful.$$id }, body,
+        });
+        const before = calls;
+        const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+        results.push([response.status, calls - before]);
+        await response.text();
+      }
+      console.log(JSON.stringify(results));`,
+      true,
+    );
+    expect(result).toEqual([
+      [500, 1],
+      [500, 1],
+    ]);
+  },
+);
+
+test("stateful preflight preserves prebound aliases and snapshots fields before mutation", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    let getters = 0;
+    const stateful = statefulFlightAction(registerFlightServerFunction("submit", async (...args) => {
+      calls++;
+      const fields = args.at(-1);
+      if (args.length === 4) {
+        if (args[0] !== args[1] || args[0].value.length !== 33_000) throw Error("Invalid alias");
+        args[0].value = "";
+        Object.defineProperty(args[0], "trap", { enumerable: true, get() { getters++; return "unsafe"; } });
+        return "ok";
+      }
+      fields.delete("payload");
+      return "y".repeat(61_000);
+    }));
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const results = [];
+    for (const kind of ["endpoint", "mapped"]) for (const probe of ["aliases", "fields"]) {
+      const fields = new BrowserFormData();
+      if (probe === "fields") fields.set("payload", "f".repeat(6_000));
+      const fixed = { value: "x".repeat(33_000) };
+      const projected = await projectFlightFormValue(probe === "aliases" ? [fixed, fixed, 0] : 0);
+      const body = await encodeReply([projected, fields]);
+      body.append(probe === "aliases" ? "$ACTION_FORGE_ARGUMENTS" : "$ACTION_FORGE_PROJECTION", "1");
+      const request = new Request("https://example.test/" + (kind === "mapped" ? "form" : "action"), {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": stateful.$$id }, body,
+      });
+      const before = calls;
+      const response = kind === "mapped" ? await dispatchNativeForm(request) : await dispatchFlightServerFunction(request);
+      results.push([response.status, calls - before]);
+      await response.text();
+    }
+    console.log(JSON.stringify({ results, getters }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: [
+      [200, 1],
+      [500, 1],
+      [200, 1],
+      [500, 1],
+    ],
+    getters: 0,
+  });
+});
+
+test("stateful enhanced preflight accounts for native metadata and field count", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    const action = statefulFlightAction(registerFlightServerFunction("submit", async () => { calls++; return "ok"; }));
+    sealFlightServerFunctions();
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const results = [];
+    for (const count of [124, 125, 126]) {
+      const fields = new BrowserFormData();
+      for (let index = 0; index < count; index++) fields.append("field" + index, "x");
+      const body = await encodeReply([await projectFlightFormValue(0), fields]);
+      body.append("$ACTION_FORGE_PROJECTION", "1");
+      const before = calls;
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": action.$$id }, body,
+      }));
+      results.push([response.status, calls - before]);
+      await response.text();
+    }
+    console.log(JSON.stringify(results));`,
+    true,
+  );
+  expect(result).toEqual([
+    [200, 1],
+    [500, 1],
+    [500, 1],
+  ]);
+});
+
+test("sealed capture-free inline actions cannot register stateful aliases after rendering begins", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    const action = async () => { calls++; };
+    registerFlightFileFunction("0123456789abcdef01234567", action);
+    sealFlightServerFunctions();
+    let error;
+    try { statefulFlightAction(action); } catch (caught) { error = caught.message; }
+    const body = new FormData();
+    body.set("0", '[0,"$K1"]');
+    body.set("$ACTION_FORGE_PROJECTION", "1");
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:file#0123456789abcdef01234567:forge-state" }, body,
+    }));
+    console.log(JSON.stringify({ error, status: response.status, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    error: "Forge Flight stateful actions must be registered before sealing",
+    status: 404,
+    calls: 0,
+  });
+});
+
+test("rejects stateful aliases for actions that did not opt in", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; return 1; });
+    sealFlightServerFunctions();
+    const enhanced = new FormData();
+    enhanced.set("0", '[0,"$K1"]');
+    enhanced.set("$ACTION_FORGE_PROJECTION", "1");
+    const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+      method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": "forge:action#submit:forge-state" }, body: enhanced,
+    }));
+    const native = new FormData();
+    native.set("$ACTION_REF_forge", "");
+    native.set("$ACTION_KEY", "p/form");
+    native.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit:forge-state", bound: "$@1" }));
+    native.set("$ACTION_forge:forge-state-v1", await encodeFlightFormState(0));
+    const mapped = await dispatchNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: native,
+    }));
+    console.log(JSON.stringify({ enhanced: response.status, mapped: mapped.status, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ enhanced: 404, mapped: 400, calls: 0 });
+});
+
 test("keeps captured and ordinary projected argument budgets independent", async () => {
   const id = "forge:file#0123456789abcdef01234567";
   const generated = createTanStackFlightModules({
@@ -2187,6 +2530,96 @@ test("preflights the complete next pre-bound action state binding", async () => 
       state: ["r", "p/form", "forge:action#submit", 1],
     })),
   );
+});
+
+test("native preflight snapshots bindings and submitted fields before action mutation", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (fixed, previous, fields) => {
+      calls++;
+      fixed.value = "";
+      fields.delete("payload");
+      return "r".repeat(Number(fields.get("size")));
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) for (const format of ["graph", "fallback"]) for (const probe of ["binding", "fields"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p/form");
+      const bound = [{ value: probe === "binding" ? "f".repeat(25_000) : "fixed" }, 0];
+      if (format === "graph") {
+        fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+        fields.set("$ACTION_forge:forge-args-v1", await encodeFlightFormState(bound));
+      } else {
+        const encoded = await encodeNativeFlightReply({ id: "forge:action#submit", bound: Promise.resolve(bound) });
+        if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+        else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+      }
+      fields.set("size", probe === "binding" ? "41000" : "61000");
+      if (probe === "fields") fields.set("payload", "p".repeat(6_000));
+      const before = calls;
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push([(dispatched.response ?? dispatched).status ?? 200, calls - before]);
+    }
+    console.log(JSON.stringify(results));`,
+    true,
+  );
+  expect(result).toEqual(Array.from({ length: 8 }, () => [500, 1]));
+});
+
+test("native preflight keeps binary argument aliases and never observes action mutations", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    let getters = 0;
+    registerFlightServerFunction("submit", async (fixed, alias, previous, fields) => {
+      calls++;
+      if (fixed !== alias || fixed.file !== fixed.fileAlias || fixed.blob !== fixed.blobAlias ||
+          !(fixed.file instanceof File) || fixed.file.name !== "fixed.txt" || fixed.file.lastModified !== 123 ||
+          !(fixed.blob instanceof Blob) || fixed.blob instanceof File || fields.get("field") !== "value") throw Error("Invalid binding");
+      Object.defineProperty(fixed, "trap", { enumerable: true, get() { getters++; return "unsafe"; } });
+      return "ok";
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const file = new File(["file"], "fixed.txt", { lastModified: 123 });
+      const blob = new Blob(["blob"]);
+      const fixed = { file, fileAlias: file, blob, blobAlias: blob };
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p/form");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:forge-args-v1", await encodeFlightFormState([fixed, fixed, 0]));
+      fields.set("field", "value");
+      const before = calls;
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push([(dispatched.response ?? dispatched).status ?? 200, calls - before]);
+    }
+    console.log(JSON.stringify({ results, getters }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: [
+      [200, 1],
+      [200, 1],
+    ],
+    getters: 0,
+  });
 });
 
 test("React resumes and hydrates pre-bound action state with the dispatched arity", async () => {

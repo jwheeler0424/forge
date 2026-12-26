@@ -268,27 +268,31 @@ function createFlightFormActionEncoder() {
     return record.value;
   };
 }
-async function validateProgressiveFlightState(state, output = false, bound = [state[0]]) {
+async function validateProgressiveFlightState(state, output = false, bound = [state[0]], submittedFields = new FormData()) {
   if (output) {
     const encoded = await encodeFlightFormState(bound.length === 1 ? bound[0] : bound);
+    let parts;
     if (new TextEncoder().encode(encoded).byteLength > 32_768) {
       projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
       const body = await encodeNativeFlightReply({ id: state[2], bound: Promise.resolve(bound) });
-      const fields = new FormData();
-      const prefix = "f".repeat(64);
-      fields.set("$ACTION_REF_" + prefix, "");
-      fields.set("$ACTION_KEY", state[1]);
-      const parts = typeof body === "string" ? [["0", body]] : [...body];
-      if (parts.length > 126) throw new Error("Flight form state exceeds form limits");
-      for (const [name, value] of parts) {
-        const field = "$ACTION_" + prefix + ":" + name;
-        if (field.length > 256) throw new Error("Flight form state exceeds form limits");
-        fields.append(field, value);
-      }
-      const request = new Request("https://example.invalid/", { method: "POST", body: fields });
-      const reserve = Math.max(1024, 70 * (parts.length + 3));
-      if ((await request.arrayBuffer()).byteLength > 65_536 - reserve) throw new Error("Flight form state exceeds form limits");
+      parts = typeof body === "string" ? [["0", body]] : [...body];
+    } else {
+      parts = [["0", JSON.stringify({ id: state[2], bound: "$@1" })], [bound.length === 1 ? "forge-state-v1" : "forge-args-v1", encoded]];
     }
+    const fields = new FormData();
+    const prefix = "f".repeat(64);
+    fields.set("$ACTION_REF_" + prefix, "");
+    fields.set("$ACTION_KEY", state[1]);
+    for (const [name, value] of parts) {
+      const field = "$ACTION_" + prefix + ":" + name;
+      if (field.length > 256) throw new Error("Flight form state exceeds form limits");
+      fields.append(field, value);
+    }
+    for (const [name, value] of submittedFields) fields.append(name, value);
+    if ([...fields].length > 128) throw new Error("Flight form state exceeds form limits");
+    const request = new Request("https://example.invalid/", { method: "POST", body: fields });
+    const reserve = Math.max(1024, 70 * (parts.length + 3));
+    if ((await request.arrayBuffer()).byteLength > 65_536 - reserve) throw new Error("Flight form state exceeds form limits");
   } else projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
   await encodeFlightFormState(state);
 }
@@ -1020,7 +1024,7 @@ ${
     if (typeof body === "string") throw new Error("Forge Flight requires multipart form encoding");
     body.append("$ACTION_FORGE_ARGUMENTS", "1");
   }
-  const response = await fetch(${nativeForms?.size ? `form && forms.get(location.pathname) === id ? location.pathname : ${literal(actionEndpoint)}` : literal(actionEndpoint)}, {
+  const response = await fetch(${nativeForms?.size ? `form && (forms.get(location.pathname) === id || forms.get(location.pathname) + ":forge-state" === id) ? location.pathname : ${literal(actionEndpoint)}` : literal(actionEndpoint)}, {
     method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
     headers: { ...(typeof body === "string" ? { "content-type": "text/plain" } : {}), "x-forge-flight-action": id }, body,
   });
@@ -1028,7 +1032,7 @@ ${
     throw new Error("Forge Flight Server Function request failed: " + response.status);
   }
   const result = await codec.createFromFetch(Promise.resolve(response));
-  return projectedForm && response.headers.get("x-forge-flight-form-state") === "1"
+  return (projectedForm || projectedArgs) && response.headers.get("x-forge-flight-form-state") === "1"
     ? decodeFlightFormState(JSON.parse(result)) : result;
 });`
     : ""
@@ -1342,6 +1346,16 @@ function register(moduleId, name, fn, captures = 0) {
   actions.set(id, { action: registerServerReference(fn, moduleId, name), captures });
   registered.set(fn, { captures, moduleId, name });
   return fn;
+}
+export function statefulFlightAction(fn) {
+  const entry = registered.get(fn);
+  if (!entry || entry.captures) throw new Error("Forge Flight requires a registered action without captures");
+  if (!entry.stateful) {
+    if (sealed) throw new Error("Forge Flight stateful actions must be registered before sealing");
+    entry.stateful = registerServerReference(async (...args) => fn(...args), entry.moduleId, entry.name + ":forge-state");
+    actions.set(entry.moduleId + "#" + entry.name + ":forge-state", { action: entry.stateful, captures: 0, stateful: true });
+  }
+  return entry.stateful;
 }
 export function registerFlightServerFunction(name, fn) {
   if (typeof name !== "string" || !/^[\\w-]{1,64}$/.test(name)) {
@@ -1698,9 +1712,11 @@ export async function dispatchRegisteredNativeForm(request) {
       await action(...previous, fields);
       return { handled: true, direct: true };
     }
+    const prebound = snapshotFlightResult(previous.slice(0, -1));
+    const submittedFields = snapshotFlightResult(fields);
     const result = await action(...previous, fields);
     const state = [result, key, id, previous.length - 1];
-    await validateProgressiveFlightState(state, true, [...previous.slice(0, -1), result]);
+    await validateProgressiveFlightState(state, true, [...prebound, result], submittedFields);
     return { handled: true, formState: state };
   } catch { return fail(500); }
 }
@@ -1725,9 +1741,9 @@ export async function dispatchNativeForm(request) {
     if (length !== null && Number(length) !== body.bytes.byteLength) return formError(400);
     submitted = await new Response(body.bytes, { headers: { "content-type": type } }).formData();
   } catch { return formError(400); }
-  if (actionId === id || submitted.has("$ACTION_FORGE_PROJECTION") || submitted.has("$ACTION_FORGE_ARGUMENTS")) {
+  if (actionId === id || actionId === id + ":forge-state" || submitted.has("$ACTION_FORGE_PROJECTION") || submitted.has("$ACTION_FORGE_ARGUMENTS")) {
     const headers = new Headers(request.headers);
-    headers.set("x-forge-flight-action", id);
+    headers.set("x-forge-flight-action", actionId === id + ":forge-state" ? actionId : id);
     return dispatchFlightServerFunction(new Request(request.url, {
       method: "POST", headers, body: body.bytes, signal: request.signal,
     }));
@@ -1744,8 +1760,9 @@ export async function dispatchNativeForm(request) {
     metadata.set(name, value);
     if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
   }
-  if (metadata.has("$ACTION_ID_" + id)) {
-    if (metadata.size !== 1 || metadata.get("$ACTION_ID_" + id) !== "") return formError(400);
+  const direct = metadata.has("$ACTION_ID_" + id) ? "$ACTION_ID_" + id : "$ACTION_ID_" + id + ":forge-state";
+  if (metadata.has(direct) && actions.has(direct.slice(11))) {
+    if (metadata.size !== 1 || metadata.get(direct) !== "") return formError(400);
     try {
       request.signal.throwIfAborted();
       await action(fields);
@@ -1762,14 +1779,14 @@ export async function dispatchNativeForm(request) {
   let graph = false;
   try {
     const model = JSON.parse(metadata.get(prefix + "0"));
-    if (!model || Object.keys(model).length !== 2 || model.id !== id || model.bound !== "$@1") return formError(400);
+    if (!model || Object.keys(model).length !== 2 || (model.id !== id && model.id !== id + ":forge-state") || !actions.has(model.id) || model.bound !== "$@1") return formError(400);
     if ([...metadata.keys()].some(name => name !== reference && name !== "$ACTION_KEY" && !name.startsWith(prefix))) return formError(400);
     graph = metadata.has(prefix + "forge-state-v1") || metadata.has(prefix + "forge-args-v1");
     if (graph) {
-      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
-      state = [null, key, id, previous.length - 1];
+      previous = await decodeFlightFormGraph(metadata, prefix, reference, key, model.id, boundDirect);
+      state = [null, key, model.id, previous.length - 1];
     } else {
-      previous = await decodeFormBound(metadata, prefix, key, id, boundDirect);
+      previous = await decodeFormBound(metadata, prefix, key, model.id, boundDirect);
       if (!boundDirect) {
         const safeMetadata = new FormData();
         safeMetadata.set(reference, "");
@@ -1778,7 +1795,7 @@ export async function dispatchNativeForm(request) {
         state = await decodeFormState(null, safeMetadata);
       }
     }
-    if (!boundDirect && (!state || state[2] !== id || state[3] !== previous.length - 1)) return formError(400);
+    if (!boundDirect && (!state || state[2] !== model.id || state[3] !== previous.length - 1)) return formError(400);
   } catch { return formError(400); }
   try {
     request.signal.throwIfAborted();
@@ -1786,9 +1803,11 @@ export async function dispatchNativeForm(request) {
       await action(...previous, fields);
       return { direct: true };
     }
+    const prebound = snapshotFlightResult(previous.slice(0, -1));
+    const submittedFields = snapshotFlightResult(fields);
     const result = await action(...previous, fields);
     state[0] = result;
-    await validateProgressiveFlightState(state, true, [...previous.slice(0, -1), result]);
+    await validateProgressiveFlightState(state, true, [...prebound, result], submittedFields);
     return state;
   } catch { return formError(500); }
 }
@@ -1806,6 +1825,8 @@ export async function dispatchFlightServerFunction(request) {
   let args;
   let projectedForm;
   let projectedArgs;
+  let prebound;
+  let submittedFields;
   try {
     const read = await readFlightBody(request, multipart ? formLimit : captures ? 32_767 : 16_384);
     if (read.status) return new Response(null, { status: read.status });
@@ -1850,6 +1871,7 @@ export async function dispatchFlightServerFunction(request) {
       if (captures && (!compatibleCaptures(values.slice(0, captures)) ||
         !compatibleCaptures(args[0].slice(captures)))) return new Response(null, { status: 413 });
       await encodeFlightFormState(values);
+      if (entry.stateful) prebound = restoreFlightValues([args[0]], true)[0].slice(0, -1);
       args = [...values, args[1]];
     }
     const projectedCount = projectedForm ? 1 : captures;
@@ -1861,17 +1883,32 @@ export async function dispatchFlightServerFunction(request) {
     } else if (projectedForm) await encodeFlightFormState(args[0]);
     if (captures) projectFlightValues(args.slice(0, captures));
     if (multipart && !projectedForm && !projectedArgs) projectFlightValues(args.slice(0, -1), true);
+    if (entry.stateful && (projectedForm || projectedArgs)) submittedFields = snapshotFlightResult(args.at(-1));
   } catch { return new Response(null, { status: 400 }); }
   try {
     request.signal.throwIfAborted();
     let result = await action(...args);
     let encoded;
-    if (projectedForm) {
+    if (projectedForm || (projectedArgs && entry.stateful)) {
       try {
         result = snapshotFlightResult(result);
         encoded = await encodeFlightFormState(result);
+        if (entry.stateful) {
+          const bound = [...(prebound ?? []), result];
+          await validateProgressiveFlightState([result, "p", id, bound.length - 1], true, bound, submittedFields);
+          const projected = await projectFlightFormValue(bound.length === 1 ? result : bound);
+          class FlightFormData extends FormData { toJSON() { return this; } }
+          const fields = new FlightFormData();
+          for (const [name, value] of submittedFields) fields.append(name, value);
+          const body = await encodeNativeFlightReply([projected, fields]);
+          if (typeof body === "string") throw new Error("Flight form state requires multipart encoding");
+          body.append(bound.length === 1 ? "$ACTION_FORGE_PROJECTION" : "$ACTION_FORGE_ARGUMENTS", "1");
+          const next = new Request("https://example.invalid/", { method: "POST", body });
+          // Only current fields can be budgeted; future fields may differ. Failure here follows the action and never retries it.
+          if ((await next.arrayBuffer()).byteLength > formLimit - 1024) throw new Error("Flight form state exceeds form limits");
+        }
       }
-      catch (error) { if (error instanceof InvalidFlightFileName) throw error; }
+      catch (error) { if (entry.stateful || error instanceof InvalidFlightFileName) throw error; }
     }
     const stream = renderToReadableStream(encoded === undefined ? result : encoded, { signal: request.signal, onError: () => {} });
     return new Response(stream, { headers: { "content-type": "text/x-component", "cache-control": "no-store",

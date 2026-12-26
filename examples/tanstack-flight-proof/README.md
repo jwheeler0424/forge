@@ -132,6 +132,30 @@ disabled and after hydration, using file-level and provider-registered actions.
 Stateful forms support bounded rich state as described below; captured action
 targets are not supported.
 
+To opt a registered action into strict bounded result projection and
+next-submission validation for hydrated stateful calls, register its stateful
+reference in the provider before rendering or binding:
+
+```tsx
+import type {} from "@designersimage/forge/flight-functions";
+import { statefulFlightAction } from "forge-start:flight-functions";
+import { increment } from "./native-form-action"; // A file-level "use server" export
+
+const statefulIncrement = statefulFlightAction(increment);
+const boundIncrement = statefulIncrement.bind(null, "counter");
+```
+
+The type-only package import exposes the virtual module declaration to
+TypeScript; import the runtime function from `forge-start:flight-functions`.
+For provider-registered actions, wrap the result of
+`registerFlightServerFunction` instead. Wrap at module scope before the action
+registry is sealed, then bind the returned reference. Already-bound references
+and captured actions are unsupported; even a capture-free inline action first
+encountered after sealing cannot register an alias. The alias has a distinct
+action ID ending in `:forge-state`. Keep that ID and the fixed-argument count
+stable across rendering and hydration; `nativeForms` still maps the original
+export. The alias and its registry entry are not authentication or authorization.
+
 Ordinary forms may use `action.bind(null, ...args)`. The action receives zero
 to 32 bound arguments followed by the submitted `FormData`. Automatic and
 explicitly delegated forms are tested without JavaScript and after hydration
@@ -233,10 +257,11 @@ the request for bounded form-state projection, even when previous state is
 scalar. Unmapped calls use the Flight action endpoint; a matching explicitly
 mapped form uses its mapped path. Unmarked multipart calls use ordinary Flight,
 including unmarked calls with scalar arguments. The marker selects a transport
-path, not authorization or proof that a call came from a form. Ordinary calls
-of this shape and `useActionState` calls are indistinguishable. If bounded result
-inspection cannot complete or projection is unsupported, Forge falls back to
-ordinary Flight. A directly detected invalid File name fails with HTTP 500, but
+path, not authorization or proof that a call came from a form, and does not
+itself opt an action into strict stateful handling. Ordinary calls of this shape
+and `useActionState` calls are indistinguishable. For an ordinary action, if
+bounded result inspection cannot complete or projection is unsupported, Forge
+falls back to ordinary Flight. A directly detected invalid File name fails with HTTP 500, but
 opaque or over-budget fallback results cannot guarantee File-name validation.
 Fallback can lose File metadata, including the name and `lastModified`, invoke
 accessors, or fail serialization after mutation. The [form codec tests](./native-form-codec.test.ts)
@@ -247,14 +272,24 @@ Hydrated calls, including pre-bound `useActionState`, can project multiple
 bounded arguments before the final `FormData`. The
 [codec tests](./native-form-codec.test.ts) exercise projected File and Blob
 arguments and shared identity through both the Flight endpoint and mapped
-dispatch. The response currently uses ordinary Parcel Flight rather than
-bounded result projection, and can lose File metadata or shared identity, or
-fail serialization after mutation. Even after a successful submission, that
-loss can cause the next submission to fail. These arguments are distinct from ordinary
+dispatch. Without the stateful alias, the response uses ordinary Parcel Flight
+rather than bounded result projection, and can lose File metadata or shared
+identity, or fail serialization after mutation. Even after a successful
+submission, that loss can cause the next submission to fail. With the alias,
+both single-state and multi-argument projected calls require bounded result
+inspection and encoding; unsupported or oversized results fail rather than
+falling back. Forge conservatively checks the next native and enhanced
+submission, including fixed arguments and multipart overhead reserves of at
+least 1,024 bytes where applicable. The
+codec tests cover repeated binary results and oversized failures through mapped
+and unmapped dispatch; the [automatic form test](./automatic-native-form.test.ts)
+covers mapped and unmapped pre-bound binary state through native submission,
+hydration, and an enhanced submission. These arguments are distinct from ordinary
 uploaded file fields and from native graph encoding.
 For projected captured calls, capture and ordinary-argument portions have
 separate 16 KiB budgets in addition to the 64 KiB total multipart limit.
-Enhanced captured calls do not make captured references valid native form targets.
+Enhanced captured calls do not make captured references valid native form targets
+or eligible for the stateful alias.
 
 Previous state is validated before the action runs, but returned state is
 validated or serialized afterward. The preflight for a returned state's
@@ -293,6 +328,11 @@ JavaScript disabled, then hydrates the same POST document. It checks form-node
 identity, CSS, state, and no mutation replay. This does not prove action-capable
 early shell streaming or remove the renderer caveats below.
 
+A separate stock Start handler test streams the pending shell before its
+suspended form resolves. Once resolved, that fixture's form is in hidden HTML
+and remains invisible without JavaScript. The Forge Flight form fixture instead
+waits for its gated render before returning the document.
+
 Provider action capability is classified per build. When a request invokes an
 action-capable provider before HTML rendering, Forge waits for the full React
 render to improve visibility of suspended forms without JavaScript. Other requests can
@@ -305,8 +345,11 @@ streaming decision; a late request marker cannot retract an emitted shell. The
 selected action-capable builds, restored form state, and mapped paths also use
 React's `progressiveChunkSize: Infinity` for large boundaries. This does not
 guarantee no-JavaScript visibility for every response: React resource and
-`ViewTransition` counterexamples remain. Nor does it establish full HTML
-streaming for all response shapes.
+`ViewTransition` counterexamples remain. In isolated stock React tests, consuming
+an early shell can emit hidden deferred content that requires JavaScript to
+become visible, while waiting for `allReady` before consuming the simple tested
+stream avoids that outcome. These stock React results are distinct from Forge's
+buffering policy and do not prove action-capable early shell streaming.
 The separate Flight stream still streams.
 
 ## Generated modules

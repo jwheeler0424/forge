@@ -227,6 +227,71 @@ test("middleware graph watches the app manifest for relative browser mappings", 
   }
 });
 
+test.each(["globalThis.__forgeUnprovenPath", "123n"])(
+  "rejects unprovable dynamic import %s in imported server middleware",
+  async (expression) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-unproven-middleware-"));
+    try {
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `
+      import { createRouter } from "@tanstack/react-router";
+      import { routeTree } from "virtual:tanstack-route-tree";
+      export const getRouter = () => createRouter({ routeTree });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        `
+      import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
+      export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/guard.ts"),
+        `
+      import { createMiddleware } from "@tanstack/react-start";
+      export const guard = createMiddleware({ type: "function" })
+        .client(({ next }) => next())
+        .server(async ({ next }) => { await import(${expression}); return next(); });
+    `,
+      );
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `
+      import { createServerFn } from "@tanstack/react-start";
+      import { guard } from "./guard";
+      export const action = createServerFn().middleware([guard]).handler(() => "private-action");
+    `,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `
+      import { createFileRoute } from "@tanstack/react-router";
+      import { action } from "../actions";
+      export const Route = createFileRoute("/")({ loader: () => action(), component: () => <p>ok</p> });
+    `,
+      );
+      const suffix = process.platform === "win32" ? ".exe" : "";
+      await expect(
+        buildTanStackStart({
+          root,
+          outdir: "dist",
+          rustCompiler: join(
+            import.meta.dir,
+            `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+          ),
+          serverFunctionModules: ["src/actions.ts"],
+        }),
+      ).rejects.toThrow("Unprovable dynamic middleware import");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 test.each([
   "browser mapping",
   "package conditional exports",

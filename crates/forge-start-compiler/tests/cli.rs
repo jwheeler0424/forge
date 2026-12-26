@@ -29,6 +29,221 @@ fn run(args: &[&str], source: &[u8]) -> Output {
 }
 
 #[test]
+fn lowering_graph_unrelated_import_does_not_report_shared_dynamic_middleware() {
+    let entry = "src/action.ts";
+    let source = "import './unrelated'; import { createServerFn } from '@tanstack/react-start'; export const action = createServerFn().handler(notInline);";
+    let dependency = "export const value = 1;";
+    let id = "src/unrelated.ts";
+    let specifier = "./unrelated";
+    let frame = format!(
+        "FORGE_START_LOWER_GRAPH_INPUT 1\n2 {}\n{entry}{} {} 0 1\n{entry}{source}{} {} {}\n{specifier}{id}{id}{} {} 0 0\n{id}{dependency}",
+        entry.len(),
+        entry.len(),
+        source.len(),
+        specifier.len(),
+        id.len(),
+        id.len(),
+        id.len(),
+        dependency.len()
+    );
+    let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("Unsupported isolated server function module"));
+    assert!(!diagnostic.contains("shared dynamic"), "{diagnostic}");
+}
+
+#[test]
+fn lowering_graph_invalid_binding_fails_without_output() {
+    let entry = "src/action.ts";
+    let source = "const first = 1; const second = 2; export { first as value, second as value };";
+    let frame = format!(
+        "FORGE_START_LOWER_GRAPH_INPUT 1\n1 {}\n{entry}{} {} 0 0\n{entry}{source}",
+        entry.len(),
+        entry.len(),
+        source.len()
+    );
+    let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate export"));
+}
+
+#[test]
+fn lowering_graph_invalid_default_identifier_fails_without_output() {
+    let entry = "src/action.ts";
+    let source = "interface Value {} export default Value;";
+    let frame = format!(
+        "FORGE_START_LOWER_GRAPH_INPUT 1\n1 {}\n{entry}{} {} 0 0\n{entry}{source}",
+        entry.len(),
+        entry.len(),
+        source.len()
+    );
+    let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid lowering graph"));
+}
+
+#[test]
+fn lowering_graph_help_describes_experimental_validation_and_entry_lowering() {
+    let output = run(&["--help"], b"");
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("lower-graph-v1"), "{help}");
+    assert!(help.contains("experimental graph validation"), "{help}");
+    assert!(help.contains("ordinary entry lowering"), "{help}");
+    assert!(help.contains("not graph-aware middleware"), "{help}");
+}
+
+#[test]
+fn lowering_graph_reports_unsupported_imports_with_entry() {
+    let entry = "src/action.ts";
+    let action = "import { createMiddleware, createServerFn } from '@tanstack/react-start'; import { choose } from './selector'; const client = createMiddleware({ type: 'function' }).client(({ next }) => next()); const group = createMiddleware({ type: 'function' }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => 'private-first'); export const second = createServerFn().middleware([group]).handler(() => 'private-second');";
+    let browser = "export const choose = globalThis.browserChoice;";
+    let server = "export const choose = globalThis.serverChoice; const secret = 'server-private';";
+    let mut frame = format!(
+        "FORGE_START_LOWER_GRAPH_INPUT 1\n3 {}\n{entry}",
+        entry.len()
+    );
+    for (id, source, edges) in [
+        (entry, action, 1),
+        ("src/selector.client.ts", browser, 0),
+        ("src/selector.server.ts", server, 0),
+    ] {
+        write!(
+            frame,
+            "{} {} 0 {edges}\n{id}{source}",
+            id.len(),
+            source.len()
+        )
+        .unwrap();
+        if edges == 1 {
+            let (specifier, browser_id, server_id) = (
+                "./selector",
+                "src/selector.client.ts",
+                "src/selector.server.ts",
+            );
+            write!(
+                frame,
+                "{} {} {}\n{specifier}{browser_id}{server_id}",
+                specifier.len(),
+                browser_id.len(),
+                server_id.len()
+            )
+            .unwrap();
+        }
+    }
+    let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains(entry));
+    assert!(diagnostic.contains("Unsupported isolated server function module"));
+    assert!(diagnostic.contains("experimental graph validation succeeded"));
+    assert!(diagnostic.contains("ordinary entry lowering failed"));
+    assert!(diagnostic.contains("target assignments are not used for emission"));
+    assert!(diagnostic.contains("not graph-aware middleware support"));
+    assert!(!diagnostic.contains("shared dynamic imported middleware"));
+}
+
+#[test]
+fn shared_dynamic_lowering_graph_remains_fail_closed() {
+    let action = "import { createMiddleware, createServerFn } from '@tanstack/react-start'; import { choose } from './selector'; const client = createMiddleware({ type: 'function' }).client(({ next }) => next()); const group = createMiddleware({ type: 'function' }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => 'private-first'); export const second = createServerFn().middleware([group]).handler(() => 'private-second');";
+    let browser = "export const choose = globalThis.browserChoice;";
+    let server = "export const choose = globalThis.serverChoice; const secret = 'server-private';";
+    let mut frame = String::from("FORGE_START_LOWER_GRAPH_INPUT 1\n3 13\nsrc/action.ts");
+    for (id, source, edges) in [
+        ("src/action.ts", action, 1),
+        ("src/selector.client.ts", browser, 0),
+        ("src/selector.server.ts", server, 0),
+    ] {
+        write!(
+            frame,
+            "{} {} 0 {edges}\n{id}{source}",
+            id.len(),
+            source.len()
+        )
+        .unwrap();
+        if edges != 0 {
+            let (specifier, browser_id, server_id) = (
+                "./selector",
+                "src/selector.client.ts",
+                "src/selector.server.ts",
+            );
+            write!(
+                frame,
+                "{} {} {}\n{specifier}{browser_id}{server_id}",
+                specifier.len(),
+                browser_id.len(),
+                server_id.len()
+            )
+            .unwrap();
+        }
+    }
+    let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Unsupported isolated server function module")
+    );
+    for invalid in [
+        frame.replacen("INPUT 1", "INPUT 2", 1),
+        frame.replacen("src/selector.client.ts", "src/selector.absent.ts", 1),
+        format!("{frame}trailing"),
+    ] {
+        let output = run(&["lower-graph-v1", "ts"], invalid.as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn lowering_graph_frame_matches_existing_lowering_for_an_isolated_action() {
+    let entry = "src/caf\u{e9}.ts";
+    let source = "import { createServerFn } from '@tanstack/react-start'; export const action = createServerFn().handler(() => 'private');";
+    let frame = format!(
+        "FORGE_START_LOWER_GRAPH_INPUT 1\n1 {}\n{entry}{} {} 0 0\n{entry}{source}",
+        entry.len(),
+        entry.len(),
+        source.len()
+    );
+    let graph = run(&["lower-graph-v1", "ts"], frame.as_bytes());
+    let existing = run(&["lower-many-v1", "ts", entry], source.as_bytes());
+    assert_eq!(
+        graph.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&graph.stderr)
+    );
+    assert_eq!(graph.stdout, existing.stdout);
+    let output = String::from_utf8(graph.stdout).unwrap();
+    let (_, remaining) = output.split_once('\n').unwrap();
+    let (lengths, body) = remaining.split_once('\n').unwrap();
+    let browser_length: usize = lengths.split(' ').next().unwrap().parse().unwrap();
+    assert!(!body[..browser_length].contains("private"));
+    for invalid in [
+        frame.replacen("1 12\n", "4097 12\n", 1),
+        frame.replacen(" 0 0\n", " 2 0\n", 1),
+        format!("{frame}extra"),
+    ] {
+        let output = run(&["lower-graph-v1", "ts"], invalid.as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+    let wrong_syntax = run(&["lower-graph-v1", "tsx"], frame.as_bytes());
+    assert_eq!(wrong_syntax.status.code(), Some(1));
+    assert!(wrong_syntax.stdout.is_empty());
+}
+
+#[test]
 fn middleware_graph_frame_is_versioned_bounded_and_projects() {
     let source = "import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).client(() => 'caf\u{e9}-public').server(() => 'private');";
     let frame = format!(

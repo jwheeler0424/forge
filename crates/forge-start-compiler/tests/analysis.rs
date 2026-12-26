@@ -11,6 +11,549 @@ fn slice(source: &str, span: SourceSpan) -> &str {
 }
 
 #[test]
+fn lowering_graph_rejects_duplicate_exports() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    let graph = [LoweringGraphModule {
+        id: "root",
+        source: "const first = 1; const second = 2; export { first as value, second as value };",
+        syntax: Syntax::Ts,
+        resolutions: &[],
+    }];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_rejects_export_of_missing_local() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    let graph = [LoweringGraphModule {
+        id: "root",
+        source: "export { missing };",
+        syntax: Syntax::Ts,
+        resolutions: &[],
+    }];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_rejects_default_identifiers_without_runtime_values() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    let mut accepted = Vec::new();
+    for source in [
+        "interface Value {} export default Value;",
+        "declare const value: number; export default value;",
+        "export default missing;",
+        "const enum Value { A } export default Value;",
+        "function declared(): void; export default declared;",
+        "interface Value {} export default (Value as Value);",
+        "export default (missing);",
+        "import type { createServerFn } from '@tanstack/react-start'; export default createServerFn;",
+        "import { type createServerFn } from '@tanstack/react-start'; export default createServerFn;",
+    ] {
+        let graph = [LoweringGraphModule {
+            id: "root",
+            source,
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        }];
+        if validate_lowering_graph(&graph, "root", Framework::React).is_ok() {
+            accepted.push(source);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid defaults: {accepted:?}"
+    );
+}
+
+#[test]
+fn lowering_graph_accepts_runtime_defaults_through_reexports_and_cycles() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let root_edges = [LoweringGraphResolution {
+        specifier: "./barrel",
+        browser: "barrel",
+        server: "barrel",
+    }];
+    let barrel_edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "leaf",
+        server: "leaf",
+    }];
+    let leaf_edges = [LoweringGraphResolution {
+        specifier: "./root",
+        browser: "root",
+        server: "root",
+    }];
+    for leaf_source in [
+        "import './root'; const café = 1; export default (café);",
+        "import './root'; export default function value() {}",
+        "import './root'; export default class Value {}",
+        "import './root'; export default 1;",
+    ] {
+        let graph = [
+            LoweringGraphModule {
+                id: "root",
+                source: "import value from './barrel'; export default value;",
+                syntax: Syntax::Ts,
+                resolutions: &root_edges,
+            },
+            LoweringGraphModule {
+                id: "barrel",
+                source: "export { default } from './leaf';",
+                syntax: Syntax::Ts,
+                resolutions: &barrel_edges,
+            },
+            LoweringGraphModule {
+                id: "leaf",
+                source: leaf_source,
+                syntax: Syntax::Ts,
+                resolutions: &leaf_edges,
+            },
+        ];
+        assert!(
+            validate_lowering_graph(&graph, "root", Framework::React).is_ok(),
+            "{leaf_source}"
+        );
+    }
+}
+
+#[test]
+fn lowering_graph_rejects_invalid_default_in_either_target() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "browser",
+        server: "server",
+    }];
+    for (browser, server) in [
+        (
+            "export default 1;",
+            "interface Value {} export default Value;",
+        ),
+        ("export default missing;", "export default 1;"),
+    ] {
+        let graph = [
+            LoweringGraphModule {
+                id: "root",
+                source: "export { default } from './leaf';",
+                syntax: Syntax::Ts,
+                resolutions: &edges,
+            },
+            LoweringGraphModule {
+                id: "browser",
+                source: browser,
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            },
+            LoweringGraphModule {
+                id: "server",
+                source: server,
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            },
+        ];
+        assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+    }
+}
+
+#[test]
+fn lowering_graph_syntax_diagnostic_spans_are_utf8_byte_offsets() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    let source = "const café = 1; break;";
+    let graph = [LoweringGraphModule {
+        id: "root",
+        source,
+        syntax: Syntax::Ts,
+        resolutions: &[],
+    }];
+    let Err(ServerFunctionLoweringError::Syntax(error)) =
+        validate_lowering_graph(&graph, "root", Framework::React)
+    else {
+        panic!("expected a syntax diagnostic");
+    };
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .flat_map(|item| &item.spans)
+            .any(
+                |span| source.get(span.start as usize..span.end as usize) == Some("break;")
+                    || source.get(span.start as usize..span.end as usize) == Some("break")
+            )
+    );
+}
+
+#[test]
+fn lowering_graph_rejects_missing_import_in_either_target() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let edges = [LoweringGraphResolution {
+        specifier: "./value",
+        browser: "browser",
+        server: "server",
+    }];
+    let graph = [
+        LoweringGraphModule {
+            id: "root",
+            source: "import { value } from './value'; export { value };",
+            syntax: Syntax::Ts,
+            resolutions: &edges,
+        },
+        LoweringGraphModule {
+            id: "browser",
+            source: "export const value = 1;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+        LoweringGraphModule {
+            id: "server",
+            source: "export const other = 1;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_validates_reexports_and_cycles() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let root_edges = [LoweringGraphResolution {
+        specifier: "./barrel",
+        browser: "barrel",
+        server: "barrel",
+    }];
+    let barrel_edges = [LoweringGraphResolution {
+        specifier: "./root",
+        browser: "root",
+        server: "root",
+    }];
+    let graph = [
+        LoweringGraphModule {
+            id: "root",
+            source: "import { alias } from './barrel'; export const value = 1; export { alias };",
+            syntax: Syntax::Ts,
+            resolutions: &root_edges,
+        },
+        LoweringGraphModule {
+            id: "barrel",
+            source: "export { value as alias } from './root';",
+            syntax: Syntax::Ts,
+            resolutions: &barrel_edges,
+        },
+    ];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_ok());
+    let missing = [
+        LoweringGraphModule { ..graph[0] },
+        LoweringGraphModule {
+            source: "export { absent as alias } from './root';",
+            ..graph[1]
+        },
+    ];
+    assert!(validate_lowering_graph(&missing, "root", Framework::React).is_err());
+    let cycle = [
+        LoweringGraphModule {
+            source: "export { alias as value } from './barrel';",
+            ..graph[0]
+        },
+        LoweringGraphModule { ..graph[1] },
+    ];
+    assert!(validate_lowering_graph(&cycle, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_rejects_unproven_star_exports() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "leaf",
+        server: "leaf",
+    }];
+    let graph = [
+        LoweringGraphModule {
+            id: "root",
+            source: "export * from './leaf';",
+            syntax: Syntax::Ts,
+            resolutions: &edges,
+        },
+        LoweringGraphModule {
+            id: "leaf",
+            source: "export const value = 1;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    let error = validate_lowering_graph(&graph, "root", Framework::React).unwrap_err();
+    assert!(error.to_string().contains("star export"), "{error}");
+}
+
+#[test]
+fn lowering_graph_checks_default_and_unused_named_reexports() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "leaf",
+        server: "leaf",
+    }];
+    let root = LoweringGraphModule {
+        id: "root",
+        source: "import value from './leaf'; export { value }; export { missing } from './leaf';",
+        syntax: Syntax::Ts,
+        resolutions: &edges,
+    };
+    let leaf = LoweringGraphModule {
+        id: "leaf",
+        source: "export default 1;",
+        syntax: Syntax::Ts,
+        resolutions: &[],
+    };
+    let graph = [
+        LoweringGraphModule { ..root },
+        LoweringGraphModule { ..leaf },
+    ];
+    assert!(
+        validate_lowering_graph(&graph, "root", Framework::React)
+            .unwrap_err()
+            .to_string()
+            .contains("missing export")
+    );
+    let graph = [
+        LoweringGraphModule {
+            source: "import value from './leaf'; export { value };",
+            ..root
+        },
+        LoweringGraphModule { ..leaf },
+    ];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_ok());
+    let graph = [
+        LoweringGraphModule { ..root },
+        LoweringGraphModule {
+            source: "export const value = 1;",
+            ..leaf
+        },
+    ];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_rejects_type_only_and_ambient_runtime_exports() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    for source in [
+        "interface Value {} export { Value };",
+        "declare const value: number; export { value };",
+        "export default interface Value {} export { missing };",
+        "export default function declared(): void;",
+        "function declared(): void; export { declared };",
+        "const enum Value { A } export { Value };",
+        "const value = 1; export = value;",
+        "import value = require('external'); export { value };",
+    ] {
+        let graph = [LoweringGraphModule {
+            id: "root",
+            source,
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        }];
+        assert!(
+            validate_lowering_graph(&graph, "root", Framework::React).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn lowering_graph_rejects_unrecognized_framework_bindings() {
+    use forge_start_compiler::{LoweringGraphModule, validate_lowering_graph};
+
+    let graph = [LoweringGraphModule {
+        id: "root",
+        source: "import { nonexistent } from '@tanstack/react-start'; export { nonexistent };",
+        syntax: Syntax::Ts,
+        resolutions: &[],
+    }];
+    assert!(
+        validate_lowering_graph(&graph, "root", Framework::React)
+            .unwrap_err()
+            .to_string()
+            .contains("framework import")
+    );
+}
+
+#[test]
+fn lowering_graph_checks_source_edges_and_rejects_unproven_modules() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let edges = [LoweringGraphResolution {
+        specifier: "./selector",
+        browser: "selector.client.ts",
+        server: "selector.server.ts",
+    }];
+    let graph = [
+        LoweringGraphModule {
+            id: "action.ts",
+            source: "import { choose } from './selector'; export const choice = choose;",
+            syntax: Syntax::Ts,
+            resolutions: &edges,
+        },
+        LoweringGraphModule {
+            id: "selector.client.ts",
+            source: "export const choose = true;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+        LoweringGraphModule {
+            id: "selector.server.ts",
+            source: "export const choose = false;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    assert!(validate_lowering_graph(&graph, "action.ts", Framework::React).is_ok());
+    assert!(validate_lowering_graph(&graph, "missing.ts", Framework::React).is_err());
+    assert!(validate_lowering_graph(&graph[..2], "action.ts", Framework::React).is_err());
+
+    for source in [
+        "import { choose } from './other'; export const choice = choose;",
+        "import { choose } from './selector'; import './extra'; export const choice = choose;",
+        "import { choose } from './selector'; export const choice = import('./private');",
+        "import { choose } from './selector'; export const choice = ;",
+    ] {
+        let invalid = [
+            LoweringGraphModule { source, ..graph[0] },
+            LoweringGraphModule { ..graph[1] },
+            LoweringGraphModule { ..graph[2] },
+        ];
+        assert!(
+            validate_lowering_graph(&invalid, "action.ts", Framework::React).is_err(),
+            "{source}"
+        );
+    }
+    let duplicate_edges = [
+        LoweringGraphResolution { ..edges[0] },
+        LoweringGraphResolution { ..edges[0] },
+    ];
+    let duplicate = [
+        LoweringGraphModule {
+            resolutions: &duplicate_edges,
+            ..graph[0]
+        },
+        LoweringGraphModule { ..graph[1] },
+        LoweringGraphModule { ..graph[2] },
+    ];
+    assert!(validate_lowering_graph(&duplicate, "action.ts", Framework::React).is_err());
+    let unreachable = [
+        LoweringGraphModule {
+            source: "export const choice = true;",
+            resolutions: &[],
+            ..graph[0]
+        },
+        LoweringGraphModule { ..graph[1] },
+        LoweringGraphModule { ..graph[2] },
+    ];
+    assert!(validate_lowering_graph(&unreachable, "action.ts", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_never_switches_target_while_traversing_edges() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let root_edges = [LoweringGraphResolution {
+        specifier: "./next",
+        browser: "browser",
+        server: "server",
+    }];
+    let browser_edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "leaf",
+        server: "wrong",
+    }];
+    let server_edges = [LoweringGraphResolution {
+        specifier: "./leaf",
+        browser: "wrong",
+        server: "leaf",
+    }];
+    let graph = [
+        LoweringGraphModule {
+            id: "root",
+            source: "import './next';",
+            syntax: Syntax::Ts,
+            resolutions: &root_edges,
+        },
+        LoweringGraphModule {
+            id: "browser",
+            source: "export * from './leaf';",
+            syntax: Syntax::Ts,
+            resolutions: &browser_edges,
+        },
+        LoweringGraphModule {
+            id: "server",
+            source: "import './leaf';",
+            syntax: Syntax::Ts,
+            resolutions: &server_edges,
+        },
+        LoweringGraphModule {
+            id: "leaf",
+            source: "export const value = true;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+        LoweringGraphModule {
+            id: "wrong",
+            source: "export const value = false;",
+            syntax: Syntax::Ts,
+            resolutions: &[],
+        },
+    ];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
+fn lowering_graph_limits_include_resolution_strings() {
+    use forge_start_compiler::{
+        LoweringGraphModule, LoweringGraphResolution, validate_lowering_graph,
+    };
+
+    let oversized = "x".repeat(4 * 1024 * 1024);
+    let edges = [LoweringGraphResolution {
+        specifier: &oversized,
+        browser: "root",
+        server: "root",
+    }];
+    let graph = [LoweringGraphModule {
+        id: "root",
+        source: "",
+        syntax: Syntax::Ts,
+        resolutions: &edges,
+    }];
+    assert!(validate_lowering_graph(&graph, "root", Framework::React).is_err());
+}
+
+#[test]
 fn projects_exported_middleware_without_server_callbacks() {
     let source = r"
         import { createMiddleware } from '@tanstack/react-start';
@@ -1163,10 +1706,7 @@ fn server_targets_project_proven_runtime_middleware_choices() {
         source.replace("left : right", "left : unknown()"),
         source.replace("true ? left", "choose(left) ? left"),
         source.replace("true ? left", "choose() ? left"),
-        source.replace(
-            "before, true ? left : right",
-            "left, true ? left : right",
-        ),
+        source.replace("before, true ? left : right", "left, true ? left : right"),
     ] {
         assert!(lower_browser_caller(&unsupported, Syntax::Ts, "lookup-id".into()).is_err());
     }
@@ -1702,11 +2242,22 @@ fn projects_shared_short_circuited_dynamic_predicates() {
         assert!(!code.contains("private-"));
     }
     for provider in &lowered.providers {
-        assert!(provider.provider.code.contains("true || globalThis.mustNotRun"));
+        assert!(
+            provider
+                .provider
+                .code
+                .contains("true || globalThis.mustNotRun")
+        );
     }
     for unsafe_source in [
-        source.replace("true || globalThis.mustNotRun", "false || globalThis.mustNotRun"),
-        source.replace("false && globalThis.mustNotRun", "true && globalThis.mustNotRun"),
+        source.replace(
+            "true || globalThis.mustNotRun",
+            "false || globalThis.mustNotRun",
+        ),
+        source.replace(
+            "false && globalThis.mustNotRun",
+            "true && globalThis.mustNotRun",
+        ),
     ] {
         assert_eq!(
             lower_many_server_functions_for_file(&unsafe_source, Syntax::Ts, "action.ts"),
@@ -1770,7 +2321,9 @@ fn shares_dynamic_predicate_aliases_only_for_matching_client_middleware_graphs()
                 lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts"),
                 Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate),
             );
-            assert!(lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts").is_ok());
+            assert!(
+                lower_many_server_functions_for_file(&dynamic, Syntax::Ts, "action.ts").is_ok()
+            );
             continue;
         }
         assert!(lower_many_server_functions_for_file(&unshared, Syntax::Ts, "action.ts").is_ok());
@@ -1941,18 +2494,22 @@ fn shared_dynamic_providers_reject_nested_runtime_module_loads() {
         lower_many_server_functions_for_file(&second_handler, Syntax::Ts, "action.ts"),
         Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
     );
-    assert!(lower_many_server_functions_for_file(
-        &source.replace("HANDLER", "1"),
-        Syntax::Ts,
-        "action.ts",
-    )
-    .is_ok());
-    assert!(lower_many_server_functions_for_file(
-        &source.replace("HANDLER", "((module) => module.value)({ value: 1 })"),
-        Syntax::Ts,
-        "action.ts",
-    )
-    .is_ok());
+    assert!(
+        lower_many_server_functions_for_file(
+            &source.replace("HANDLER", "1"),
+            Syntax::Ts,
+            "action.ts",
+        )
+        .is_ok()
+    );
+    assert!(
+        lower_many_server_functions_for_file(
+            &source.replace("HANDLER", "((module) => module.value)({ value: 1 })"),
+            Syntax::Ts,
+            "action.ts",
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -2171,7 +2728,10 @@ fn shared_dynamic_providers_allow_inline_types_in_start_import() {
 
     for unsupported in [
         source.replace("type Payload as Data", "type Payload as Data, extraRuntime"),
-        source.replace("import { type createServerFn", "import defaultExport, { type createServerFn"),
+        source.replace(
+            "import { type createServerFn",
+            "import defaultExport, { type createServerFn",
+        ),
         source.replace("createServerFn as make", "type createServerFn as make"),
     ] {
         assert!(
@@ -2191,18 +2751,35 @@ fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_mo
         export const second = createServerFn().middleware([group]).handler(() => 2);
     ";
     let runtime = source
-        .replace("const client =", "import { value } from './benign.server';\nconst client =")
+        .replace(
+            "const client =",
+            "import { value } from './benign.server';\nconst client =",
+        )
         .replace("handler(() => 1)", "handler(() => value())");
     let error = lower_many_server_functions_for_file(&runtime, Syntax::Ts, "action.ts")
         .expect_err("shared provider with runtime import must be rejected");
-    assert!(error.to_string().contains("shared dynamic middleware cannot use runtime imports"));
+    assert!(
+        error
+            .to_string()
+            .contains("shared dynamic middleware cannot use runtime imports")
+    );
 
-    let inline_type = source.replace("const client =", "import { type Payload } from './types';\nconst client =");
+    let inline_type = source.replace(
+        "const client =",
+        "import { type Payload } from './types';\nconst client =",
+    );
     let error = lower_many_server_functions_for_file(&inline_type, Syntax::Ts, "action.ts")
         .expect_err("inline type import is conservatively treated as a runtime import");
-    assert!(error.to_string().contains("shared dynamic middleware cannot use runtime imports"));
+    assert!(
+        error
+            .to_string()
+            .contains("shared dynamic middleware cannot use runtime imports")
+    );
 
-    let type_only = source.replace("const client =", "import type { Payload } from './types';\nconst client =");
+    let type_only = source.replace(
+        "const client =",
+        "import type { Payload } from './types';\nconst client =",
+    );
     assert!(lower_many_server_functions_for_file(&type_only, Syntax::Ts, "action.ts").is_ok());
     let nonshared = r"
         import { createServerFn } from '@tanstack/react-start';
@@ -2352,9 +2929,7 @@ fn projects_proven_whole_array_predicate_aliases_in_source_order() {
         &lowered.providers[0].provider.code,
     ] {
         let client = code.find("const client =").unwrap();
-        let flag = code
-            .find("const flag = (true /* snapshot */);")
-            .unwrap();
+        let flag = code.find("const flag = (true /* snapshot */);").unwrap();
         let group = code.find(".middleware(flag ? [client] : [])").unwrap();
         let pick = code.find("const pick = (flag);").unwrap();
         let action = code.find(".middleware(pick ? [group] : [client])").unwrap();

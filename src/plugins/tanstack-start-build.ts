@@ -2358,6 +2358,9 @@ export async function buildTanStackStart({
   provisionalMiddlewareFiles?: Set<string>;
 }) {
   root = resolve(root);
+  if (flight?.streaming !== undefined && flight.streaming !== "upstream") {
+    throw new Error('Forge TanStack Start: flight.streaming must be "upstream"');
+  }
   if (
     flightDevGeneration !== undefined &&
     (!flight || !/^[a-f0-9]{32}$/.test(flightDevGeneration))
@@ -2678,9 +2681,17 @@ export async function buildTanStackStart({
               continue;
             }
             const node = value as Record<string, unknown>;
-            const source = node.source as { value?: unknown } | undefined;
+            const source = node.source as { type?: unknown; value?: unknown } | undefined;
             const callee = node.callee as { type?: unknown } | undefined;
-            const args = node.arguments as { value?: unknown }[] | undefined;
+            const args = node.arguments as { type?: unknown; value?: unknown }[] | undefined;
+            if (
+              (node.type === "ImportExpression" &&
+                (source?.type !== "StringLiteral" || typeof source.value !== "string")) ||
+              (node.type === "CallExpression" &&
+                callee?.type === "Import" &&
+                (args?.[0]?.type !== "StringLiteral" || typeof args[0].value !== "string"))
+            )
+              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
             const specifiers = node.specifiers as
               | { importKind?: unknown; exportKind?: unknown }[]
               | undefined;
@@ -2750,6 +2761,16 @@ export async function buildTanStackStart({
       !!refresh,
       flightProviderParcelGeneration,
     ));
+  const flightIsbot =
+    flight?.streaming === "upstream"
+      ? createRequire(
+          createRequire(
+            createRequire(resolve(root, "package.json")).resolve(
+              "@tanstack/react-start/package.json",
+            ),
+          ).resolve("@tanstack/react-router/package.json"),
+        ).resolve("isbot")
+      : undefined;
   const resolver = () =>
     registrations.length
       ? `
@@ -3155,25 +3176,41 @@ export async function buildTanStackStart({
         import { createStartHandler, StartServer, defaultStreamHandler } from "@tanstack/react-start/server";
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
+        ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
         const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
           const formState = router.options.additionalContext?.serverContext?.__forgeNativeFormState;
           const formExecuted = router.options.additionalContext?.serverContext?.__forgeNativeFormExecuted;
           try {
+            ${flightIsbot ? "request.signal.throwIfAborted(); let rendererTeardown = false;" : ""}
             const options = {
               signal: request.signal, nonce: router.options.ssr?.nonce, formState,
-              progressiveChunkSize: ${rsc.mayRenderActions} || formState || formPaths.has(new URL(request.url).pathname) ? Infinity : undefined,
+              progressiveChunkSize: ${flightIsbot ? "Infinity" : `${rsc.mayRenderActions} || formState || formPaths.has(new URL(request.url).pathname) ? Infinity : undefined`},
               bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + await encodeFlightFormState(formState) + ";",
+              ${flightIsbot ? 'onError: (error, info) => { if (!rendererTeardown && !request.signal.aborted) console.error("Error in renderToReadableStream:", error, info); },' : ""}
             };
             const stream = await renderToReadableStream(<StartServer router={router} />, options);
-            if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
+            ${
+              flightIsbot
+                ? `const rendererAbort = isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
+            const responseStream = transformReadableStreamWithRouter(router, stream, {
+              signal: request.signal, rendererSafePoint: "script-close",
+              onAbort: (reason) => { rendererTeardown = true; rendererAbort?.abort(reason); },
+            });
+            if (rendererAbort) await waitForRequest(stream.allReady, rendererAbort.signal);`
+                : `if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
               await waitForRequest(stream.allReady, request.signal);
+            }`
             }
             if (formState || formExecuted) responseHeaders.set("cache-control", "no-store");
-            return createSsrStreamResponse(router, new Response(transformReadableStreamWithRouter(router, stream, {
+            return createSsrStreamResponse(router, new Response(${
+              flightIsbot
+                ? "responseStream"
+                : `transformReadableStreamWithRouter(router, stream, {
               signal: request.signal, rendererSafePoint: "script-close",
-            }), { status: getSsrStatus(router), headers: responseHeaders }));
+            })`
+            }, { status: getSsrStatus(router), headers: responseHeaders }));
           } catch (error) {
             router.serverSsr?.cleanup();
             throw error;
