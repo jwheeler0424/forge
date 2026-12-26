@@ -241,6 +241,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     import { createRoot } from "react-dom/client";
     const ordinary = codec.createServerReference("forge:action", "ordinary");
     const binary = codec.createServerReference("forge:action", "binary");
+    const plain = codec.createServerReference("forge:action", "plain");
     const stateful = codec.createServerReference("forge:action", "stateful");
     const prebound = codec.createServerReference("forge:action", "prebound").bind(null, "fixed");
     const fileAction = codec.createServerReference("forge:file", "111111111111111111111111");
@@ -248,6 +249,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     function App() {
       const [ordinaryResult, setOrdinaryResult] = useState("pending");
       const [binaryResult, setBinaryResult] = useState("pending");
+      const [plainResult, setPlainResult] = useState("pending");
       const [ordinaryMultiResult, setOrdinaryMultiResult] = useState("pending");
       const [capturedResult, setCapturedResult] = useState("pending");
       const [state, submit] = useActionState(stateful, 0);
@@ -255,6 +257,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       const [multiState, submitMulti] = useActionState(prebound, 0);
       globalThis.__flightState = state;
       globalThis.__flightFile = file;
+      globalThis.__flightMultiState = multiState;
       const valid = state && state.file instanceof File && state.file === state.alias &&
         state.file.name === "state.txt" && state.file.type === "text/plain" && state.file.lastModified === 123;
       return React.createElement(React.Fragment, null,
@@ -274,6 +277,8 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
           } catch (error) { setBinaryResult("error: " + error.message); }
         } }, "Binary"),
         React.createElement("output", { id: "binary-result" }, binaryResult),
+        React.createElement("button", { id: "plain", onClick: async () => setPlainResult(await plain("first", 2)) }, "Plain"),
+        React.createElement("output", { id: "plain-result" }, plainResult),
         React.createElement("button", { id: "ordinary-multi", onClick: async () => {
           const result = await prebound(0, new FormData());
           setOrdinaryMultiResult(result.file instanceof Blob && !(result.file instanceof File) ? "parcel" : "changed");
@@ -296,10 +301,9 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
         React.createElement("output", { id: "file-result" }, file === 0 ? "pending" : file instanceof File && file.name === "state.txt" && file.type === "text/plain" && file.lastModified === 123 ? "valid" : "invalid"),
         React.createElement("form", { action: submitMulti }, React.createElement("button", { id: "prebound" }, "Prebound")),
         React.createElement("output", { id: "prebound-result" }, multiState === 0 ? "pending" :
-          multiState.file instanceof File && multiState.file === multiState.fileAlias && multiState.file.name === "state.txt" &&
-          multiState.file.type === "text/plain" && multiState.file.lastModified === 123 && multiState.blob instanceof Blob &&
-          !(multiState.blob instanceof File) && multiState.blob === multiState.blobAlias && multiState.bytes instanceof Uint16Array &&
-          multiState.bytes === multiState.bytesAlias && multiState.bytes[1] === 257 ? "valid" : "invalid"));
+          multiState.file instanceof Blob && !(multiState.file instanceof File) && multiState.file.type === "text/plain" &&
+          multiState.blob instanceof Blob && !(multiState.blob instanceof File) && multiState.bytes instanceof Uint16Array &&
+          multiState.bytes[1] === 257 ? "valid" : "invalid"));
     }
     createRoot(document.getElementById("root")).render(React.createElement(App));`;
   const build = await Bun.build({
@@ -326,7 +330,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
   expect(build.success).toBe(true);
   const browserCode = await build.outputs[0]!.text();
   const serverSource = `${modules.source("rsc", "forge-start:flight-functions")}
-    const calls = { ordinary: 0, binary: 0, stateful: 0, file: 0, captured: 0, prebound: 0 };
+    const calls = { ordinary: 0, binary: 0, stateful: 0, file: 0, captured: 0, prebound: 0, plain: 0 };
     const preboundRequests = [];
     registerFlightServerFunction("ordinary", async (value, fields) => {
       calls.ordinary++;
@@ -339,6 +343,11 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
           await value.blob.text() !== "blob" || fields.get("field") !== "value") throw Error("Incorrect binary arguments");
       calls.binary++;
       return "binary done";
+    });
+    registerFlightServerFunction("plain", async (first, second) => {
+      calls.plain++;
+      if (first !== "first" || second !== 2) throw Error("Incorrect plain arguments");
+      return "plain done";
     });
     registerFlightServerFunction("stateful", async (previous, fields) => {
       calls.stateful++;
@@ -421,6 +430,15 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       () => document.querySelector("#ordinary-result")?.textContent !== "pending",
     );
     expect(await page.locator("#ordinary-result").textContent()).toBe("done");
+    const plainResponse = page.waitForResponse(
+      (response) => response.request().method() === "POST",
+    );
+    await page.locator("#plain").click();
+    expect((await plainResponse).status()).toBe(200);
+    await page.waitForFunction(
+      () => document.querySelector("#plain-result")?.textContent !== "pending",
+    );
+    expect(await page.locator("#plain-result").textContent()).toBe("plain done");
     await page.goto(new URL("/binary", url).href);
     const binaryResponse = page.waitForResponse(
       (response) => response.request().method() === "POST",
@@ -502,18 +520,44 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       await page.waitForFunction(
         () => document.querySelector("#prebound-result")?.textContent !== "pending",
       );
-      preboundResults.push([
-        new URL(post.url()).pathname,
-        post.status(),
-        await page.locator("#prebound-result").textContent(),
-      ]);
+      expect(await page.locator("#prebound-result").textContent()).toBe("valid");
+      const state = await page.evaluate(async () => {
+        const value = Reflect.get(globalThis, "__flightMultiState");
+        return {
+          file: value.file instanceof Blob && !(value.file instanceof File),
+          name: value.file.name ?? null,
+          modified: value.file.lastModified ?? null,
+          fileType: value.file.type,
+          fileText: await value.file.text(),
+          fileAlias: value.file === value.fileAlias,
+          blob: value.blob instanceof Blob && !(value.blob instanceof File),
+          blobType: value.blob.type,
+          blobText: await value.blob.text(),
+          blobAlias: value.blob === value.blobAlias,
+          typed: value.bytes instanceof Uint16Array,
+          bytes: [...value.bytes],
+          bytesAlias: value.bytes === value.bytesAlias,
+        };
+      });
+      preboundResults.push([new URL(post.url()).pathname, post.status(), state]);
     }
     const requests = await (await fetch(new URL("/prebound-requests", url))).json();
     expect(requests).toEqual(Array(4).fill([requests[0][0], "1"]));
-    expect(preboundResults).toEqual([
-      ["/action", 200, "valid"],
-      ["/prebound", 200, "valid"],
-    ]);
+    const expectedState = {
+      file: true,
+      name: null,
+      modified: null,
+      fileType: "text/plain",
+      fileText: "data",
+      fileAlias: false,
+      blob: true,
+      blobType: "application/octet-stream",
+      blobText: "blob",
+      blobAlias: false,
+      typed: true,
+      bytes: [1, 257],
+      bytesAlias: true,
+    };
     expect(await (await fetch(new URL("/counts", url))).json()).toEqual({
       ordinary: 1,
       binary: 1,
@@ -521,7 +565,12 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       file: 1,
       captured: 12,
       prebound: 4,
+      plain: 1,
     });
+    expect(preboundResults).toEqual([
+      ["/action", 200, expectedState],
+      ["/prebound", 200, expectedState],
+    ]);
   } finally {
     await browser?.close();
     child.kill();

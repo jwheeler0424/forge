@@ -51,7 +51,7 @@ test.each([
   [false, true, true],
   [true, true, true],
 ])(
-  "production Flight progressively submits binary state and hydrates without replay (mapped: %s, transition: %s, prebound: %s)",
+  "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s; prebound rejection: no retries within 500ms)",
   async (mapped, transition, prebound) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-progressive-binary-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
@@ -79,14 +79,23 @@ test.each([
           join(root, "src/native-form-action.ts"),
           `"use server";
         export async function increment(${prebound ? "fixed, " : ""}previous, fields) {
+          globalThis.__progressiveBinaryAttempts = (globalThis.__progressiveBinaryAttempts ?? 0) + 1;
           ${prebound ? 'if (fixed !== "fixed") throw Error("Invalid binding");' : ""}
+          if (fields.get("intent") !== "increment") {
+            globalThis.__progressiveBinaryFailure = "Invalid intent";
+            throw Error("Invalid intent");
+          }
             if (!(${transition} && previous.count === 0) && (!(previous.file instanceof File) || previous.file !== previous.alias ||
               previous.file.name !== "state.txt" || previous.file.lastModified !== 123 ||
               await previous.file.text() !== "contents" || !(previous.bytes instanceof Uint16Array) ||
-              previous.bytes[1] !== 257) || fields.get("intent") !== "increment") throw Error("Invalid state");
+              previous.bytes[1] !== 257${prebound ? " || !(previous.blob instanceof Blob) || previous.blob !== previous.blobAlias || previous.bytes !== previous.bytesAlias" : ""})) {
+            globalThis.__progressiveBinaryFailure = "Invalid binary state";
+            throw Error("Invalid binary state");
+          }
           globalThis.__progressiveBinaryCalls = (globalThis.__progressiveBinaryCalls ?? 0) + 1;
           const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
-          return { file, alias: file, bytes: new Uint16Array([1, 257]), count: previous.count + 1 };
+          ${prebound ? 'const blob = new Blob(["blob"]), bytes = new Uint16Array([1, 257]);' : ""}
+          return ${prebound ? "{ file, alias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes, count: previous.count + 1 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: previous.count + 1 }"};
         }`,
         ),
         Bun.write(
@@ -95,7 +104,7 @@ test.each([
         import { renderServerComponent } from "@tanstack/react-start/rsc";
         import { increment } from "./native-form-action";
         import { Form } from "../counter";
-        export const renderFlight = () => renderServerComponent(<Form action={increment} />);`,
+        export const renderFlight = () => renderServerComponent(<Form action={${prebound ? 'increment.bind(null, "fixed")' : "increment"}} />);`,
         ),
         Bun.write(
           join(root, "counter.tsx"),
@@ -103,12 +112,16 @@ test.each([
         import { useActionState, useEffect, useState } from "react";
         export function Form({ action }) {
           const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
-          const [bound] = useState(() => action.bind(null, "fixed"));
-          const [state, submit] = useActionState(${prebound ? "bound" : "action"}, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
+          const [state, submit] = useActionState(action, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
-          const valid = (${transition} && state.count === 0) || (state.file instanceof File && state.file === state.alias && state.file.name === "state.txt" &&
-            state.file.lastModified === 123 && state.bytes instanceof Uint16Array && state.bytes[1] === 257);
+          ${prebound ? "globalThis.__progressiveBinaryState = state;" : ""}
+          const valid = (${transition} && state.count === 0) || (${prebound} && state.count > 1 ?
+            state.file instanceof Blob && !(state.file instanceof File) && state.file.type === "text/plain" && state.file.name === undefined &&
+            state.file.lastModified === undefined && state.alias === null && state.blob instanceof Blob && !(state.blob instanceof File) && state.blobAlias === null &&
+            state.bytes instanceof Uint16Array && state.bytes === state.bytesAlias && state.bytes[1] === 257 :
+            state.file instanceof File && state.file === state.alias && state.file.name === "state.txt" &&
+            state.file.lastModified === 123 && state.bytes instanceof Uint16Array && state.bytes[1] === 257${prebound ? " && state.blob instanceof Blob && state.blob === state.blobAlias && state.bytes === state.bytesAlias" : ""});
           return <form action={submit}><input name="intent" value="increment" readOnly />
             <output id="binary-result">{valid ? state.count : "invalid"}</output>
             <button data-hydrated={hydrated}>Increment</button></form>;
@@ -123,7 +136,7 @@ test.each([
           ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
           : flight,
       });
-      child = Bun.spawn(
+      const serverProcess = Bun.spawn(
         [
           process.execPath,
           "--no-install",
@@ -133,23 +146,33 @@ test.each([
       import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
         if (new URL(request.url).pathname === "/calls") return Response.json(globalThis.__progressiveBinaryCalls ?? 0);
+        if (new URL(request.url).pathname === "/attempts") return Response.json(globalThis.__progressiveBinaryAttempts ?? 0);
+        if (new URL(request.url).pathname === "/failure") return Response.json(globalThis.__progressiveBinaryFailure ?? null);
         return handler.fetch(request);
       } });
       console.log(server.url.href);`,
         ],
         { stdout: "pipe", stderr: "inherit" },
       );
-      const url = new TextDecoder().decode((await child.stdout.getReader().read()).value).trim();
+      child = serverProcess;
+      const url = new TextDecoder()
+        .decode((await serverProcess.stdout.getReader().read()).value)
+        .trim();
       browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
       const context = await browser.newContext();
       const page = await context.newPage();
       page.setDefaultTimeout(8_000);
       const errors: string[] = [];
       const posts: string[] = [];
+      const consoleErrors: string[] = [];
+      const failedRequests: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      page.on("requestfailed", (request) =>
-        errors.push(request.failure()?.errorText ?? "request failed"),
-      );
+      page.on("console", (message) => {
+        if (message.type() === "error") consoleErrors.push(message.text());
+      });
+      page.on("requestfailed", (request) => {
+        if (request.method() === "POST") failedRequests.push(request.failure()?.errorText ?? "");
+      });
       page.on("request", (request) => {
         if (request.method() === "POST") posts.push(request.url());
       });
@@ -174,12 +197,7 @@ test.each([
       });
       const native = page.waitForResponse((value) => value.request().method() === "POST");
       await page.getByRole("button", { name: "Increment" }).click();
-      const nativeResponse = await native.catch((error) => {
-        throw new Error(
-          `Native submission failed: ${error.message}; posts=${JSON.stringify(posts)}; errors=${JSON.stringify(errors)}`,
-        );
-      });
-      expect(nativeResponse.status()).toBe(200);
+      expect((await native).status()).toBe(200);
       await page.locator('button[data-hydrated="true"]').waitFor();
       expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "1" : "3");
       expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 1 : 3);
@@ -187,12 +205,181 @@ test.each([
       await page.getByRole("button", { name: "Increment" }).click();
       expect((await enhanced).status()).toBe(200);
       await page.waitForFunction(
-        (expected) => document.querySelector("#binary-result")?.textContent === expected,
-        prebound ? "2" : "4",
+        (previous) => document.querySelector("#binary-result")?.textContent !== previous,
+        prebound ? "1" : "3",
       );
       expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 2 : 4);
       expect(posts).toHaveLength(prebound ? 2 : 4);
       expect(errors).toEqual([]);
+      expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "2" : "4");
+      if (prebound) {
+        expect(
+          await page.evaluate(async () => {
+            const state = Reflect.get(globalThis, "__progressiveBinaryState");
+            return [
+              await state.file.text(),
+              state.alias == null ? null : await state.alias.text(),
+              await state.blob.text(),
+              state.blobAlias == null ? null : await state.blobAlias.text(),
+            ];
+          }),
+        ).toEqual(["contents", null, "blob", null]);
+        const nextEnhanced = page.waitForResponse((value) => value.request().method() === "POST");
+        await page.getByRole("button", { name: "Increment" }).click();
+        const failed = await nextEnhanced;
+        const retryObservationMs = 500;
+        await page.waitForTimeout(retryObservationMs);
+        expect(failed.status()).toBe(500);
+        expect(await failed.text()).toBe("");
+        expect(await (await fetch(new URL("/failure", url))).json()).toBe("Invalid binary state");
+        expect(await (await fetch(new URL("/attempts", url))).json()).toBe(3);
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
+        expect(posts).toHaveLength(3);
+        expect(errors).toEqual([]);
+        expect(failedRequests).toEqual([]);
+        expect(consoleErrors).toEqual([
+          "Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
+          expect.stringMatching(
+            /^Error: Forge Flight Server Function request failed: 500\n    at http:\/\/127\.0\.0\.1:\d+\/_forge\/start\/forge-flight-client\.js:\d+:\d+$/,
+          ),
+        ]);
+      }
+      await context.close();
+    } finally {
+      await browser?.close();
+      child?.kill();
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.each([false, true])(
+  "production Flight submits stable pre-bound scalar state repeatedly (mapped: %s)",
+  async (mapped) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-prebound-scalar-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      if (mapped) {
+        const routerPath = join(root, "src/router.tsx");
+        const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+        await Bun.write(
+          routerPath,
+          router.replace(
+            '  path: "/",\n  staleTime: Infinity,',
+            '  path: "/",\n  ...nativeFormRouteOptions({ POST: ({ request, next }) => delegateNativeForm(request, next) }),\n  staleTime: Infinity,',
+          ),
+        );
+      }
+      await Promise.all([
+        Bun.write(
+          join(root, "src/native-form-action.ts"),
+          `"use server";
+          export async function increment(fixed, previous, fields) {
+            const calls = globalThis.__preboundScalarCalls ?? 0;
+            if (fixed !== "fixed" || previous !== calls || fields.get("intent") !== "increment") throw Error("Invalid scalar state");
+            globalThis.__preboundScalarCalls = calls + 1;
+            return calls + 1;
+          }`,
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `import { renderServerComponent } from "@tanstack/react-start/rsc";
+          import { increment } from "./native-form-action";
+          import { Form } from "../counter";
+          export const renderFlight = () => renderServerComponent(<Form action={increment.bind(null, "fixed")} />);`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+          import { useActionState, useEffect, useState } from "react";
+          export function Form({ action }) {
+            const [state, submit] = useActionState(action, 0, "/");
+            const [hydrated, setHydrated] = useState(false);
+            useEffect(() => setHydrated(true), []);
+            return <form action={submit}><input name="intent" value="increment" readOnly />
+              <output id="scalar-result">{state}</output><button data-hydrated={hydrated}>Increment</button></form>;
+          }`,
+        ),
+      ]);
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: mapped
+          ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
+          : flight,
+      });
+      const serverProcess = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+          const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+            if (new URL(request.url).pathname === "/calls") return Response.json(globalThis.__preboundScalarCalls ?? 0);
+            return handler.fetch(request);
+          } });
+          console.log(server.url.href);`,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      child = serverProcess;
+      const url = new TextDecoder()
+        .decode((await serverProcess.stdout.getReader().read()).value)
+        .trim();
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.setDefaultTimeout(8_000);
+      const errors: string[] = [];
+      const posts: string[] = [];
+      const failedRequests: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error") errors.push(message.text());
+      });
+      page.on("request", (request) => {
+        if (request.method() === "POST") posts.push(request.url());
+      });
+      page.on("requestfailed", (request) => {
+        if (request.method() === "POST") failedRequests.push(request.failure()?.errorText ?? "");
+      });
+      const devtools = await context.newCDPSession(page);
+      await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+      await page.goto(url);
+      expect(await page.locator("#scalar-result").textContent()).toBe("0");
+      expect(await page.locator('input[name^="$ACTION_REF_"]').count()).toBe(1);
+      await page.route("**/*", async (route) => {
+        if (route.request().method() === "POST")
+          await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+        await route.continue();
+      });
+      for (const count of [1, 2, 3]) {
+        const submitted = page.waitForResponse(
+          (response) => response.request().method() === "POST",
+        );
+        await page.getByRole("button", { name: "Increment" }).click();
+        expect((await submitted).status()).toBe(200);
+        if (count === 1) await page.locator('button[data-hydrated="true"]').waitFor();
+        await page.waitForFunction(
+          (expected) => document.querySelector("#scalar-result")?.textContent === expected,
+          String(count),
+        );
+        expect(await (await fetch(new URL("/calls", url))).json()).toBe(count);
+      }
+      expect(posts).toHaveLength(3);
+      expect(errors).toEqual([]);
+      expect(failedRequests).toEqual([]);
       await context.close();
     } finally {
       await browser?.close();
@@ -272,7 +459,7 @@ test.each([false, true])(
           ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
           : flight,
       });
-      child = Bun.spawn(
+      const serverProcess = Bun.spawn(
         [
           process.execPath,
           "--no-install",
@@ -288,7 +475,10 @@ test.each([false, true])(
         ],
         { stdout: "pipe", stderr: "inherit" },
       );
-      const url = new TextDecoder().decode((await child.stdout.getReader().read()).value).trim();
+      child = serverProcess;
+      const url = new TextDecoder()
+        .decode((await serverProcess.stdout.getReader().read()).value)
+        .trim();
       browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
       const context = await browser.newContext();
       const page = await context.newPage();

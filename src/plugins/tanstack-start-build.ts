@@ -264,7 +264,7 @@ function hasUnprovenFlightUse(
       return true;
     if (value.type === "Identifier") {
       if (value.name === "Infinity" && !scope.getBinding("Infinity")) return true;
-      const binding = value.name && scope.getBinding(value.name);
+      const binding = value.name ? scope.getBinding(value.name) : undefined;
       return !!(
         binding?.constant &&
         binding.path.node.type === "VariableDeclarator" &&
@@ -290,7 +290,7 @@ function hasUnprovenFlightUse(
     options.properties?.every((property) => {
       if (property.type === "SpreadElement") {
         const call = property.argument;
-        const binding = call?.callee?.name && scope.getBinding(call.callee.name);
+        const binding = call?.callee?.name ? scope.getBinding(call.callee.name) : undefined;
         const handlers = call?.arguments?.[0];
         return !!(
           call?.type === "CallExpression" &&
@@ -300,7 +300,7 @@ function hasUnprovenFlightUse(
           call.arguments?.length === 1 &&
           handlers?.type === "ObjectExpression" &&
           handlers.properties?.length === 1 &&
-          handlers.properties[0].type === "ObjectProperty" &&
+          handlers.properties[0]?.type === "ObjectProperty" &&
           !handlers.properties[0].computed &&
           handlers.properties[0].key?.name === "POST" &&
           typeof handlers.properties[0].value === "object" &&

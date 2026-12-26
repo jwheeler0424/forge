@@ -1239,16 +1239,23 @@ test("validates native form state and opaque keys before invoking either dispatc
   }).source("rsc", "forge-start:flight-functions");
   const script = `${generated}
     let calls = 0;
-    registerFlightServerFunction("submit", async (previous) => {
+    const preBoundCalls = [];
+    registerFlightServerFunction("submit", async (...args) => {
       calls++;
+      if (args.length === 3) {
+        preBoundCalls.push([args[0], args[1], [...args[2].entries()]]);
+        return "pre-bound-result";
+      }
+      const previous = args[0];
       if (Object.is(previous, -0)) return "negative-zero";
       if (previous && Object.is(previous.nested, -0)) return "nested-negative-zero";
       if (typeof previous === "bigint" || (typeof previous === "number" && !Number.isFinite(previous))) return String(previous);
       return JSON.stringify(previous);
     });
     sealFlightServerFunctions();
-    async function submit(kind, bound, key = "p/other?query=1#fragment", origin = "https://example.test", actionId = ${JSON.stringify(id)}) {
+    async function submit(kind, bound, key = "p/other?query=1#fragment", origin = "https://example.test", actionId = ${JSON.stringify(id)}, returnState = false) {
       const fields = new FormData();
+      fields.set("amount", "3");
       fields.set("$ACTION_REF_forge", "");
       fields.set("$ACTION_forge:0", JSON.stringify({ id: actionId, bound: "$@1" }));
       fields.set("$ACTION_forge:1", bound);
@@ -1256,19 +1263,20 @@ test("validates native form state and opaque keys before invoking either dispatc
       const request = new Request("https://example.test/form", { method: "POST", headers: { origin }, body: fields });
       const result = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
       const state = kind === "registered" ? result.formState : result;
-      return state instanceof Response ? state.status : result.response ? result.response.status : state?.[0];
+      return state instanceof Response ? state.status : result.response ? result.response.status : returnState ? state : state?.[0];
     }
     const results = {};
     for (const kind of ["registered", "configured"]) {
       const valid = [];
       for (const bound of ['[0]', '[-0]', '[{"nested":-0}]', '["$-0"]', '["$$-0"]', '[true]', '[null]', '["$Infinity"]', '["$-Infinity"]', '["$NaN"]', '["$n42"]', '["$n0"]', '["$n-42"]', '["$D2024-02-29T00:00:00.000Z"]', '[{}]', '[[]]']) valid.push(await submit(kind, bound));
+      const preBound = await submit(kind, '[1,2]', undefined, undefined, undefined, true);
       const invalid = [];
-      for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,2]', '["$D2024-02-31T00:00:00.000Z"]', '["$n-0"]', '[{"nested":"$D2024-02-31T00:00:00.000Z"}]', '[{"nested":"$n-0"}]']) invalid.push(await submit(kind, bound));
+      for (const bound of ['[1e400]', '["$@1"]', '[]', '[1,"$@1"]', '["$D2024-02-31T00:00:00.000Z"]', '["$n-0"]', '[{"nested":"$D2024-02-31T00:00:00.000Z"}]', '[{"nested":"$n-0"}]']) invalid.push(await submit(kind, bound));
       const keys = [];
       for (const key of ["", "ordinary", "k" + "1".repeat(33), "p" + "x".repeat(2048)]) keys.push(await submit(kind, '[0]', key));
-      results[kind] = { valid, invalid, keys, crossOrigin: await submit(kind, '[0]', 'k1234567890123456789', 'https://other.test'), unknown: await submit(kind, '[0]', 'k1234567890123456789', 'https://example.test', 'forge:action#missing') };
+      results[kind] = { valid, preBound, invalid, keys, crossOrigin: await submit(kind, '[0]', 'k1234567890123456789', 'https://other.test'), unknown: await submit(kind, '[0]', 'k1234567890123456789', 'https://example.test', 'forge:action#missing') };
     }
-    console.log(JSON.stringify({ results, calls }));`;
+    console.log(JSON.stringify({ results, calls, preBoundCalls }));`;
   const process = Bun.spawn(["bun", "--no-env-file", "--conditions=react-server", "-"], {
     cwd: root,
     stdin: "pipe",
@@ -1302,6 +1310,7 @@ test("validates native form state and opaque keys before invoking either dispatc
       "{}",
       "[]",
     ],
+    preBound: ["pre-bound-result", "p/other?query=1#fragment", id, 1],
     invalid: Array(8).fill(400),
     keys: Array(4).fill(400),
     crossOrigin: 403,
@@ -1311,7 +1320,11 @@ test("validates native form state and opaque keys before invoking either dispatc
       registered: { ...expected, unknown: 404 },
       configured: { ...expected, unknown: 400 },
     },
-    calls: 32,
+    calls: 34,
+    preBoundCalls: [
+      [1, 2, [["amount", "3"]]],
+      [1, 2, [["amount", "3"]]],
+    ],
   });
 });
 

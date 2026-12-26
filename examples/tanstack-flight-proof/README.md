@@ -196,19 +196,26 @@ still accepts legacy string names with unpaired surrogates; File constructors ma
 normalize them differently across runtimes. No new v1 name representation is used.
 
 In production SSR on Bun, Flight-decoded references use a hybrid form encoder
-when no custom `encodeFormAction` is supplied. Exactly one inspectable,
-supported bound value can use the graph encoder, whether it is previous state
-or an ordinary bound argument. The encoded graph is limited to 32,768 bytes in
-addition to the codec and multipart limits above. Native state validation also
-applies graph limits to React's form-state tuple, including its metadata.
+when no custom `encodeFormAction` is supplied. One to 32 inspectable, supported
+bound values can use the graph encoder, for either `useActionState` or an
+ordinary bound action. For `useActionState(action.bind(null, ...fixed), initialState)`,
+previous state counts toward that limit, leaving at most 31 fixed arguments.
+The action receives fixed arguments, previous state, then submitted `FormData`;
+React's form-state tuple records the fixed-argument count. Use a stable server
+reference with the same action ID and fixed-argument count across rendering and
+hydration. The encoded graph is limited to 32,768 bytes in addition to the
+codec and multipart limits above. Native state validation also applies graph
+limits to React's form-state tuple, including its metadata.
 The [automatic form test](./automatic-native-form.test.ts) exercises File and
 typed-array state, shared references, and a transition to binary state without
 JavaScript, then hydration and an enhanced submission, for automatic and mapped
-forms. The [codec tests](./native-form-codec.test.ts) exercise ordinary
-single-bound binary graphs through registered and mapped dispatch.
+forms; it also covers that transition for an action with one fixed argument.
+The [codec tests](./native-form-codec.test.ts) cover multiple fixed arguments and
+restored arity, and ordinary multi-bound binary graphs through registered and
+mapped dispatch.
 
-Unbound actions use direct action metadata; multiple bound arguments and graphs
-that cannot be inspected or encoded fall back to React-compatible encoding.
+Unbound actions use direct action metadata; graphs that cannot be inspected or
+encoded fall back to React-compatible encoding.
 Fallback does not guarantee a usable progressive form: React's tested binary
 initial-state fallback requires JavaScript, and native validation still rejects
 binary values in React's native metadata. Bounded nested `undefined` is supported
@@ -236,18 +243,23 @@ accessors, or fail serialization after mutation. The [form codec tests](./native
 exercise rich values and Bun/Chrome codec interoperability; the browser fixture
 covers the narrower state listed above, not every codec type end to end.
 
-Hydrated ordinary calls can project multiple bounded arguments before the final
-`FormData`. The [codec tests](./native-form-codec.test.ts) exercise projected
-File and Blob arguments and shared identity through both the Flight endpoint
-and mapped dispatch. These arguments are distinct from ordinary uploaded file
-fields and from the progressive single-bound graph path described above.
+Hydrated calls, including pre-bound `useActionState`, can project multiple
+bounded arguments before the final `FormData`. The
+[codec tests](./native-form-codec.test.ts) exercise projected File and Blob
+arguments and shared identity through both the Flight endpoint and mapped
+dispatch. The response currently uses ordinary Parcel Flight rather than
+bounded result projection, and can lose File metadata or shared identity, or
+fail serialization after mutation. Even after a successful submission, that
+loss can cause the next submission to fail. These arguments are distinct from ordinary
+uploaded file fields and from native graph encoding.
 For projected captured calls, capture and ordinary-argument portions have
 separate 16 KiB budgets in addition to the 64 KiB total multipart limit.
 Enhanced captured calls do not make captured references valid native form targets.
 
 Previous state is validated before the action runs, but returned state is
 validated or serialized afterward. The preflight for a returned state's
-subsequent native submission is conservative and reserves multipart overhead.
+subsequent native submission includes the fixed arguments, is conservative,
+and reserves multipart overhead.
 An invalid, oversized, or unserializable result can fail the response after the
 action has already mutated data; failure does not imply rollback. Design
 mutations and retries accordingly.
