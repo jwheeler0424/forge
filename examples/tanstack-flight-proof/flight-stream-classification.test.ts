@@ -1,0 +1,287 @@
+import { expect, test } from "bun:test";
+import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import config from "./forge.config";
+
+test.each([
+  {
+    name: "unparenthesized direct loader",
+    loader: "loadFlight(abortController.signal)",
+    buffered: false,
+    late: false,
+  },
+  {
+    name: "parenthesized direct loader",
+    loader: "(loadFlight(abortController.signal))",
+    buffered: false,
+    late: false,
+  },
+  {
+    name: "nested parenthesized direct loader",
+    loader: "(((loadFlight(abortController.signal))))",
+    buffered: false,
+    late: false,
+  },
+  {
+    name: "parenthesized comma expression",
+    loader: "(loadFlight(abortController.signal), null)",
+    buffered: true,
+    late: false,
+  },
+  {
+    name: "parenthesized type assertion",
+    loader: "(loadFlight(abortController.signal) as unknown)",
+    buffered: true,
+    late: false,
+  },
+  {
+    name: "parenthesized callee",
+    loader: "(loadFlight)(abortController.signal)",
+    buffered: true,
+    late: false,
+  },
+  {
+    name: "parenthesized loader invoked after shell",
+    loader: "((loadFlight(abortController.signal)))",
+    buffered: true,
+    late: true,
+  },
+  {
+    name: "captured parent getter with unparenthesized root",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    parent: "rootRoute",
+  },
+  {
+    name: "captured parent getter with parenthesized root",
+    loader: "(loadFlight(abortController.signal))",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    parent: "((rootRoute))",
+  },
+  {
+    name: "captured parent getter before router import",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    parent: "rootRoute",
+    importLast: true,
+  },
+  {
+    name: "opaque captured parent getter",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    parent: "rootRoute",
+    opaque: true,
+  },
+  {
+    name: "router options getter captures loader",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    routerGetter: true,
+  },
+  {
+    name: "router options getter without receiver",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "get context() { return {}; },",
+  },
+  {
+    name: "computed router option",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: '["context"]: {},',
+  },
+  {
+    name: "spread router option",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "...{ context: {} },",
+  },
+  {
+    name: "eval named property",
+    loader: "loadFlight(abortController.signal)",
+    buffered: false,
+    late: false,
+    routerOption: "eval: true,",
+  },
+  {
+    name: "eval shorthand reference",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "context: { eval },",
+  },
+  {
+    name: "unrelated nested receiver",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    nestedReceiver: true,
+  },
+] as const)(
+  "Flight stream classification: $name",
+  async (scenario) => {
+    const { loader, buffered, late } = scenario;
+    const capturedParent = "capturedParent" in scenario && scenario.capturedParent;
+    const parent = "parent" in scenario ? scenario.parent : "rootRoute";
+    const importLast = "importLast" in scenario && scenario.importLast;
+    const opaque = "opaque" in scenario && scenario.opaque;
+    const routerGetter = "routerGetter" in scenario && scenario.routerGetter;
+    const routerOption = "routerOption" in scenario ? scenario.routerOption : "";
+    const nestedReceiver = "nestedReceiver" in scenario && scenario.nestedReceiver;
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-classification-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let url: string | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), {
+            recursive: true,
+          }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      const routerPath = join(root, "src/router.tsx");
+      const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+      const routerImport = router.match(
+        /import \{[\s\S]*?\} from "@tanstack\/react-router";\n/,
+      )![0];
+      const flightImport = router.match(/import \{[^\n]*\} from "forge-start:flight";\n/)![0];
+      await Promise.all([
+        Bun.write(
+          routerPath,
+          router
+            .replace(routerImport, importLast ? "" : routerImport)
+            .replace(flightImport, importLast ? "" : flightImport)
+            .replace("import { Suspense,", "import { use, Suspense,")
+            .replace(
+              "loader: ({ abortController }) => loadFlight(abortController.signal),",
+              `loader: ({ abortController }) => ${loader},`,
+            )
+            .replace(
+              "const plainRoute = createRoute({",
+              `
+            function DeferredStream({ getParent }) {
+              globalThis.__flightStarted.resolve();
+              use(globalThis.__flightGate.promise);
+              ${late ? `return use(globalThis.__lateFlight ??= ${routerGetter ? "globalThis.__capturedLoader" : `${capturedParent ? "getParent().children[0]" : "indexRoute"}.options.loader`}({ abortController: new AbortController() }));` : "return <p>stream resolved</p>;"}
+            }
+            const streamRoute = createRoute({
+              getParentRoute: () => ${parent},
+              path: "/stream",
+              ${nestedReceiver ? "meta: { method() { return this.value; } }," : ""}
+              ${capturedParent ? `get component() { const getParent = ${opaque ? 'eval("this.getParentRoute")' : "this.getParentRoute"}; return () => <Suspense fallback={<p>stream pending</p>}><DeferredStream getParent={getParent} /></Suspense>; }` : "component: () => <Suspense fallback={<p>stream pending</p>}><DeferredStream /></Suspense>,"}
+            });
+            const plainRoute = createRoute({`,
+            )
+            .replace("      plainRoute,", "      plainRoute,\n      streamRoute,")
+            .replace(
+              "    ]),\n  });",
+              `    ]),\n    ${routerGetter ? "get context() { globalThis.__capturedLoader = this.routeTree.children[0].options.loader; return {}; }," : routerOption}\n  });`,
+            ) + (importLast ? `\n${routerImport}${flightImport}` : ""),
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+        import { renderServerComponent } from "@tanstack/react-start/rsc";
+        import { increment } from "./native-form-action";
+        import { Form } from "../counter";
+        export const renderFlight = () => renderServerComponent(<Form action={increment} />);
+      `,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+        export function Form({ action }) { return <form action={action}><button>Submit</button></form>; }
+      `,
+        ),
+      ]);
+      const {
+        nativeForms: _nativeForms,
+        clientBoundary: _clientBoundary,
+        ...flight
+      } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight,
+      });
+      const serverProcess = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+      import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+      globalThis.__flightGate = Promise.withResolvers();
+      globalThis.__flightStarted = Promise.withResolvers();
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/started") return globalThis.__flightStarted.promise.then(() => new Response("started"));
+        if (path === "/release") { globalThis.__flightGate.resolve(); return new Response("released"); }
+        if (path === "/shutdown") { setTimeout(() => { server.stop(true); process.exit(0); }, 10); return new Response("stopping"); }
+        return handler.fetch(request);
+      } });
+      console.log(server.url.href);
+    `,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      child = serverProcess;
+      url = new TextDecoder().decode((await serverProcess.stdout.getReader().read()).value).trim();
+      const response = fetch(new URL("/stream", url));
+      await fetch(new URL("/started", url), {
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(
+        await Promise.race([
+          response.then(() => "responded"),
+          Bun.sleep(300).then(() => "waiting"),
+        ]),
+      ).toBe(buffered ? "waiting" : "responded");
+      if (!buffered) {
+        const reader = (await response).body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain("stream pending");
+        await fetch(new URL("/release", url));
+        const rest = await new Response(
+          new ReadableStream({
+            async pull(controller) {
+              const chunk = await reader.read();
+              if (chunk.done) controller.close();
+              else controller.enqueue(chunk.value);
+            },
+          }),
+        ).text();
+        expect(rest).toContain("stream resolved");
+      } else {
+        await fetch(new URL("/release", url));
+        expect(await (await response).text()).toContain(late ? "<form" : "stream resolved");
+      }
+    } finally {
+      if (url && child) {
+        await fetch(new URL("/release", url)).catch(() => undefined);
+        await fetch(new URL("/shutdown", url)).catch(() => undefined);
+      } else {
+        child?.kill();
+      }
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

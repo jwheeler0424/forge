@@ -230,6 +230,8 @@ function hasUnprovenFlightUse(
     consequent?: Node;
     alternate?: Node;
     computed?: boolean;
+    shorthand?: boolean;
+    properties?: Node[];
     specifiers?: Node[];
     importKind?: string;
   };
@@ -253,7 +255,26 @@ function hasUnprovenFlightUse(
   let declarations = 0;
   let routerDeclarations = 0;
   let unsafe = false;
+  const parentRouteOptions = new Set<Node>();
+  const thisReferences: Path[] = [];
   parse.loadScope()(ast, {
+    Identifier(identifierPath) {
+      const path = identifierPath as unknown as Path;
+      const parent = path.parentPath?.node;
+      if (
+        path.node.name === "eval" &&
+        !(
+          parent?.type === "ObjectProperty" &&
+          !parent.computed &&
+          !parent.shorthand &&
+          parent.key === path.node
+        )
+      )
+        unsafe = true;
+    },
+    ThisExpression(thisPath) {
+      thisReferences.push(thisPath as unknown as Path);
+    },
     ImportDeclaration(importPath) {
       const path = importPath as unknown as Path;
       if (inspectRouterAccess && path.node.source?.value === "@tanstack/react-router") {
@@ -294,7 +315,13 @@ function hasUnprovenFlightUse(
         }
         for (const reference of binding.referencePaths) {
           const call = reference.parentPath;
-          const loader = call?.parentPath;
+          let loaderBody = call;
+          while (
+            loaderBody?.parentPath?.node.type === "ParenthesizedExpression" &&
+            loaderBody.parentPath.node.expression === loaderBody.node
+          )
+            loaderBody = loaderBody.parentPath;
+          const loader = loaderBody?.parentPath;
           const property = loader?.parentPath;
           const object = property?.parentPath;
           const route = object?.parentPath;
@@ -304,7 +331,7 @@ function hasUnprovenFlightUse(
             call?.node.type !== "CallExpression" ||
             call.node.callee !== reference.node ||
             loader?.node.type !== "ArrowFunctionExpression" ||
-            loader.node.body !== call.node ||
+            loader.node.body !== loaderBody?.node ||
             property?.node.type !== "ObjectProperty" ||
             property.node.computed ||
             property.node.key?.name !== "loader" ||
@@ -392,6 +419,19 @@ function hasUnprovenFlightUse(
               continue;
             }
             if (!children || !rootBinding || !parent || !addChildren) continue;
+            if (routerOptions?.node.type === "ObjectExpression") {
+              parentRouteOptions.add(routerOptions.node);
+              if (
+                routerOptions.node.properties?.some(
+                  (property) =>
+                    property.type !== "ObjectProperty" ||
+                    property.computed ||
+                    property.key?.name === "__proto__" ||
+                    property.key?.value === "__proto__",
+                )
+              )
+                unsafe = true;
+            }
             const isTreeElement = (reference: Path) => {
               let current = reference;
               while (current.parentPath && current.parentPath.node !== parent.node) {
@@ -434,6 +474,8 @@ function hasUnprovenFlightUse(
                 continue;
               const parentProperty = rootParent?.parentPath;
               const routeOptions = parentProperty?.parentPath;
+              if (routeOptions?.node.type === "ObjectExpression")
+                parentRouteOptions.add(routeOptions.node);
               const childCall = routeOptions?.parentPath;
               const childFactoryName = childCall?.node.callee?.name;
               const childFactoryBinding = childFactoryName
@@ -479,6 +521,16 @@ function hasUnprovenFlightUse(
       }
     },
   });
+  for (const reference of thisReferences) {
+    let current: Path | undefined = reference;
+    while (current) {
+      if (parentRouteOptions.has(current.node)) {
+        unsafe = true;
+        break;
+      }
+      current = current.parentPath;
+    }
+  }
   return (
     unsafe ||
     declarations !== imports.filter(({ path }) => path === flightId).length ||

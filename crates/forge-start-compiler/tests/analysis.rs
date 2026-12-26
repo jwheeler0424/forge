@@ -1587,6 +1587,104 @@ fn projects_logical_combinations_of_proven_mixed_middleware_predicates() {
 }
 
 #[test]
+fn boolean_comparison_selectors_project_proven_operands() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next({ sendContext: { marker: 'client-effect' } }));
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-effect' } }));
+        const flag = true;
+        const choice = (flag === (!false)) !== (false || false);
+        export const first = createServerFn().middleware(choice ? [client, server] : [server]).handler(() => 'private-handler');
+        export const second = createServerFn().middleware((false !== true) === true ? [client] : [server]).handler(() => 'private-second');
+    ";
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    for code in [
+        &lowered.browser,
+        &lowered.ssr,
+        &lowered.providers[0].provider.code,
+    ] {
+        let flag = code.find("const flag = true;").unwrap();
+        let choice = code
+            .find("const choice = (flag === (!false)) !== (false || false);")
+            .unwrap();
+        let selector = code.find("choice ? [client, server] : [server]").unwrap();
+        assert!(flag < choice && choice < selector);
+    }
+    for caller in [&lowered.browser, &lowered.ssr] {
+        assert!(caller.contains("(false !== true) === true"));
+        assert!(!caller.contains("private-"));
+    }
+    let single = source.split_once("export const second").unwrap().0;
+    for code in [
+        lower_browser_caller(single, Syntax::Ts, "first-id".into()).unwrap(),
+        lower_ssr_caller(single, Syntax::Ts, "first-id").unwrap(),
+        lower_server_provider(single, Syntax::Ts, "first-id", "action.ts")
+            .unwrap()
+            .code,
+    ] {
+        assert!(code.contains("(flag === (!false)) !== (false || false)"));
+    }
+    for expression in [
+        "((flag === true) || globalThis.mustNotRun) === true",
+        "((flag === false) && globalThis.mustNotRun) === false",
+        "((flag !== false) || globalThis.mustNotRun) !== false",
+        "((flag !== true) && globalThis.mustNotRun) !== true",
+    ] {
+        let variant = single.replace("(flag === (!false)) !== (false || false)", expression);
+        let browser = lower_browser_caller(&variant, Syntax::Ts, "first-id".into()).unwrap();
+        let ssr = lower_ssr_caller(&variant, Syntax::Ts, "first-id").unwrap();
+        for code in [&browser, &ssr] {
+            assert!(code.contains(expression));
+            assert!(!code.contains("private-"));
+        }
+    }
+}
+
+#[test]
+fn boolean_comparison_selectors_reject_unsafe_operands_and_eager_aliases() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const flag = true;
+        const choice = (true || flag) === true;
+        export const first = createServerFn().middleware(choice ? [client] : []).handler(() => 1);
+    ";
+    for expression in [
+        "true === globalThis.getter",
+        "globalThis.getter !== true",
+        "true !== (false || globalThis.getter)",
+        "false === choose()",
+        "choose() !== false",
+        "(true || choose()) === true",
+        "true === (false && choose())",
+        "true == true",
+        "true != true",
+        "true === 1",
+    ] {
+        let unsupported = source.replace(
+            "(true || flag) === true",
+            &format!("flag && ({expression})"),
+        );
+        assert_eq!(
+            lower_many_server_functions_for_file(&unsupported, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::UnsupportedModule),
+            "{unsupported}"
+        );
+    }
+    let eager = source.replace("const flag = true;", "const flag = globalThis.getter;");
+    for result in [
+        lower_browser_caller(&eager, Syntax::Ts, "first-id".into()).map(|_| ()),
+        lower_ssr_caller(&eager, Syntax::Ts, "first-id").map(|_| ()),
+        lower_many_server_functions_for_file(&eager, Syntax::Ts, "action.ts").map(|_| ()),
+    ] {
+        assert_eq!(
+            result,
+            Err(ServerFunctionLoweringError::UnstableMiddlewarePredicate)
+        );
+    }
+}
+
+#[test]
 fn projects_shared_short_circuited_dynamic_predicates() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

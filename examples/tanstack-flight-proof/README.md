@@ -195,24 +195,29 @@ is rejected before action invocation. For compatibility, the v1 codec decoder
 still accepts legacy string names with unpaired surrogates; File constructors may
 normalize them differently across runtimes. No new v1 name representation is used.
 
-Progressive native submissions reject typed arrays, Blobs, and Files in previous
-or returned state and in ordinary bound arguments, although uploaded file fields are supported. React renders
-a JavaScript-only fallback for the tested binary initial states; the browser
-fixture verifies that no POST occurs without JavaScript. Root `undefined` previous
-state is accepted in React's native metadata; the automatic form fixture checks
-the no-JavaScript submission, hydration, and a subsequent enhanced submission.
-Nested `undefined` in progressive state metadata remains rejected, even though
-the structured form-state codec supports it. Native validation applies graph
-limits to React's form-state tuple, including its metadata, not just the
-application value.
+In production SSR on Bun, Flight-decoded references use a hybrid form encoder
+when no custom `encodeFormAction` is supplied. Exactly one inspectable,
+supported bound value can use the graph encoder, whether it is previous state
+or an ordinary bound argument. The encoded graph is limited to 32,768 bytes in
+addition to the codec and multipart limits above. Native state validation also
+applies graph limits to React's form-state tuple, including its metadata.
+The [automatic form test](./automatic-native-form.test.ts) exercises File and
+typed-array state, shared references, and a transition to binary state without
+JavaScript, then hydration and an enhanced submission, for automatic and mapped
+forms. The [codec tests](./native-form-codec.test.ts) exercise ordinary
+single-bound binary graphs through registered and mapped dispatch.
 
-An experimental [graph encoder proof](./native-form-codec.test.ts) explicitly
-installs `createFlightFormActionEncoder` on a React server reference. Its
-isolated Chrome harness submits bounded File, Blob, and typed-array state without
-JavaScript, resumes it, and submits again after hydration, including shared
-references. Production does not automatically select this encoder; the
-progressive binary restrictions above still apply to the automatic form path.
-This proof is not a supported automatic configuration or general parity claim.
+Unbound actions use direct action metadata; multiple bound arguments and graphs
+that cannot be inspected or encoded fall back to React-compatible encoding.
+Fallback does not guarantee a usable progressive form: React's tested binary
+initial-state fallback requires JavaScript, and native validation still rejects
+binary values and nested `undefined` in React's native metadata. Root
+`undefined` previous state is tested without JavaScript, through hydration, and
+in an enhanced submission. Direct-import references and other paths may use
+different encoders. Flight can turn a server-supplied `File` into a `Blob`,
+losing its name and `lastModified` before form encoding. The separately
+installed encoder in the [graph encoder proof](./native-form-codec.test.ts)
+and the automatic cases do not establish general parity.
 
 For hydrated Flight calls with two arguments ending in `FormData`, Forge marks
 the request for bounded form-state projection, even when previous state is
@@ -233,7 +238,7 @@ Hydrated ordinary calls can project multiple bounded arguments before the final
 `FormData`. The [codec tests](./native-form-codec.test.ts) exercise projected
 File and Blob arguments and shared identity through both the Flight endpoint
 and mapped dispatch. These arguments are distinct from ordinary uploaded file
-fields; the tests do not establish no-JavaScript binary bound-argument support.
+fields and from the progressive single-bound graph path described above.
 For projected captured calls, capture and ordinary-argument portions have
 separate 16 KiB budgets in addition to the 64 KiB total multipart limit.
 Enhanced captured calls do not make captured references valid native form targets.

@@ -43,6 +43,151 @@ async function runGeneratedFlightScript(source: string) {
   }
 }
 
+test.each([
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+])(
+  "production Flight progressively submits binary state and hydrates without replay (mapped: %s, transition: %s)",
+  async (mapped, transition) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-progressive-binary-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      if (mapped) {
+        const routerPath = join(root, "src/router.tsx");
+        const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+        await Bun.write(
+          routerPath,
+          router.replace(
+            '  path: "/",\n  staleTime: Infinity,',
+            '  path: "/",\n  ...nativeFormRouteOptions({ POST: ({ request, next }) => delegateNativeForm(request, next) }),\n  staleTime: Infinity,',
+          ),
+        );
+      }
+      await Promise.all([
+        Bun.write(
+          join(root, "src/native-form-action.ts"),
+          `"use server";
+        export async function increment(previous, fields) {
+            if (!(${transition} && previous.count === 0) && (!(previous.file instanceof File) || previous.file !== previous.alias ||
+              previous.file.name !== "state.txt" || previous.file.lastModified !== 123 ||
+              await previous.file.text() !== "contents" || !(previous.bytes instanceof Uint16Array) ||
+              previous.bytes[1] !== 257) || fields.get("intent") !== "increment") throw Error("Invalid state");
+          globalThis.__progressiveBinaryCalls = (globalThis.__progressiveBinaryCalls ?? 0) + 1;
+          const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
+          return { file, alias: file, bytes: new Uint16Array([1, 257]), count: previous.count + 1 };
+        }`,
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+        import { renderServerComponent } from "@tanstack/react-start/rsc";
+        import { increment } from "./native-form-action";
+        import { Form } from "../counter";
+        export const renderFlight = () => renderServerComponent(<Form action={increment} />);`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+        import { useActionState, useEffect, useState } from "react";
+        export function Form({ action }) {
+          const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
+          const [state, submit] = useActionState(action, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
+          const [hydrated, setHydrated] = useState(false);
+          useEffect(() => setHydrated(true), []);
+          const valid = (${transition} && state.count === 0) || (state.file instanceof File && state.file === state.alias && state.file.name === "state.txt" &&
+            state.file.lastModified === 123 && state.bytes instanceof Uint16Array && state.bytes[1] === 257);
+          return <form action={submit}><input name="intent" value="increment" readOnly />
+            <output id="binary-result">{valid ? state.count : "invalid"}</output>
+            <button data-hydrated={hydrated}>Increment</button></form>;
+        }`,
+        ),
+      ]);
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: mapped
+          ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
+          : flight,
+      });
+      child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+      import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        if (new URL(request.url).pathname === "/calls") return Response.json(globalThis.__progressiveBinaryCalls ?? 0);
+        return handler.fetch(request);
+      } });
+      console.log(server.url.href);`,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      const url = new TextDecoder().decode((await child.stdout.getReader().read()).value).trim();
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.setDefaultTimeout(8_000);
+      const errors: string[] = [];
+      const posts: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("request", (request) => {
+        if (request.method() === "POST") posts.push(request.url());
+      });
+      const devtools = await context.newCDPSession(page);
+      await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+      await page.goto(url);
+      expect(await page.locator("#binary-result").textContent()).toBe("0");
+      if (!transition) expect(await page.locator('input[name$=":forge-state-v1"]').count()).toBe(1);
+      for (const count of [1, 2]) {
+        const response = page.waitForResponse((value) => value.request().method() === "POST");
+        await page.getByRole("button", { name: "Increment" }).click();
+        expect((await response).status()).toBe(200);
+        expect(await page.locator("#binary-result").textContent()).toBe(String(count));
+      }
+      await page.route("**/*", async (route) => {
+        if (route.request().method() === "POST")
+          await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+        await route.continue();
+      });
+      const native = page.waitForResponse((value) => value.request().method() === "POST");
+      await page.getByRole("button", { name: "Increment" }).click();
+      expect((await native).status()).toBe(200);
+      await page.locator('button[data-hydrated="true"]').waitFor();
+      expect(await page.locator("#binary-result").textContent()).toBe("3");
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(3);
+      const enhanced = page.waitForResponse((value) => value.request().method() === "POST");
+      await page.getByRole("button", { name: "Increment" }).click();
+      expect((await enhanced).status()).toBe(200);
+      await page.waitForFunction(
+        () => document.querySelector("#binary-result")?.textContent === "4",
+      );
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(4);
+      expect(posts).toHaveLength(4);
+      expect(errors).toEqual([]);
+      await context.close();
+    } finally {
+      await browser?.close();
+      child?.kill();
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
 test.each([false, true])(
   "Forge submits ordinary bound forms in Chrome (mapped: %s)",
   async (mapped) => {
@@ -1243,21 +1388,24 @@ test("Chrome sends the same navigation headers with scripts disabled and hides a
 });
 
 test.each([
-  ["POST", "file", "/", false, false, false, false, false, false],
-  ["ANY", "file", "/", false, false, false, false, false, false],
-  ["POST", "registered", "/", false, false, false, false, false, false],
-  ["POST", "file", undefined, false, false, false, false, false, false],
-  ["POST", "registered", "/?view=all#section", true, false, false, false, false, false],
-  ["POST", "file", "/?view=<tag>", false, true, false, false, false, false],
-  ["POST", "file", "/?view=<tag>", false, true, false, true, false, false],
-  ["POST", "file", "/", false, false, true, false, false, false],
-  ["POST", "file", "/", false, false, true, true, false, false],
-  ["POST", "file", "/", false, false, true, false, true, false],
-  ["POST", "file", "/", false, false, false, false, false, true],
-  ["POST", "registered", "/", false, false, false, false, false, true],
-  ["POST", "file", "/", false, false, false, true, false, true],
+  ["POST", "file", "/", false, false, false, false, false, false, false],
+  ["ANY", "file", "/", false, false, false, false, false, false, false],
+  ["POST", "registered", "/", false, false, false, false, false, false, false],
+  ["POST", "file", undefined, false, false, false, false, false, false, false],
+  ["POST", "registered", "/?view=all#section", true, false, false, false, false, false, false],
+  ["POST", "file", "/?view=<tag>", false, true, false, false, false, false, false],
+  ["POST", "file", "/?view=<tag>", false, true, false, true, false, false, false],
+  ["POST", "file", "/", false, false, true, false, false, false, false],
+  ["POST", "file", "/", false, false, true, true, false, false, false],
+  ["POST", "file", "/", false, false, true, false, true, false, false],
+  ["POST", "file", "/", false, false, false, false, false, true, false],
+  ["POST", "registered", "/", false, false, false, false, false, true, false],
+  ["POST", "file", "/", false, false, false, true, false, true, false],
+  ["POST", "file", "/", false, false, false, false, false, false, true],
+  ["POST", "registered", "/", false, false, false, false, false, false, true],
+  ["POST", "file", "/", false, false, false, true, false, false, true],
 ] as const)(
-  "Flight automatically handles native and enhanced forms after %s handlers yield (%s action, permalink %s, negative zero input %s, negative zero output %s, rich state %s, delegated %s, binary state %s, undefined state %s)",
+  "Flight automatically handles native and enhanced forms after %s handlers yield (%s action, permalink %s, negative zero input %s, negative zero output %s, rich state %s, delegated %s, binary state %s, undefined state %s, large initial %s)",
   async (
     method,
     kind,
@@ -1268,6 +1416,7 @@ test.each([
     delegated,
     binaryState,
     undefinedState,
+    largeInitial = false,
   ) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-auto-form-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
@@ -1318,11 +1467,11 @@ test.each([
         ${richStateHelpers}
         let mutations = 0;
         export async function increment(previous, data) {
-          if (!${undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (!${largeInitial ? '(previous === "x".repeat(33_000) || previous instanceof Blob)' : undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
           const upload = data.get("upload");
           if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
-          return ${richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
+          return ${largeInitial ? 'new Blob(["x".repeat(++mutations)], { type: "text/plain" })' : richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
         }
         export async function direct(data) {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
@@ -1363,11 +1512,11 @@ test.each([
         ${richStateHelpers}
         let mutations = 0;
         const increment = registerFlightServerFunction("increment", async (previous, data) => {
-          if (!${undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
+          if (!${largeInitial ? '(previous === "x".repeat(33_000) || previous instanceof Blob)' : undefinedState ? "(mutations === 0 ? previous === undefined : previous === mutations)" : richState ? "isRichState(previous)" : "Number.isSafeInteger(previous)"} || data.get("intent") !== "increment") throw new Error("Invalid increment");
           const upload = data.get("upload");
           if (!(upload instanceof File) || upload.name !== "hello.txt" || await upload.text() !== "file contents") throw new Error("Invalid upload");
           if (${negativeZero} && previous === 0 && !Object.is(previous, -0)) throw new Error("Lost negative zero");
-          return ${richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
+          return ${largeInitial ? 'new Blob(["x".repeat(++mutations)], { type: "text/plain" })' : richState ? "richValue(++mutations)" : negativeZeroOutput ? "-0" : "++mutations"};
         });
         const direct = registerFlightServerFunction("direct", async (data) => {
           if (data.get("intent") !== "direct") throw new Error("Invalid direct action");
@@ -1387,11 +1536,11 @@ test.each([
         import { useActionState, useEffect, useState } from "react";
         ${richStateHelpers}
         export function Form({ action, direct }) {
-          const [state, submit] = useActionState(action, ${undefinedState ? "undefined" : richState ? "richValue(0)" : negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
+          const [state, submit] = useActionState(action, ${largeInitial ? '"x".repeat(33_000)' : undefinedState ? "undefined" : richState ? "richValue(0)" : negativeZero ? "-0" : "0"}${permalink === undefined ? "" : `, ${JSON.stringify(permalink)}`});
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
           return <><form id="state-form" action={submit}><input name="intent" value="increment" readOnly /><input name="upload" type="file" />
-            <output id="state">{${undefinedState ? "String(state)" : richState ? "state.count" : negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output>${richState ? '<output id="rich-state">{isRichState(state) ? "valid" : "invalid"}</output>' : ""}<button data-hydrated={hydrated}>Increment</button></form>
+            <output id="state">{${largeInitial ? 'state instanceof Blob ? String(state.size) : "initial"' : undefinedState ? "String(state)" : richState ? "state.count" : negativeZeroOutput ? 'Object.is(state, -0) ? "-0" : String(state)' : "state"}}</output>${richState ? '<output id="rich-state">{isRichState(state) ? "valid" : "invalid"}</output>' : ""}<button data-hydrated={hydrated}>Increment</button></form>
             <form id="direct-form" action={direct}><input name="intent" value="direct" readOnly /><input name="upload" type="file" /><button>Direct</button></form></>;
         }
       `,
@@ -1449,10 +1598,10 @@ test.each([
           const entries = await page
             .locator("#state-form")
             .evaluate((form) => Array.from(new FormData(form as HTMLFormElement).entries()));
-          expect(entries).toContainEqual([
-            expect.stringMatching(/^\$ACTION_\w+:1$/),
-            '["$undefined"]',
-          ]);
+          const graphEntry = entries.find(([name]) => /^\$ACTION_\w+:forge-state-v1$/.test(name));
+          expect(graphEntry).toBeDefined();
+          expect(typeof graphEntry![1]).toBe("string");
+          expect(decodeFormState(JSON.parse(graphEntry![1] as string))).toBeUndefined();
           await page.route("**/*", async (route) => {
             if (route.request().method() === "POST") {
               await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
@@ -1476,26 +1625,78 @@ test.each([
           await context.close();
           return;
         }
+        if (largeInitial) {
+          expect(await page.locator("#state").textContent()).toBe("initial");
+          expect(await page.locator('#state-form input[name$=":forge-state-v1"]').count()).toBe(0);
+          await selectUpload(page);
+          const native = page.waitForResponse((response) => response.request().method() === "POST");
+          await page.locator("#state-form button").click();
+          expect((await native).status()).toBe(200);
+          expect(await page.locator("#state").textContent()).toBe("1");
+          expect(await page.locator('#state-form input[name$=":forge-state-v1"]').count()).toBe(1);
+          await selectUpload(page);
+          const nativeGraph = page.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await page.locator("#state-form button").click();
+          expect((await nativeGraph).status()).toBe(200);
+          expect(await page.locator("#state").textContent()).toBe("2");
+
+          const hydrationPage = await context.newPage();
+          hydrationPage.setDefaultTimeout(8_000);
+          const errors: string[] = [];
+          hydrationPage.on("pageerror", (error) => errors.push(error.message));
+          hydrationPage.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          const hydrationDevtools = await context.newCDPSession(hydrationPage);
+          await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+          await hydrationPage.goto(url);
+          await hydrationPage.route("**/*", async (route) => {
+            if (route.request().method() === "POST")
+              await hydrationDevtools.send("Emulation.setScriptExecutionDisabled", {
+                value: false,
+              });
+            await route.continue();
+          });
+          await selectUpload(hydrationPage);
+          const hydration = hydrationPage.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await hydrationPage.locator("#state-form button").click();
+          expect((await hydration).status()).toBe(200);
+          await hydrationPage.locator('button[data-hydrated="true"]').waitFor();
+          expect(await hydrationPage.locator("#state").textContent()).toBe("3");
+          await selectUpload(hydrationPage);
+          const enhanced = hydrationPage.waitForResponse(
+            (response) => response.request().method() === "POST",
+          );
+          await hydrationPage.locator("#state-form button").click();
+          expect((await enhanced).status()).toBe(200);
+          await hydrationPage.waitForFunction(
+            () => document.querySelector("#state")?.textContent === "4",
+          );
+          expect(errors).toEqual([]);
+          await context.close();
+          return;
+        }
         expect(await page.locator("#state").textContent()).toBe("0");
         if (richState) expect(await page.locator("#rich-state").textContent()).toBe("valid");
         if (binaryState) {
-          expect(await page.locator("#state-form").getAttribute("action")).toBe(
-            "javascript:throw new Error('React form unexpectedly submitted.')",
-          );
-          expect(await page.locator('#state-form input[name^="$ACTION_"]').count()).toBe(0);
-          const nativePosts: string[] = [];
-          page.on("request", (request) => {
-            if (request.method() === "POST") nativePosts.push(request.url());
-          });
+          expect(await page.locator("#state-form").getAttribute("action")).toBe("/");
+          expect(await page.locator('#state-form input[name$=":forge-state-v1"]').count()).toBe(1);
           await selectUpload(page);
+          const native = page.waitForResponse((response) => response.request().method() === "POST");
           await page.locator("#state-form button").click();
-          expect(nativePosts).toEqual([]);
+          expect((await native).status()).toBe(200);
+          expect(await page.locator("#state").textContent()).toBe("1");
+          expect(await page.locator("#rich-state").textContent()).toBe("valid");
 
           const enhancedPage = await context.newPage();
           enhancedPage.setDefaultTimeout(8_000);
           await enhancedPage.goto(url);
           await enhancedPage.locator('button[data-hydrated="true"]').waitFor();
-          for (const count of [1, 2]) {
+          for (const count of [2, 3]) {
             await selectUpload(enhancedPage);
             const submitted = enhancedPage.waitForResponse(
               (response) => response.request().method() === "POST",

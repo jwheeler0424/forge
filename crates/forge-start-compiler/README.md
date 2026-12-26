@@ -159,7 +159,11 @@ remain rejected when their evaluation or side effects are unproven.
 
 The [compiler tests](./tests/analysis.rs) cover stable conditional selectors,
 including `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`
-when the dynamic operand cannot execute. An eagerly evaluated dynamic alias
+when the dynamic operand cannot execute. Strict `===` and `!==` comparisons
+are supported when both operands are projectable and statically proven boolean
+expressions, including supported aliases, negation, and short-circuit expressions.
+Loose comparisons, non-boolean operands, calls, and unproven dynamic operands
+are not supported in these comparisons. An eagerly evaluated dynamic alias
 remains unstable even if a later expression short-circuits. The
 [multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
 checks that a getter-based unstable predicate is rejected before it or application

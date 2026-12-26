@@ -268,10 +268,12 @@ function createFlightFormActionEncoder() {
     return record.value;
   };
 }
-async function validateProgressiveFlightState(state, graph = false) {
-  if (graph) {
+async function validateProgressiveFlightState(state, output = false) {
+  if (output) {
     const encoded = await encodeFlightFormState(state[0]);
-    if (new TextEncoder().encode(encoded).byteLength > 32_768) throw new Error("Flight form state exceeds form limits");
+    if (new TextEncoder().encode(encoded).byteLength > 32_768) {
+      projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
+    }
   } else projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
   await encodeFlightFormState(state);
 }
@@ -904,6 +906,7 @@ export function createTanStackFlightModules({
 ${
   isSsr
     ? `import { AsyncLocalStorage } from "node:async_hooks";
+import { types as flightNodeTypes } from "node:util";
 ${sharedParcelLoader}
 const seenByDecode = new AsyncLocalStorage();
 let onClientReference;
@@ -1018,12 +1021,101 @@ ${
 export function createFromReadableStream(stream, options) {
   return ${
     isSsr
-      ? `seenByDecode.run(new Set(), () => codec.createFromReadableStream(stream, options))`
+      ? `seenByDecode.run(new Set(), () => codec.createFromReadableStream(stream, ${
+          actionEndpoint
+            ? `globalThis.Bun?.peek && options?.encodeFormAction === undefined
+    ? Object.defineProperty(Object.create(options == null ? null : Object(options)), "encodeFormAction", { value: hybridFlightFormEncoder, writable: true, enumerable: true, configurable: true })
+    : options`
+            : "options"
+        }))`
       : "codec.createFromReadableStream(stream, options)"
   };
 }
 ${isSsr ? "" : "export function createFromFetch(response, options) { return codec.createFromFetch(response, options); }"}
-${actionEndpoint ? captureProjection + "\nexport { createFlightFormActionEncoder, encodeFlightFormState, decodeFlightFormState };" : ""}`;
+${actionEndpoint ? captureProjection + "\nexport { createFlightFormActionEncoder, encodeFlightFormState, decodeFlightFormState };" : ""}
+${
+  isSsr && actionEndpoint
+    ? `
+let formEncoderSequence = 0;
+const graphFormEncoder = createFlightFormActionEncoder();
+const hybridRecords = new WeakMap();
+function canInspectFlightGraph(root) {
+  const seen = new WeakSet();
+  let count = 0;
+  function visit(value, depth) {
+    if (++count > 16_384 || depth > 64) return false;
+    if (!value || typeof value !== "object") return true;
+    if (flightNodeTypes.isProxy(value)) return false;
+    if (seen.has(value)) return true;
+    seen.add(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype && flightNodeTypes.isProxy(prototype)) return false;
+    if (Array.isArray(value) && prototype && prototype !== Array.prototype) {
+      const parent = Object.getPrototypeOf(prototype);
+      if (parent && flightNodeTypes.isProxy(parent)) return false;
+    }
+    if (prototype === Map.prototype) {
+      for (const [key, item] of Map.prototype.entries.call(value)) if (!visit(key, depth + 1) || !visit(item, depth + 1)) return false;
+      return true;
+    }
+    if (prototype === Set.prototype) {
+      for (const item of Set.prototype.values.call(value)) if (!visit(item, depth + 1)) return false;
+      return true;
+    }
+    if (prototype === Date.prototype || prototype === Blob.prototype || prototype === File.prototype ||
+        Object.values(flightTypes).some(type => prototype === type.prototype)) return true;
+    const keys = Reflect.ownKeys(value);
+    if (keys.length > 16_385 - count) return false;
+    for (const key of keys) {
+      if (key === "length" && Array.isArray(value)) continue;
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (!property || !("value" in property) || !visit(property.value, depth + 1)) return false;
+    }
+    return true;
+  }
+  try { return visit(root, 0); } catch { return false; }
+}
+function hybridFlightFormEncoder(id, bound) {
+  const status = Bun.peek.status(bound);
+  if (status === "pending") throw bound;
+  if (status === "rejected") throw Bun.peek(bound);
+  const args = Bun.peek(bound);
+  if (!Array.isArray(args)) throw new Error("Invalid Flight form action");
+  if (!args.length) return { name: "$ACTION_ID_" + id, method: "POST", encType: "multipart/form-data", data: null };
+  if (args.length === 1 && canInspectFlightGraph(args[0])) {
+    try {
+      const result = graphFormEncoder(id, bound);
+      const prefix = "f" + (formEncoderSequence++).toString(36);
+      const data = new FormData();
+      for (const [name, value] of result.data) data.append(name.replace("$ACTION_forge:", "$ACTION_" + prefix + ":"), value);
+      return { ...result, name: "$ACTION_REF_" + prefix, data };
+    } catch (error) {
+      if (error instanceof Promise) throw error;
+    }
+  }
+  let actions = hybridRecords.get(bound);
+  if (!actions) hybridRecords.set(bound, actions = new Map());
+  let record = actions.get(id);
+  if (!record) {
+    record = {};
+    actions.set(id, record);
+  }
+  if (!record.promise) {
+    record.status = "pending";
+    record.promise = codec.encodeReply({ id, bound }).then(body => {
+      record.value = typeof body === "string" ? [["0", body]] : [...body];
+      record.status = "fulfilled";
+    }, error => { record.error = error; record.status = "rejected"; });
+  }
+  if (record.status === "pending") throw record.promise;
+  if (record.status === "rejected") throw record.error;
+  const prefix = "f" + (formEncoderSequence++).toString(36);
+  const data = new FormData();
+  for (const [name, value] of record.value) data.append("$ACTION_" + prefix + ":" + name, value);
+  return { name: "$ACTION_REF_" + prefix, method: "POST", encType: "multipart/form-data", data };
+}`
+    : ""
+}`;
   }
 
   function source(graph: FlightGraph, id: string): string {
@@ -1343,7 +1435,6 @@ async function decodeFlightFormGraph(metadata, prefix, reference, key, id, direc
   const previous = decodeFlightFormState(JSON.parse(graph), false);
   if (direct) {
     const bound = [previous];
-    projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in bound forms"); }, true);
     await encodeFlightFormState(bound);
     return bound;
   }
@@ -1603,7 +1694,7 @@ export async function dispatchRegisteredNativeForm(request) {
     const result = graph ? await action(previous, fields) : await action();
     const state = graph ? [result, key, id, 0] : await decodeFormState(result, fields);
     if (!state || state[2] !== id || state[3] !== 0) return fail(400);
-    await validateProgressiveFlightState(state, graph);
+    await validateProgressiveFlightState(state, true);
     return { handled: true, formState: state };
   } catch { return fail(500); }
 }
@@ -1647,6 +1738,14 @@ export async function dispatchNativeForm(request) {
     metadata.set(name, value);
     if (name.startsWith("$ACTION_REF_") && !reference) reference = name;
   }
+  if (metadata.has("$ACTION_ID_" + id)) {
+    if (metadata.size !== 1 || metadata.get("$ACTION_ID_" + id) !== "") return formError(400);
+    try {
+      request.signal.throwIfAborted();
+      await action(fields);
+      return { direct: true };
+    } catch { return formError(500); }
+  }
   if (!reference || !/^\\$ACTION_REF_[\\w-]{1,64}$/.test(reference) || metadata.get(reference) !== "") return formError(400);
   const key = metadata.get("$ACTION_KEY");
   const boundDirect = !metadata.has("$ACTION_KEY");
@@ -1683,7 +1782,7 @@ export async function dispatchNativeForm(request) {
     }
     const result = await action(previous, fields);
     state[0] = result;
-    await validateProgressiveFlightState(state, graph);
+    await validateProgressiveFlightState(state, true);
     return state;
   } catch { return formError(500); }
 }

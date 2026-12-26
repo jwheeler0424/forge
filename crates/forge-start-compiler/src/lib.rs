@@ -2869,6 +2869,15 @@ impl PredicateScope<'_> {
                     _ => None,
                 }
             }
+            Expression::BinaryExpression(binary) => {
+                let left = self.value(&binary.left)?;
+                let right = self.value(&binary.right)?;
+                match binary.operator.as_str() {
+                    "===" => Some(left == right),
+                    "!==" => Some(left != right),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -2885,6 +2894,14 @@ impl PredicateScope<'_> {
                 if matches!(logical.operator.as_str(), "&&" | "||" | "??") =>
             {
                 self.projectable(&logical.left) && self.projectable(&logical.right)
+            }
+            Expression::BinaryExpression(binary)
+                if matches!(binary.operator.as_str(), "===" | "!==") =>
+            {
+                self.value(&binary.left).is_some()
+                    && self.projectable(&binary.left)
+                    && self.value(&binary.right).is_some()
+                    && self.projectable(&binary.right)
             }
             Expression::StaticMemberExpression(member) if !member.optional => {
                 matches!(&member.object, Expression::Identifier(reference)
