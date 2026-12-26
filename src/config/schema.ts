@@ -163,8 +163,12 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
           }
         }
       }
-      if (flight.streaming !== undefined && flight.streaming !== "upstream") {
-        fail(file, "tanstackStart.flight.streaming", 'expected "upstream"');
+      if (
+        flight.streaming !== undefined &&
+        flight.streaming !== "upstream" &&
+        flight.streaming !== "buffered"
+      ) {
+        fail(file, "tanstackStart.flight.streaming", 'expected "upstream" or "buffered"');
       }
       for (const key of Object.keys(flight)) {
         if (

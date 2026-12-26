@@ -2358,8 +2358,12 @@ export async function buildTanStackStart({
   provisionalMiddlewareFiles?: Set<string>;
 }) {
   root = resolve(root);
-  if (flight?.streaming !== undefined && flight.streaming !== "upstream") {
-    throw new Error('Forge TanStack Start: flight.streaming must be "upstream"');
+  if (
+    flight?.streaming !== undefined &&
+    flight.streaming !== "upstream" &&
+    flight.streaming !== "buffered"
+  ) {
+    throw new Error('Forge TanStack Start: flight.streaming must be "upstream" or "buffered"');
   }
   if (
     flightDevGeneration !== undefined &&
@@ -3177,6 +3181,7 @@ export async function buildTanStackStart({
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
         ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
+        ${flightIsbot ? 'import { AsyncLocalStorage } from "node:async_hooks"; const prerenderScope = new AsyncLocalStorage();' : ""}
         const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
@@ -3193,7 +3198,7 @@ export async function buildTanStackStart({
             const stream = await renderToReadableStream(<StartServer router={router} />, options);
             ${
               flightIsbot
-                ? `const rendererAbort = isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
+                ? `const rendererAbort = prerenderScope.getStore() === true || isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
             const responseStream = transformReadableStreamWithRouter(router, stream, {
               signal: request.signal, rendererSafePoint: "script-close",
               onAbort: (reason) => { rendererTeardown = true; rendererAbort?.abort(reason); },
@@ -3204,6 +3209,12 @@ export async function buildTanStackStart({
             }`
             }
             if (formState || formExecuted) responseHeaders.set("cache-control", "no-store");
+            ${
+              flightIsbot
+                ? `const vary = (responseHeaders.get("vary") ?? "").split(",").map(token => token.trim().toLowerCase());
+            if (!vary.includes("*") && !vary.includes("user-agent")) responseHeaders.append("vary", "User-Agent");`
+                : ""
+            }
             return createSsrStreamResponse(router, new Response(${
               flightIsbot
                 ? "responseStream"
@@ -3223,7 +3234,7 @@ export async function buildTanStackStart({
         ${flightDevGeneration ? 'export { withFlightRevision } from "forge-start:flight-stream";' : ""}
         if (typeof handler?.fetch !== "function") throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
         const assets = new Map(${JSON.stringify(artifacts?.assets.map(({ url, type }) => [url, type]).sort(([left], [right]) => left!.localeCompare(right!)) ?? [])});
-        export default { fetch(request, ...options) {
+        function fetchStart(request, ...options) {
           const path = new URL(request.url).pathname;
           ${rsc ? `if (path === ${JSON.stringify(flightActionEndpoint)}) return dispatchFlightServerFunction(request);` : ""}
           ${
@@ -3245,7 +3256,16 @@ export async function buildTanStackStart({
           }
           if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
           return ${rsc ? "withFlightRequest(() => handler.fetch(request, ...options))" : "handler.fetch(request, ...options)"};
-        } };
+        }
+        export default ${
+          flightIsbot
+            ? `{ fetch(request, ...options) {
+          return prerenderScope.run(false, () => fetchStart(request, ...options));
+        }, prerender(request, ...options) {
+          return prerenderScope.run(true, () => fetchStart(request, ...options));
+        } }`
+            : "{ fetch: fetchStart }"
+        };
       `,
             ],
           ]),

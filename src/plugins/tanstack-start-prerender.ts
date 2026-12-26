@@ -8,6 +8,11 @@ const maxResponseChunks = 16_384;
 const maxCollectedLinks = 10_000;
 const requestTimeoutMs = 30_000;
 
+type StartHandler = {
+  fetch(request: Request): Response | Promise<Response>;
+  prerender?(request: Request): Response | Promise<Response>;
+};
+
 async function readBody(
   response: Response,
   path: string,
@@ -57,7 +62,7 @@ async function readBody(
 }
 
 async function requestPage(
-  handler: { fetch(request: Request): Response | Promise<Response> },
+  handler: StartHandler,
   requestPath: string,
   path: string,
 ): Promise<{ response: Response; body: ArrayBuffer | undefined }> {
@@ -76,7 +81,9 @@ async function requestPage(
     }, requestTimeoutMs);
   });
   const operation = (async () => {
-    const response = await handler.fetch(request);
+    const response = await (handler.prerender
+      ? handler.prerender(request)
+      : handler.fetch(request));
     if (controller.signal.aborted) {
       void response.body?.cancel().catch(() => {});
       throw controller.signal.reason;
@@ -255,7 +262,7 @@ export async function prerenderStartPaths({
   maxRedirects = 5,
 }: {
   outdir: string;
-  handler: { fetch(request: Request): Response | Promise<Response> };
+  handler: StartHandler;
   paths: readonly string[];
   crawlLinks?: boolean;
   maxPages?: number;

@@ -325,8 +325,7 @@ app code.
 
 The deferred native form case independently gates GET and POST, submits with
 JavaScript disabled, then hydrates the same POST document. It checks form-node
-identity, CSS, state, and no mutation replay. This does not prove action-capable
-early shell streaming or remove the renderer caveats below.
+identity, CSS, state, and no mutation replay in the default conservative mode.
 
 A separate stock Start handler test streams the pending shell before its
 suspended form resolves. Once resolved, that fixture's form is in hidden HTML
@@ -336,8 +335,7 @@ waits for its gated render before returning the document.
 Provider action capability is classified per build. When a request invokes an
 action-capable provider before HTML rendering, Forge waits for the full React
 render to improve visibility of suspended forms without JavaScript. Other requests can
-stream their shell. Action-capable early shell streaming is unsupported. Mapped
-paths and restored form state always wait. Direct
+stream their shell. Mapped paths and restored form state always wait. Direct
 consumer action references, direct provider imports, and `loadFlight` uses that
 are not provably direct route loader calls retain build-wide buffering. In
 particular, a provider can be invoked during a suspended render, after the
@@ -348,9 +346,39 @@ guarantee no-JavaScript visibility for every response: React resource and
 `ViewTransition` counterexamples remain. In isolated stock React tests, consuming
 an early shell can emit hidden deferred content that requires JavaScript to
 become visible, while waiting for `allReady` before consuming the simple tested
-stream avoids that outcome. These stock React results are distinct from Forge's
-buffering policy and do not prove action-capable early shell streaming.
-The separate Flight stream still streams.
+stream avoids that outcome. The separate Flight stream still streams.
+
+Opt into upstream-style HTML streaming with:
+
+```ts
+tanstackStart: {
+	flight: {
+		entry: "src/flight-provider.tsx",
+		streaming: "upstream",
+	},
+},
+```
+
+Omitting `streaming` keeps the conservative default; `"upstream"` is the only
+accepted explicit value. In upstream mode, non-bot requests can receive the
+shell before suspended content, including forms, resolves, even for action-capable
+providers, mapped paths, and restored form state. Requests recognized as bots by
+the installed `isbot` wait for `allReady`. React uses
+`progressiveChunkSize: Infinity`, but a streamed form may remain hidden without
+JavaScript. Conservative mode improves visibility but does not guarantee it for
+every response.
+
+React's streamed boundary reveal uses inline scripts. Set the router's `ssr.nonce`
+and a matching CSP when required, and permit the scripts and client assets needed
+for reveal and hydration. Blocked or disabled scripts can leave content hidden or
+the page unhydrated. After the shell is committed, a later rendering error cannot
+change the HTTP status; React can instead emit an error/recovery instruction in
+the stream.
+
+The upstream-mode [integration test](./start.test.ts) checks an early
+action-capable shell, bot waiting, a hidden form without JavaScript, nonce-bearing
+scripts, hydration and submission, cancellation, and a renderer error after a 200
+shell. These fixtures do not establish full streaming or framework parity.
 
 ## Generated modules
 

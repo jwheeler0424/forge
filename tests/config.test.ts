@@ -6,6 +6,8 @@ import { parseConfigFile } from "../src/config/parsers.ts";
 import { loadForgeConfig } from "../src/config/loader.ts";
 import { mergeForgeConfigs } from "../src/config/merger.ts";
 import { validateForgeConfig } from "../src/config/schema.ts";
+import type { TanStackStartFlightConfig } from "../src/config/types.ts";
+import { buildTanStackStart } from "../src/plugins/tanstack-start-build.ts";
 
 const tempDirs: string[] = [];
 
@@ -155,6 +157,67 @@ describe("Phase 1 config", () => {
     );
     const explicit = await loadForgeConfig({ root: dir, configPath: `${dir}/explicit.json` });
     expect(explicit.server?.port).toBe(5555);
+  });
+
+  test("layered config can explicitly reset Flight streaming to buffered", async () => {
+    const dir = await makeTempDir("flight-streaming-precedence");
+    await Bun.write(`${dir}/package.json`, JSON.stringify({ workspaces: ["apps/*"] }));
+    await Bun.write(
+      `${dir}/apps/app/forge.config.json`,
+      JSON.stringify({ tanstackStart: { flight: { entry: "app.tsx", streaming: "upstream" } } }),
+    );
+    await Bun.write(
+      `${dir}/forge.config.json`,
+      JSON.stringify({ tanstackStart: { flight: { entry: "app.tsx" } } }),
+    );
+
+    expect((await loadForgeConfig({ root: dir })).tanstackStart?.flight?.streaming).toBe(
+      "upstream",
+    );
+
+    await Bun.write(
+      `${dir}/forge.config.json`,
+      JSON.stringify({ tanstackStart: { flight: { entry: "app.tsx", streaming: "buffered" } } }),
+    );
+    expect((await loadForgeConfig({ root: dir })).tanstackStart?.flight?.streaming).toBe(
+      "buffered",
+    );
+
+    await Bun.write(
+      `${dir}/explicit.json`,
+      JSON.stringify({ tanstackStart: { flight: { entry: "app.tsx", streaming: "upstream" } } }),
+    );
+    expect(
+      (await loadForgeConfig({ root: dir, configPath: `${dir}/explicit.json` })).tanstackStart
+        ?.flight?.streaming,
+    ).toBe("upstream");
+  });
+
+  test("validates Flight streaming options and preserves omission", async () => {
+    const entry = "app.tsx";
+    expect(
+      validateForgeConfig({ tanstackStart: { flight: { entry } } }).tanstackStart?.flight,
+    ).toEqual({
+      entry,
+    });
+    for (const streaming of ["upstream", "buffered"] as const) {
+      expect(
+        validateForgeConfig({ tanstackStart: { flight: { entry, streaming } } }).tanstackStart
+          ?.flight?.streaming,
+      ).toBe(streaming);
+    }
+    for (const streaming of [null, false, true, "", "UPSTREAM", 1, {}]) {
+      expect(() =>
+        validateForgeConfig({ tanstackStart: { flight: { entry, streaming } } }),
+      ).toThrow('tanstackStart.flight.streaming: expected "upstream" or "buffered"');
+      await expect(
+        buildTanStackStart({
+          root: ".",
+          outdir: "dist",
+          flight: { entry, streaming } as unknown as TanStackStartFlightConfig,
+        }),
+      ).rejects.toThrow('flight.streaming must be "upstream" or "buffered"');
+    }
   });
 
   test("reports malformed and invalid configuration keys clearly", async () => {

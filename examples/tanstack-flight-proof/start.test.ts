@@ -1386,10 +1386,16 @@ test("Flight config makes the legacy client boundary assertion optional", () => 
   ).toThrow("tanstackStart.flight.clientBoundary");
 });
 
-test("Flight streaming accepts only the explicit upstream option", async () => {
-  const valid = { tanstackStart: { flight: { ...flight, streaming: "upstream" } } };
-  expect(validateForgeConfig(valid)).toEqual(valid);
-  for (const streaming of [null, false, true, "", "buffered", "UPSTREAM", 1, {}]) {
+test("Flight streaming accepts buffered, upstream, and omission", async () => {
+  for (const validFlight of [
+    flight,
+    { ...flight, streaming: "buffered" },
+    { ...flight, streaming: "upstream" },
+  ] as const) {
+    const valid = { tanstackStart: { flight: validFlight } };
+    expect(validateForgeConfig(valid)).toEqual(valid);
+  }
+  for (const streaming of [null, false, true, "", "UPSTREAM", 1, {}]) {
     expect(() =>
       validateForgeConfig({ tanstackStart: { flight: { ...flight, streaming } } }),
     ).toThrow("tanstackStart.flight.streaming");
@@ -1399,7 +1405,7 @@ test("Flight streaming accepts only the explicit upstream option", async () => {
         outdir: "unused-flight-test-output",
         flight: { ...flight, streaming } as unknown as typeof flight,
       }),
-    ).rejects.toThrow('flight.streaming must be "upstream"');
+    ).rejects.toThrow('flight.streaming must be "upstream" or "buffered"');
   }
 });
 
@@ -1410,6 +1416,90 @@ test("Forge rejects implicit Flight", async () => {
   };
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
 });
+
+test("Flight streaming modes vary HTML responses appropriately", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-vary-"));
+  try {
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    const routerPath = join(root, "src/router.tsx");
+    const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+    await Bun.write(
+      routerPath,
+      router
+        .replace(
+          "const rootRoute = createRootRoute({",
+          'const rootRoute = createRootRoute({ headers: () => ({ "x-flight-test": "preserved" }),',
+        )
+        .replace(
+          "export function getRouter() {",
+          `const varyRoutes = [
+  ["/vary-existing", "Accept-Encoding, Accept-Language"],
+  ["/vary-case", "Accept-Encoding, uSeR-aGeNt"],
+  ["/vary-star", "*"],
+].map(([path, vary]) => createRoute({
+  getParentRoute: () => rootRoute, path, headers: () => ({ vary }), component: () => <p>Vary test</p>,
+}));
+export function getRouter() {`,
+        )
+        .replace("      plainRoute,", "      plainRoute,\n      ...varyRoutes,"),
+    );
+    for (const streaming of ["upstream", "buffered", undefined] as const) {
+      const upstream = streaming === "upstream";
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: `dist-${streaming ?? "default"}`,
+        flight: streaming === undefined ? flight : { ...flight, streaming },
+      });
+      const server = await serveBuiltStart(serverEntry);
+      try {
+        for (const userAgent of [streamingUserAgent, "Googlebot"]) {
+          for (const [path, status, expectedVary] of [
+            ["/plain", 200, ""],
+            ["/missing-vary-test", 404, ""],
+            ["/vary-existing", 200, "Accept-Encoding, Accept-Language"],
+            ["/vary-case", 200, "Accept-Encoding, uSeR-aGeNt"],
+            ["/vary-star", 200, "*"],
+          ] as const) {
+            const response = await fetch(new URL(path, server.url), {
+              headers: { "user-agent": userAgent },
+              signal: AbortSignal.timeout(8_000),
+            });
+            expect(response.status).toBe(status);
+            expect(response.headers.get("x-flight-test")).toBe("preserved");
+            const vary = response.headers.get("vary") ?? "";
+            const tokens = vary
+              .split(",")
+              .map((token) => token.trim().toLowerCase())
+              .filter(Boolean);
+            const expectedTokens = expectedVary
+              .toLowerCase()
+              .split(",")
+              .map((token) => token.trim())
+              .filter(Boolean);
+            if (
+              upstream &&
+              !expectedTokens.includes("*") &&
+              !expectedTokens.includes("user-agent")
+            ) {
+              expectedTokens.push("user-agent");
+            }
+            expect(tokens).toEqual(expectedTokens);
+            await response.arrayBuffer();
+          }
+        }
+      } finally {
+        await server.stop();
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 35_000);
 
 test("Flight upstream streaming sends the action-capable shell before suspension resolves", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-flight-upstream-stream-"));
@@ -1518,6 +1608,7 @@ function DeferredNativeForm() {
         }),
       ]);
       expect(response.status).toBe(200);
+      expect(response.headers.get("vary")?.toLowerCase().split(", ")).toContain("user-agent");
       expect(response.headers.get("content-security-policy")).toContain(
         "'nonce-flight-test-nonce'",
       );
@@ -1555,6 +1646,7 @@ function DeferredNativeForm() {
         headers: { "user-agent": streamingUserAgent },
       });
       expect(errorResponse.status).toBe(200);
+      expect(errorResponse.headers.get("vary")?.toLowerCase().split(", ")).toContain("user-agent");
       const errorReader = errorResponse.body!.getReader();
       let errorHtml = "";
       while (!errorHtml.includes("Error pending")) {
@@ -1563,7 +1655,21 @@ function DeferredNativeForm() {
         errorHtml += decoder.decode(value, { stream: true });
       }
       expect(errorHtml).toContain("Error shell");
+      const botErrorResponse = fetch(new URL("/renderer-error", server.url), {
+        signal: AbortSignal.timeout(8_000),
+        headers: { "user-agent": "Googlebot" },
+      });
+      expect(
+        await Promise.race([
+          botErrorResponse.then(() => "settled"),
+          Bun.sleep(200).then(() => "pending"),
+        ]),
+      ).toBe("pending");
       errorGate.resolve();
+      const botError = await botErrorResponse;
+      expect(botError.status).toBe(200);
+      expect(botError.headers.get("vary")?.toLowerCase().split(", ")).toContain("user-agent");
+      await botError.arrayBuffer();
       for (;;) {
         const { done, value } = await errorReader.read();
         if (done) break;
@@ -1594,7 +1700,10 @@ function DeferredNativeForm() {
           page.getByText("Form pending", { exact: true }).waitFor(),
         ]);
         gate.resolve();
-        expect((await botResponse).status).toBe(200);
+        const bot = await botResponse;
+        expect(bot.status).toBe(200);
+        expect(bot.headers.get("vary")?.toLowerCase().split(", ")).toContain("user-agent");
+        await bot.arrayBuffer();
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1629,6 +1738,7 @@ function DeferredNativeForm() {
         });
         expect(document.status).toBe(200);
         expect(document.headers.get("cache-control")).toBe("no-store");
+        expect(document.headers.get("vary")?.toLowerCase().split(", ")).toContain("user-agent");
         const postedHtml = await document.text();
         expect(postedHtml).toContain('id="native-form-state">2</output>');
         expect(postedHtml).toContain('id="native-form-loader">2</output>');

@@ -1,9 +1,11 @@
 import { expect, jest, test } from "bun:test";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import config from "../examples/tanstack-flight-proof/forge.config.ts";
+import { buildTanStackStart } from "../src/plugins/tanstack-start-build.ts";
 import { prerenderStartPaths } from "../src/plugins/tanstack-start-prerender.ts";
 
 async function withOutput(run: (outdir: string) => Promise<void>) {
@@ -20,6 +22,185 @@ function html(body: string) {
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 }
+
+test("prerender requests preserve anonymous headers across redirects and crawling", async () => {
+  await withOutput(async (outdir) => {
+    const visited: string[] = [];
+    const headers: [string, string][][] = [];
+    const handler = {
+      fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        visited.push(path);
+        headers.push([...request.headers.entries()]);
+        if (path === "/start")
+          return new Response(null, { status: 302, headers: { location: "/page" } });
+        return html(
+          path === "/page"
+            ? '<p>completed</p><a href="/child">child</a>'
+            : "<p>completed child</p>",
+        );
+      },
+    };
+
+    await prerenderStartPaths({ outdir, handler, paths: ["/start"], crawlLinks: true });
+
+    expect(visited).toEqual(["/start", "/page", "/child"]);
+    expect(headers).toEqual(Array(3).fill([["accept", "text/html"]]));
+    expect(await readFile(join(outdir, "public", "start", "index.html"), "utf8")).toBe(
+      '<p>completed</p><a href="/child">child</a>',
+    );
+    expect(await readFile(join(outdir, "public", "child", "index.html"), "utf8")).toBe(
+      "<p>completed child</p>",
+    );
+  });
+});
+
+test("anonymous upstream prerender waits for the gate while external requests stream", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-prerender-stream-"));
+  const gate = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const gateServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch() {
+      requested.resolve();
+      await gate.promise;
+      return new Response("ready");
+    },
+  });
+  try {
+    const fixture = join(import.meta.dir, "../examples/tanstack-flight-proof");
+    await Promise.all([
+      ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(fixture, file), join(root, file), { recursive: true }),
+      ),
+      symlink(join(fixture, "node_modules"), join(root, "node_modules"), "junction"),
+    ]);
+    const routerPath = join(root, "src/router.tsx");
+    const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+    await Bun.write(
+      routerPath,
+      router
+        .replace(
+          'import { Suspense, useActionState, useEffect, useState } from "react";',
+          'import { Suspense, use, useActionState, useEffect, useState } from "react";',
+        )
+        .replace(
+          'const nativeFormPath = "/native-form";',
+          'let gate: Promise<unknown> | undefined;\nconst nativeFormPath = "/native-form";',
+        )
+        .replace(
+          "  ...nativeFormRouteOptions({\n    POST: ({ request, next }) => {",
+          `  ...nativeFormRouteOptions({
+    GET: ({ request, next }) => {
+      if (request.headers.has("user-agent")) return new Response(null, { status: 403 });
+      return next({ request: new Request(request) });
+    },
+    POST: ({ request, next }) => {`,
+        )
+        .replace(
+          "  component: function NativeForm() {",
+          `  component: function NativeForm() {
+    return <><h1>Shell</h1><Suspense fallback={<p>Pending</p>}><Deferred /></Suspense></>;
+  },
+});
+function Deferred() {
+  use(gate ??= fetch(${JSON.stringify(gateServer.url.href)}));`,
+        )
+        .replace("  },\n});\n\nexport function getRouter()", "}\n\nexport function getRouter()"),
+    );
+    const { serverEntry } = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      flight: { ...config.tanstackStart.flight, streaming: "upstream" },
+    });
+    const { default: handler } = await import(pathToFileURL(serverEntry).href);
+    const blocked = await handler.fetch(
+      new Request("http://localhost/native-form", { headers: { "user-agent": "Googlebot" } }),
+    );
+    expect(blocked.status).toBe(403);
+    await withOutput(async (outdir) => {
+      const observed: string[][][] = [];
+      let renderResponse: Promise<Response> | undefined;
+      const wrapper = {
+        fetch(request: Request) {
+          observed.push([...request.headers.entries()]);
+          if (request.headers.has("user-agent")) return new Response(null, { status: 403 });
+          return handler.fetch(new Request(request));
+        },
+        prerender(request: Request) {
+          observed.push([...request.headers.entries()]);
+          if (request.headers.has("user-agent")) return new Response(null, { status: 403 });
+          if (new URL(request.url).pathname === "/redirect") {
+            return new Response(null, { status: 302, headers: { location: "/native-form" } });
+          }
+          const response: Promise<Response> = handler.prerender(new Request(request));
+          renderResponse = response;
+          return response;
+        },
+      };
+      const operation = prerenderStartPaths({
+        outdir,
+        handler: wrapper,
+        paths: ["/redirect"],
+        crawlLinks: true,
+      });
+      const result = operation.then(() => "settled");
+      await Promise.race([
+        requested.promise,
+        result,
+        Bun.sleep(8_000).then(() => {
+          throw new Error("gate not reached");
+        }),
+      ]);
+      const external = await Promise.race([
+        handler.fetch(
+          new Request("http://localhost/native-form", {
+            headers: { "x-forge-prerender": "true" },
+          }),
+        ),
+        Bun.sleep(3_000).then(() => {
+          throw new Error("external request buffered");
+        }),
+      ]);
+      const reader = external.body!.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain("Shell");
+      expect(
+        await Promise.race([
+          renderResponse!.then(() => "settled"),
+          Bun.sleep(100).then(() => "pending"),
+        ]),
+      ).toBe("pending");
+      expect(await Promise.race([result, Bun.sleep(100).then(() => "pending")])).toBe("pending");
+      const controller = new AbortController();
+      const aborted = handler.prerender(
+        new Request("http://localhost/native-form", { signal: controller.signal }),
+      );
+      expect(
+        await Promise.race([aborted.then(() => "settled"), Bun.sleep(100).then(() => "pending")]),
+      ).toBe("pending");
+      controller.abort(new Error("prerender aborted"));
+      await expect(
+        Promise.race([
+          aborted,
+          Bun.sleep(2_000).then(() => {
+            throw new Error("abort did not settle");
+          }),
+        ]),
+      ).rejects.toThrow("prerender aborted");
+      gate.resolve();
+      await operation;
+      expect(observed).toEqual(Array(2).fill([["accept", "text/html"]]));
+      expect(await readFile(join(outdir, "public/redirect/index.html"), "utf8")).toContain("<form");
+      await reader.cancel();
+    });
+  } finally {
+    gate.resolve();
+    await gateServer.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("rejects and cancels oversized streamed responses", async () => {
   await withOutput(async (outdir) => {
