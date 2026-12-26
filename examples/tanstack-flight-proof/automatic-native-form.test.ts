@@ -174,7 +174,12 @@ test.each([
       });
       const native = page.waitForResponse((value) => value.request().method() === "POST");
       await page.getByRole("button", { name: "Increment" }).click();
-      expect((await native).status()).toBe(200);
+      const nativeResponse = await native.catch((error) => {
+        throw new Error(
+          `Native submission failed: ${error.message}; posts=${JSON.stringify(posts)}; errors=${JSON.stringify(errors)}`,
+        );
+      });
+      expect(nativeResponse.status()).toBe(200);
       await page.locator('button[data-hydrated="true"]').waitFor();
       expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "1" : "3");
       expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 1 : 3);
