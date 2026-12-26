@@ -78,6 +78,14 @@ Use a pinned React Start fixture with one layout, a lazy route, CSS and a state-
 
 Pin the initial React adapter to the tested runtime tuple (Start `1.170.1`, client core `1.170.40`, server core `1.169.46`), and include the adapter ABI and compiler version in build cache identity. Use the [Start authoring contracts](https://tanstack.com/start/latest/docs/framework/react/guide/server-functions), [server routes](https://tanstack.com/start/latest/docs/framework/react/guide/server-routes), and [installed release's lowering](https://unpkg.com/@tanstack/start-plugin-core@1.173.1/src/start-compiler/handleCreateServerFn.ts) as references. Keep RPC disabled until the isolation and round-trip tests pass. Server function IDs identify providers; they do not grant authorization.
 
+### Current React Start Parity Blockers
+
+These are targeted follow-up gates, not a parity claim; changes may already be in progress. First establish the bounded forms and target-graph contracts, then qualify their combined behavior and renderer ordering. No new runtime dependencies without approval; do not weaken CSRF, authorization, validation, or server/client isolation.
+
+1. **Native forms:** Define and diagnose the supported React form/action shapes, including pre-bound arguments and submit-button action overrides; reject unsupported or ambiguous shapes rather than guessing. Compare pinned upstream behavior for hydrated and no-JavaScript POSTs, multiple buttons, bound argument ordering, form data, validation and returned state, including malformed requests.
+2. **Dynamic middleware:** Build and verify distinct browser, SSR and provider target graphs before lowering dynamic middleware; preserve shared dependencies and middleware order while preventing private provider/server code from entering browser output. Test dynamic and shared imports, rebuild invalidation, unsupported graph edges failing closed, and absence of private code in emitted JS, chunks, source maps and served dev modules.
+3. **Ordered rendering:** Transparent ordered output is not presently guaranteed. Require an upstream fix or maintained fork, or an explicit renderer capability backed by proof, before claiming it; test ordered mixed output, suspended/streamed boundaries, errors and hydration against the pinned upstream renderer. Otherwise report the limitation explicitly.
+
 <details>
 <summary>Historical upstream toolchain references (not implementation choices)</summary>
 

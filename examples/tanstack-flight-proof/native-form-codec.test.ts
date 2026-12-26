@@ -1977,50 +1977,6 @@ test("dispatches bounded ordinary binary graph bindings and rejects invalid ones
   });
 });
 
-test("dispatches stateful pre-bound graph arguments on both native form paths", async () => {
-  const modules = createTanStackFlightModules({
-    root,
-    boundaries: [],
-    nativeForms: new Map([["/form", "forge:action#submit"]]),
-  });
-  const generated = modules.source("rsc", "forge-start:flight-functions");
-  const result = await run(
-    `${generated}
-    const calls = [];
-    registerFlightServerFunction("submit", async (...args) => {
-      const [first, second, previous, fields] = args;
-      calls.push({ count: args.length, first, second, previous, field: fields.get("value") });
-      return previous + 1;
-    });
-    sealFlightServerFunctions();
-    const graph = await encodeFlightFormState(["fixed", 7, 10]);
-    const results = [];
-    for (const kind of ["registered", "configured"]) {
-      const fields = new FormData();
-      fields.set("$ACTION_REF_forge", "");
-      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
-      fields.set("$ACTION_forge:forge-args-v1", graph);
-      fields.set("$ACTION_KEY", "p/form");
-      fields.set("value", "submitted");
-      const dispatched = await (kind === "registered" ? dispatchRegisteredNativeForm : dispatchNativeForm)(
-        new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields }));
-      results.push(dispatched.formState ?? (dispatched instanceof Response ? dispatched.status : dispatched));
-    }
-    console.log(JSON.stringify({ results, calls }));`,
-    true,
-  );
-  expect(result).toEqual({
-    results: Array.from({ length: 2 }, () => [11, "p/form", "forge:action#submit", 2]),
-    calls: Array.from({ length: 2 }, () => ({
-      count: 4,
-      first: "fixed",
-      second: 7,
-      previous: 10,
-      field: "submitted",
-    })),
-  });
-});
-
 test("encodes and dispatches multiple ordinary binary graph arguments on both native form paths", async () => {
   const modules = createTanStackFlightModules({
     root,

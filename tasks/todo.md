@@ -18,6 +18,14 @@ See the [native integration plan and upstream sources](plan.md). Split each matr
 - [ ] **Workspace execution.** Run two different native apps with a shared library and a scriptless intermediate package. Wire plugin-contributed tasks; verify filtering, edges, artifact hashes, cache restores/invalidation, readiness, cancellation and teardown with no second scheduler.
 - [ ] **Topology and microfrontends.** Build from the same workspace graph: one monolith deployment, independently runnable microservices, and independently built frontends with explicit mounts and asset ownership. Test actual routing, independent deployment, shared runtime/version policy, and cache invalidation; a frontend bundle alone is not microfrontend composition.
 
+### Current React Start Parity Blockers
+
+Work may already be in progress. Complete the forms and target-graph gates before the combined renderer qualification; no new runtime dependencies without approval, and no weakened CSRF, authorization, validation or isolation. These items do not mark parity complete.
+
+- [ ] **Bounded native forms:** Specify supported and rejected action shapes; compare pinned upstream hydrated and no-JavaScript POSTs with pre-bound arguments, multiple submit-button overrides, argument ordering, form data, validation, returned state and malformed requests.
+- [ ] **Target-separated dynamic middleware:** Verify browser, SSR and provider graphs, shared dependencies and middleware order; test dynamic imports, rebuild invalidation and fail-closed unsupported edges. Assert private code is absent from browser JS, chunks, source maps and served dev modules.
+- [ ] **Ordered renderer output:** Obtain an upstream fix or maintained fork, or prove an explicit renderer capability; compare mixed ordered output, suspended/streamed boundaries, errors and hydration with the pinned upstream renderer. Transparent rendering is not presently guaranteed; report the limitation until proven.
+
 ## 3. Expand Framework Coverage
 
 - [ ] **Start variants:** Vue Start on the Forge engine, plus separate RSC qualification where applicable. Keep independent peer sets and full Start fixture coverage.
