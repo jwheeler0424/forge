@@ -2664,6 +2664,91 @@ fn shares_dynamic_middleware_provider_across_actions() {
 }
 
 #[test]
+fn shared_dynamic_providers_reject_escaped_process_capabilities() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut missed = Vec::new();
+    for expression in [
+        "((process) => process.mainModule.require('./action'))(process.getBuiltinModule('node:process'))",
+        "((global) => global.process.mainModule.require('./action'))(process.getBuiltinModule('node:process').getBuiltinModule('node:vm').runInThisContext('globalThis'))",
+        "process.getBuiltinModule('node:vm').runInThisContext('1')",
+        "process.getBuiltinModule('vm')['runInNewContext']('1')",
+        "(() => { const builtin = process.getBuiltinModule('node:vm'); return builtin.compileFunction('return 1'); })()",
+        "process.getBuiltinModule(globalThis.builtinName).runInThisContext('1')",
+    ] {
+        if lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        ) != Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport)
+        {
+            missed.push(expression);
+        }
+    }
+    assert!(missed.is_empty(), "missed escaped capabilities: {missed:?}");
+}
+
+#[test]
+fn shared_dynamic_providers_reject_dynamic_function_alias_access() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let mut missed = Vec::new();
+    for expression in [
+        "(() => { const fn = () => 1; return fn[globalThis.key]('return 1')(); })()",
+        "(() => { const fn = () => 1; const alias = fn; return alias['con' + 'structor']('return 1')(); })()",
+        "((fn) => fn[globalThis.key]('return 1')())(() => 1)",
+        "(() => { let fn; fn = () => 1; return fn[globalThis.key]('return 1')(); })()",
+        "(true ? (() => 1) : (() => 2))[globalThis.key]('return 1')()",
+        "(() => ({ fn: () => 1 }))().fn[globalThis.key]('return 1')()",
+    ] {
+        if lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        ) != Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport)
+        {
+            missed.push(expression);
+        }
+    }
+    assert!(missed.is_empty(), "missed dynamic function access: {missed:?}");
+}
+
+#[test]
+fn shared_dynamic_providers_preserve_safe_shadowing_and_reads() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => HANDLER);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    for expression in [
+        "((process) => process.mainModule.require(1))({ mainModule: { require: (value: number) => value } })",
+        "((global) => global.process[global.key])({ key: 'value', process: { value: 1 } })",
+        "(() => { const object = { value: 1 }; return object[globalThis.key]; })()",
+        "process.env[globalThis.key]",
+        "process.getBuiltinModule('node:path').basename('/tmp/action')",
+    ] {
+        lower_many_server_functions_for_file(
+            &source.replace("HANDLER", expression),
+            Syntax::Ts,
+            "action.ts",
+        )
+        .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+    }
+}
+
+#[test]
 fn shared_dynamic_providers_reject_server_only_node_path_imports() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

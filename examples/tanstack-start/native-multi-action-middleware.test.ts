@@ -8,6 +8,103 @@ import { pathToFileURL } from "node:url";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
+async function expectPrivateClientAsset(
+  assetUrl: URL,
+  expectedContents: string,
+  privateMarkers: RegExp,
+) {
+  const response = await fetch(assetUrl);
+  expect(response.status).toBe(200);
+  const contents = await response.text();
+  expect(contents).toBe(expectedContents);
+  expect(contents).not.toMatch(privateMarkers);
+
+  const advertisedMaps = [
+    response.headers.get("SourceMap"),
+    response.headers.get("X-SourceMap"),
+    ...Array.from(
+      contents.matchAll(/[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)/gi),
+      (match) => match[1]!,
+    ),
+  ].filter((value): value is string => value !== null);
+  const mapResponses = await Promise.all(
+    [...new Set([`${assetUrl.pathname}.map`, ...advertisedMaps])].map(async (reference) => {
+      const mapUrl = new URL(reference, assetUrl);
+      expect(mapUrl.protocol === "data:" || mapUrl.origin === assetUrl.origin).toBe(true);
+      const mapResponse = await fetch(mapUrl);
+      return { status: mapResponse.status, contents: await mapResponse.text() };
+    }),
+  );
+  for (const mapResponse of mapResponses) {
+    expect(mapResponse.contents).not.toMatch(privateMarkers);
+    expect(mapResponse.status).toBe(404);
+  }
+  expect(advertisedMaps).toEqual([]);
+  expect(contents).not.toMatch(/data:application\/json/i);
+}
+
+test("client privacy check rejects an unadvertised marker-free 200 map", async () => {
+  const contents = "console.log('client');";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/nested/client.js") return new Response(contents);
+      return new Response(
+        '{"version":3,"sources":["actions.ts"],"names":[],"mappings":"AAAA","sourcesContent":["private\\u002dfirst"]}',
+        { headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  try {
+    await expect(
+      expectPrivateClientAsset(new URL("/nested/client.js", server.url), contents, /private-/),
+    ).rejects.toThrow();
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("client privacy check rejects marker-free maps advertised in headers and comments", async () => {
+  const requested: string[] = [];
+  const contents = "console.log('client');\n//# sourceMappingURL=comment.map";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      requested.push(path);
+      if (path === "/nested/client.js") {
+        return new Response(contents, {
+          headers: { SourceMap: "header.map", "X-SourceMap": "legacy.map" },
+        });
+      }
+      if (path === "/nested/client.js.map") return new Response(null, { status: 404 });
+      return Response.json({
+        version: 3,
+        sources: [],
+        names: [],
+        mappings: "",
+        sourcesContent: [],
+      });
+    },
+  });
+  try {
+    await expect(
+      expectPrivateClientAsset(new URL("/nested/client.js", server.url), contents, /private-/),
+    ).rejects.toThrow();
+    expect(requested.sort()).toEqual([
+      "/nested/client.js",
+      "/nested/client.js.map",
+      "/nested/comment.map",
+      "/nested/header.map",
+      "/nested/legacy.map",
+    ]);
+  } finally {
+    await server.stop(true);
+  }
+});
+
 test.each([
   ["shared import", "./guard.server.ts", 6, "retry"],
   ["unsupported lowering", "./guard", 1, "retry"],
@@ -177,7 +274,7 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
       rustCompiler,
       serverFunctionModules: ["src/actions.ts"],
     });
-    let clientScripts = 0;
+    const clientScripts: string[] = [];
     for await (const asset of new Bun.Glob("**/*").scan({
       cwd: join(root, "dist/public"),
       onlyFiles: true,
@@ -186,11 +283,10 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
       const contents = await Bun.file(join(root, "dist/public", asset)).text();
       expect(contents).not.toMatch(/private-(middleware|client-server|first|second)/);
       if (asset.endsWith(".js")) {
-        clientScripts++;
-        expect(contents).not.toMatch(/sourceMappingURL\s*=|data:application\/json/i);
+        clientScripts.push(asset);
       }
     }
-    expect(clientScripts).toBeGreaterThan(0);
+    expect(clientScripts.length).toBeGreaterThan(0);
     const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
@@ -205,6 +301,13 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
     ]);
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
+      for (const asset of clientScripts) {
+        await expectPrivateClientAsset(
+          new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
+          await Bun.file(join(root, "dist/public", asset)).text(),
+          /private-(middleware|client-server|first|second)/,
+        );
+      }
       await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
       await browser.navigate(server.url.href);
       await browser.evaluate(
@@ -319,12 +422,11 @@ test("dev rebuilds shared imported middleware when the server leaf changes", asy
         const path = asset.replaceAll("\\", "/").slice(publicDir.length);
         const contents = await Bun.file(join(root, asset)).text();
         expect(contents).not.toMatch(/private-dev-(before|after|first|second)/);
-        expect(contents).not.toMatch(/sourceMappingURL\s*=|data:application\/json/i);
-        const response = await fetch(new URL(path, url));
-        expect(response.status).toBe(200);
-        expect(await response.text()).toBe(contents);
-        const mapResponse = await fetch(new URL(`${path}.map`, url));
-        expect(await mapResponse.text()).not.toMatch(/private-dev-(before|after|first|second)/);
+        await expectPrivateClientAsset(
+          new URL(path, url),
+          contents,
+          /private-dev-(before|after|first|second)/,
+        );
       }
     };
     const initialHtml = await (await fetch(url)).text();

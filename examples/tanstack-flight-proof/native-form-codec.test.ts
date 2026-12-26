@@ -1160,6 +1160,8 @@ test("inline stateful wrappers that may change action identity fail at build", (
     "const box = { optIn: stateful }; return box.optIn(identity(increment));",
     "const box = { optIn: stateful }; const forged = identity(increment); return box.optIn(forged);",
     "const box = { optIn: stateful }; return (0, box.optIn)(increment);",
+    "const box = {}; box.optIn = stateful; return box.optIn(increment);",
+    "const box = {}; box.optIn = stateful; const alias = box; return alias.optIn(increment);",
   ]) {
     expect(() =>
       lowerFlightServerFile(
@@ -1267,6 +1269,31 @@ test.each([
     "const box = [increment]; function invoke(increment) { eval('stateful(box[0])'); } return box;",
     false,
   ],
+  [
+    "shadowed action with property-assigned alias",
+    "const box = {}; box.action = increment; function invoke(increment) { eval('stateful(box.action)'); } return box;",
+    false,
+  ],
+  [
+    "shadowed action with aliased property-assigned container",
+    "const box = {}; box.action = increment; const alias = box; function invoke(increment, box) { eval('stateful(alias.action)'); } return alias;",
+    false,
+  ],
+  [
+    "shadowed action with global property-assigned alias",
+    "globalThis.action = increment; function invoke(increment) { eval('stateful(globalThis.action)'); } return increment;",
+    false,
+  ],
+  [
+    "shadowed action with property-assigned helper",
+    "const box = {}; box.optIn = stateful; function invoke(increment) { eval('box.optIn = other'); } return box.optIn(increment);",
+    false,
+  ],
+  [
+    "shadowed action with captured parameter mutation",
+    "function invoke(increment) { eval('value = 42'); } invoke(null); return increment;",
+    true,
+  ],
   ["captured hidden helper", "eval('stateful(increment)'); return increment;", true],
 ])("inline actions reject direct eval with %s at build", (_shape, statement, captured) => {
   expect(() =>
@@ -1281,6 +1308,39 @@ test.each([
       () => "0123456789abcdef01234567",
     ),
   ).toThrow(/eval/i);
+});
+
+test("captured inline actions ignore eval in a separately shadowed scope", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `function Provider(value) {
+        async function increment(previous) { "use server"; return previous + value; }
+        function unrelated(increment, value) { eval('value = 42'); }
+        return increment;
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).not.toThrow();
+});
+
+test("inline actions ignore eval affecting a separate assigned helper", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      import { other } from "./actions";
+      function Provider() {
+        async function increment(previous) { "use server"; return previous; }
+        const box = {}; box.optIn = stateful;
+        function unrelated(increment) { eval('box.optIn = null'); return box.optIn(other); }
+        return increment;
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).not.toThrow();
 });
 
 test("scope analysis ignores a shadowed eval binding", () => {
@@ -1523,24 +1583,101 @@ test("inline stateful helper objects that escape fail at build", () => {
   ).toThrow(/stateful.*(direct|alias|identity)/i);
 });
 
-test("inline stateful object getters do not establish a static helper", () => {
-  const lowered = lowerFlightServerFile(
-    "provider.js",
-    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+test.each([
+  ['import { statefulFlightAction as stateful } from "forge-start:flight-functions";', "stateful"],
+  ['import * as flight from "forge-start:flight-functions";', "flight.statefulFlightAction"],
+])("inline stateful object getters fail at build: %s", (importSource, helper) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `${importSource}
     function Provider() {
-      const box = { get optIn() { return stateful; } };
+      const box = { get optIn() { return ${helper}; } };
       async function increment(previous) { "use server"; return previous; }
       return box.optIn(increment);
     }`,
-    loadFlightParser(root),
-    () => "0123456789abcdef01234567",
-  );
-  expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/stateful|getter|accessor/i);
+});
+
+test("inline stateful getters in objects with other methods fail at build", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider() {
+        const box = { other() {}, get optIn() { return stateful; } };
+        async function increment(previous) { "use server"; return previous; }
+        return box.optIn(increment);
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/stateful|getter|accessor/i);
+});
+
+test("inline action calls through getters with unprovable return values fail at build", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider() {
+        const getHelper = () => stateful;
+        const box = { get optIn() { return getHelper(); } };
+        async function increment(previous) { "use server"; return previous; }
+        return box.optIn(increment);
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/getter|accessor/i);
+});
+
+test.each([
+  "const optIn = box.optIn; return optIn(increment);",
+  "const { optIn } = box; return optIn(increment);",
+  "const alias = box; return alias.optIn(increment);",
+])("inline action calls through getter aliases fail at build: %s", (statement) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider() {
+        const getHelper = () => stateful;
+        const box = { get optIn() { return getHelper(); } };
+        async function increment(previous) { "use server"; return previous; }
+        ${statement}
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/getter|accessor/i);
+});
+
+test("inline actions preserve unrelated getter calls with module actions", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      import { other } from "./actions";
+      function Provider() {
+        const getHelper = () => stateful;
+        const box = { get optIn() { return getHelper(); }, get label() { return "label"; } };
+        async function increment(previous) { "use server"; return previous; }
+        return { ordinary: increment, other: box.optIn(other), label: box.label };
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).not.toThrow();
 });
 
 test.each([
   "return flight.statefulFlightAction(increment);",
   "const optIn = flight.statefulFlightAction; return optIn(increment);",
+  "const { statefulFlightAction: optIn } = flight; return optIn(increment);",
 ])("namespace opt-in for inline actions is preregistered: %s", async (statement) => {
   const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
     "rsc",

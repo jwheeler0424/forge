@@ -49,6 +49,14 @@ test.each([
     "let alias = submit; eval('alias = other'); return statefulFlightAction(alias);",
   ],
   ["hidden helper", "eval('statefulFlightAction(submit)'); return submit;"],
+  [
+    "property-assigned alias with shadowed action",
+    "const box = {}; box.action = submit; function invoke(submit) { eval('statefulFlightAction(box.action)'); } return box;",
+  ],
+  [
+    "captured parameter with shadowed action",
+    "function invoke(submit) { eval('value = 42'); } return submit;",
+  ],
 ])(
   "production build rejects inline action direct eval with %s before execution",
   async (_shape, statement) => {
@@ -64,12 +72,13 @@ test.each([
         join(root, "src/flight-provider.tsx"),
         `import { renderServerComponent } from "@tanstack/react-start/rsc";
       import { statefulFlightAction } from "forge-start:flight-functions";
+      import { Counter } from "../counter";
       throw new Error("provider executed during build");
-      function Provider() {
-        async function submit(previous) { "use server"; return previous; }
+      function Provider(value) {
+        async function submit(previous) { "use server"; return previous + ${_shape === "captured parameter with shadowed action" ? "value" : "1"}; }
         ${statement}
       }
-      export const renderFlight = () => renderServerComponent(Provider());`,
+      export const renderFlight = () => renderServerComponent(<><Counter initial={1} />{Provider(1)}</>);`,
       );
       await expect(
         buildTanStackStart({ root, outdir: "dist", flight: config.tanstackStart.flight }),
@@ -99,6 +108,7 @@ test.each([
   [false, true, true, true, "object-read"],
   [false, true, true, true, "object-unary"],
   [false, true, true, true, "object-default"],
+  [false, true, true, true, "namespace-destructure"],
 ])(
   "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s, inline: %s; prebound rejection: no retries within 500ms)",
   async (mapped, transition, prebound, stateful, inline) => {
@@ -151,7 +161,7 @@ test.each([
           join(root, "src/flight-provider.tsx"),
           `
         import { renderServerComponent } from "@tanstack/react-start/rsc";
-        ${stateful ? 'import { statefulFlightAction } from "forge-start:flight-functions";' : ""}
+        ${stateful ? (inline === "namespace-destructure" ? 'import * as flight from "forge-start:flight-functions";' : 'import { statefulFlightAction } from "forge-start:flight-functions";') : ""}
         import { increment } from "./native-form-action";
         import { Form } from "../counter";
         ${
@@ -167,7 +177,8 @@ test.each([
           ${inline === "object-read" ? "const label = box.label;" : ""}
           ${inline === "object-unary" ? "const missing = !box.label;" : ""}
           ${inline === "object-default" ? "const { optIn = statefulFlightAction } = box;" : ""}
-          ${inline === "return" || inline === "object-return" || inline === "object-read" || inline === "object-unary" || inline === "object-default" ? `return ${inline === "return" ? "statefulFlightAction" : inline === "object-default" ? "optIn" : "alias.optIn"}(submit);` : `return <Form action={${inline === "jsx" ? "statefulFlightAction(submit)" : inline === "object-jsx" ? "alias.optIn(submit)" : "action"}.bind(null, "fixed")} />;`}
+          ${inline === "namespace-destructure" ? "const { statefulFlightAction: optIn } = flight;" : ""}
+          ${inline === "return" || inline === "object-return" || inline === "object-read" || inline === "object-unary" || inline === "object-default" ? `return ${inline === "return" ? "statefulFlightAction" : inline === "object-default" ? "optIn" : "alias.optIn"}(submit);` : `return <Form action={${inline === "jsx" ? "statefulFlightAction(submit)" : inline === "object-jsx" ? "alias.optIn(submit)" : inline === "namespace-destructure" ? "optIn(submit)" : "action"}.bind(null, "fixed")} />;`}
         }
         export const renderFlight = () => ${inline === "return" || inline === "object-return" || inline === "object-read" || inline === "object-unary" || inline === "object-default" ? 'renderServerComponent(<Form action={Provider().bind(null, "fixed")} />)' : "renderServerComponent(<Provider />)"};`
             : `

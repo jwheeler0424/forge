@@ -1265,19 +1265,94 @@ fn has_unproven_create_require_pattern<'a>(
     true
 }
 
-fn is_shadowed_runtime_root(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+fn is_plain_local_object(expression: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(object) = expression.get_inner_expression() else {
+        return false;
+    };
+    object.properties.iter().all(|property| {
+        matches!(property, ObjectPropertyKind::ObjectProperty(property)
+            if matches!(property.key, PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_))
+                && !property.shorthand
+                && property.key.static_name().is_some_and(|name| name != "__proto__"))
+    })
+}
+
+fn pattern_has_local_object(
+    pattern: &BindingPattern<'_>,
+    value: &Expression<'_>,
+    symbol: SymbolId,
+) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(binding) => {
+            binding.symbol_id.get() == Some(symbol) && is_plain_local_object(value)
+        }
+        BindingPattern::ObjectPattern(pattern) if is_plain_local_object(value) => {
+            let Expression::ObjectExpression(object) = value.get_inner_expression() else {
+                return false;
+            };
+            pattern.properties.iter().any(|binding| {
+                let Some(name) = binding.key.static_name() else {
+                    return false;
+                };
+                object.properties.iter().any(|property| {
+                    matches!(property, ObjectPropertyKind::ObjectProperty(property)
+                        if property.key.static_name().is_some_and(|key| key == name)
+                            && pattern_has_local_object(&binding.value, &property.value, symbol))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_proven_local_object(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
+    if semantic.scoping().get_resolved_references(symbol).any(|reference| reference.is_write()) {
+        return false;
+    }
+    semantic.nodes().iter().any(|node| match node.kind() {
+        AstKind::VariableDeclarator(declaration) => declaration.init.as_ref().is_some_and(|value| {
+            pattern_has_local_object(&declaration.id, value, symbol)
+        }),
+        AstKind::FormalParameters(parameters) => {
+            let mut ancestors = semantic.nodes().ancestor_kinds(node.id());
+            let Some(function_span) = ancestors.by_ref().find_map(|parent| match parent {
+                AstKind::Function(function) => Some(function.span),
+                AstKind::ArrowFunctionExpression(function) => Some(function.span),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let Some(AstKind::CallExpression(call)) = ancestors
+                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)))
+            else {
+                return false;
+            };
+            call.callee.get_inner_expression().span() == function_span
+                && parameters.items.iter().enumerate().any(|(index, parameter)| {
+                    call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
+                        && call.arguments.get(index).and_then(|argument| argument.as_expression())
+                            .is_some_and(|value| pattern_has_local_object(&parameter.pattern, value, symbol))
+                })
+        }
+        _ => false,
+    })
+}
+
+fn is_shadowed_runtime_root(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
     match expression.get_inner_expression() {
         Expression::Identifier(reference) => {
             matches!(reference.name.as_str(), "process" | "global" | "globalThis")
-                && resolved_symbol(scoping, reference).is_some()
+                && resolved_symbol(scoping, reference)
+                    .is_some_and(|symbol| is_proven_local_object(symbol, semantic))
         }
         Expression::StaticMemberExpression(member) => {
-            is_shadowed_runtime_root(&member.object, scoping)
+            is_shadowed_runtime_root(&member.object, semantic)
         }
         Expression::ComputedMemberExpression(member) => {
-            is_shadowed_runtime_root(&member.object, scoping)
+            is_shadowed_runtime_root(&member.object, semantic)
         }
-        Expression::CallExpression(call) => is_shadowed_runtime_root(&call.callee, scoping),
+        Expression::CallExpression(call) => is_shadowed_runtime_root(&call.callee, semantic),
         _ => false,
     }
 }
@@ -1307,7 +1382,7 @@ fn is_process_module_builtin(expression: &Expression<'_>, scoping: &Scoping) -> 
     };
     is_process_module_loader_context(expression, scoping)
         && !matches!(call.arguments.first().and_then(|argument| argument.as_expression()).map(Expression::get_inner_expression),
-            Some(Expression::StringLiteral(name)) if name.value != "module" && name.value != "node:module")
+            Some(Expression::StringLiteral(name)) if !matches!(name.value.as_str(), Some("module" | "node:module" | "vm" | "node:vm")))
 }
 
 fn is_process_module_namespace(expression: &Expression<'_>, scoping: &Scoping) -> bool {
@@ -1445,14 +1520,39 @@ fn has_own_primitive_constructor(expression: &Expression<'_>) -> bool {
     found
 }
 
+fn is_proven_computed_receiver(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    if is_shadowed_runtime_root(expression, semantic) {
+        return true;
+    }
+    match expression.get_inner_expression() {
+        Expression::Identifier(reference) => resolved_symbol(scoping, reference)
+            .is_some_and(|symbol| is_proven_local_object(symbol, semantic)),
+        Expression::ObjectExpression(_) => is_plain_local_object(expression),
+        Expression::StaticMemberExpression(member) => {
+            (member.property.name == "env"
+                && is_process_module_loader_context(&member.object, scoping))
+                || (is_global_object(&member.object, scoping) && member.property.name != "process")
+                || (matches!(member.object.get_inner_expression(), Expression::ObjectExpression(_))
+                    && is_plain_local_object(&member.object)
+                    && matches!(member.object.get_inner_expression(), Expression::ObjectExpression(object)
+                        if object.properties.iter().any(|property| matches!(property,
+                            ObjectPropertyKind::ObjectProperty(property)
+                                if property.key.static_name().is_some_and(|name| name == member.property.name)
+                                    && is_plain_local_object(&property.value)))))
+                || (is_proven_computed_receiver(&member.object, semantic)
+                    && !matches!(member.object.get_inner_expression(), Expression::ObjectExpression(_)))
+        }
+        Expression::CallExpression(_) => {
+            is_process_module_loader_context(expression, scoping)
+                && !is_process_module_builtin(expression, scoping)
+        }
+        _ => false,
+    }
+}
+
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
-    let is_function_literal = |expression: &Expression<'_>| {
-        matches!(
-            expression.get_inner_expression(),
-            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
-        )
-    };
     semantic.nodes().iter().any(|node| match node.kind() {
         AstKind::ImportExpression(_) => true,
         AstKind::CallExpression(call)
@@ -1467,9 +1567,14 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                                 Expression::StringLiteral(name) if name.value != "getBuiltinModule")))
                 && call.arguments.first().is_some_and(|argument| {
                     !matches!(argument.as_expression().map(Expression::get_inner_expression),
-                        Some(Expression::StringLiteral(name)) if name.value != "module" && name.value != "node:module")
+                        Some(Expression::StringLiteral(name)) if !matches!(name.value.as_str(), Some("module" | "node:module" | "vm" | "node:vm")))
                 }) =>
         {
+            if !matches!(call.arguments.first().and_then(|argument| argument.as_expression()).map(Expression::get_inner_expression),
+                Some(Expression::StringLiteral(name)) if matches!(name.value.as_str(), Some("module" | "node:module" | "vm" | "node:vm")))
+            {
+                return true;
+            }
             let parent = semantic.nodes().ancestor_kinds(node.id())
                 .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)));
             !matches!(parent, Some(AstKind::StaticMemberExpression(member))
@@ -1526,7 +1631,7 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
         }
         AstKind::StaticMemberExpression(member) => {
             (matches!(member.property.name.as_str(), "require" | "createRequire")
-                && !is_shadowed_runtime_root(&member.object, scoping))
+                && !is_shadowed_runtime_root(&member.object, semantic))
                 || (is_process_module_namespace(&member.object, scoping)
                     && !matches!(member.property.name.as_str(), "Module" | "builtinModules"))
                 || (member.property.name == "Module"
@@ -1561,7 +1666,7 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
             match member.expression.get_inner_expression() {
                 Expression::StringLiteral(name) => {
                     ((name.value == "require" || name.value == "createRequire")
-                        && !is_shadowed_runtime_root(&member.object, scoping)
+                        && !is_shadowed_runtime_root(&member.object, semantic)
                         || (name.value == "constructor" && !has_own_primitive_constructor(&member.object)))
                         || (is_process_module_namespace(&member.object, scoping)
                             && name.value != "Module"
@@ -1595,9 +1700,7 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                                 || name.value == "eval"
                                 || name.value == "Function"))
                 }
-                _ => is_global_object(&member.object, scoping)
-                    || is_function_literal(&member.object)
-                    || is_process_module_loader_context(&member.object, scoping),
+                _ => !is_proven_computed_receiver(&member.object, semantic),
             }
         }
         _ => false,

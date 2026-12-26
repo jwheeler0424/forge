@@ -614,7 +614,13 @@ function lowerInlineFlightAction(
       const { start, end } = action.node;
       const count = captures.size;
       if (
-        directEvals.some((call) => call.scope.getBinding(actionName.name!) === declarationBinding)
+        directEvals.some(
+          (call) =>
+            call.scope.getBinding(actionName.name!) === declarationBinding ||
+            [...captures].some(
+              (name) => call.scope.getBinding(name) === owner.scope.getBinding(name),
+            ),
+        )
       )
         return reject(`${count ? "captured " : "inline "}action is exposed to direct eval`);
       const target = literal(targetId(`inline:${ownerName}:${actionName.name}`));
@@ -633,7 +639,9 @@ function lowerInlineFlightAction(
         return node;
       };
       const propertyName = (node: SyntaxNode): string | undefined => {
-        const key = node.type === "ObjectProperty" ? node.key : node.property;
+        const key = ["ObjectProperty", "ObjectMethod"].includes(node.type)
+          ? node.key
+          : node.property;
         if (node.computed) return key?.type === "StringLiteral" ? String(key.value) : undefined;
         return key?.type === "Identifier"
           ? key.name
@@ -765,14 +773,37 @@ function lowerInlineFlightAction(
         }
         if (object?.type !== "ObjectExpression" || !object.properties?.length) return;
         const properties = object.properties;
+        const getter = properties.find(
+          (property) =>
+            property.type === "ObjectMethod" &&
+            property.kind === "get" &&
+            propertyName(property) === name,
+        );
+        if (getter)
+          return {
+            path,
+            value: getter,
+            evalRisk: evalRisk.value,
+            safe: false,
+            ownProperties: new Set(
+              properties.map(propertyName).filter((key): key is string => !!key),
+            ),
+          };
         if (
           properties.some(
-            (property) => property.type !== "ObjectProperty" || !propertyName(property),
+            (property) =>
+              !["ObjectProperty", "ObjectMethod"].includes(property.type) ||
+              (property.type === "ObjectMethod" && property.kind !== "get") ||
+              !propertyName(property),
           )
         )
           return;
         const matching = properties.filter((property) => propertyName(property) === name);
-        if (matching.length !== 1 || typeof matching[0]!.value !== "object") return;
+        if (
+          matching.length !== 1 ||
+          (matching[0]!.type === "ObjectProperty" && typeof matching[0]!.value !== "object")
+        )
+          return;
         const ownProperties = new Set(
           properties
             .filter((property) => property.computed || propertyName(property) !== "__proto__")
@@ -780,18 +811,97 @@ function lowerInlineFlightAction(
         );
         return {
           path,
-          value: matching[0]!.value,
+          value:
+            matching[0]!.type === "ObjectMethod"
+              ? matching[0]!
+              : (matching[0]!.value as SyntaxNode),
           evalRisk: evalRisk.value,
           safe: true,
           ownProperties,
         };
       };
+      const getterCallee = (
+        path: ScopePath,
+        callee: SyntaxNode | null | undefined,
+        seen = new Set<ScopePath>(),
+      ): boolean => {
+        callee = unwrap(callee);
+        if (callee?.type === "Identifier" && callee.name) {
+          const binding = path.scope.getBinding(callee.name);
+          if (!binding || seen.has(binding.path) || binding.path.node.type !== "VariableDeclarator")
+            return false;
+          seen.add(binding.path);
+          const pattern = binding.path.node.id;
+          if (pattern?.type === "ObjectPattern") {
+            const selected = pattern.properties?.find(
+              (property) =>
+                property.type === "ObjectProperty" &&
+                typeof property.value === "object" &&
+                (property.value.type === "Identifier"
+                  ? property.value.name === callee!.name
+                  : property.value.type === "AssignmentPattern" &&
+                    property.value.left?.name === callee!.name),
+            );
+            const name = selected && propertyName(selected);
+            const property = name && objectProperty(binding.path, binding.path.node.init, name);
+            return property?.value.type === "ObjectMethod" && property.value.kind === "get";
+          }
+          return getterCallee(binding.path, binding.path.node.init, seen);
+        }
+        if (!callee || !["MemberExpression", "OptionalMemberExpression"].includes(callee.type))
+          return false;
+        const name = propertyName(callee);
+        const property = name && objectProperty(path, callee.object, name);
+        return property?.value.type === "ObjectMethod" && property.value.kind === "get";
+      };
+      const assignedHelpers: {
+        binding: NonNullable<ReturnType<ScopePath["scope"]["getBinding"]>>;
+        name: string | undefined;
+        helper: string;
+      }[] = [];
+      const originalBinding = (
+        binding: ReturnType<ScopePath["scope"]["getBinding"]>,
+      ): ReturnType<ScopePath["scope"]["getBinding"]> => {
+        const seen = new Set<ScopePath>();
+        while (binding && !seen.has(binding.path)) {
+          seen.add(binding.path);
+          const init = unwrap(binding.path.node.init);
+          if (
+            !binding.constant ||
+            binding.kind !== "const" ||
+            init?.type !== "Identifier" ||
+            !init.name
+          )
+            break;
+          const next = binding.path.scope.getBinding(init.name);
+          if (!next) break;
+          binding = next;
+        }
+        return binding;
+      };
       const statefulCallee = (
         path: ScopePath,
         callee: SyntaxNode | null | undefined,
         seen = new Set<ScopePath>(),
-      ): { name: string; safe: boolean } | undefined => {
+      ): { name: string; safe: boolean; evalRisk?: boolean } | undefined => {
         callee = unwrap(callee);
+        if (callee?.type === "ObjectMethod" && callee.kind === "get") {
+          let helper: { name: string; safe: boolean } | undefined;
+          path.traverse({
+            ObjectMethod(method) {
+              if (method.node !== callee) return;
+              method.traverse({
+                ReferencedIdentifier(reference) {
+                  helper ??= statefulCallee(reference, reference.node, new Set(seen));
+                },
+                "MemberExpression|OptionalMemberExpression"(reference) {
+                  helper ??= statefulCallee(reference, reference.node, new Set(seen));
+                },
+              });
+            },
+          });
+          return helper && { name: helper.name, safe: false };
+        }
         if (callee && ["CallExpression", "OptionalCallExpression"].includes(callee.type)) {
           const method = unwrap(callee.callee);
           if (
@@ -835,6 +945,25 @@ function lowerInlineFlightAction(
                 )
               : undefined;
           const selectedName = selected && propertyName(selected);
+          const initializer = unwrap(binding.path.node.init);
+          const namespaceBinding =
+            initializer?.type === "Identifier" && initializer.name
+              ? binding.path.scope.getBinding(initializer.name)
+              : undefined;
+          if (
+            selectedName === "statefulFlightAction" &&
+            namespaceBinding?.path.node.type === "ImportNamespaceSpecifier" &&
+            namespaceBinding.path.parentPath?.node.source?.value === functionsId &&
+            namespaceBinding.path.node.local?.name
+          )
+            return {
+              name: `${namespaceBinding.path.node.local.name}.statefulFlightAction`,
+              safe:
+                typeof selected?.value === "object" &&
+                selected.value.type === "Identifier" &&
+                binding.constant &&
+                binding.kind === "const",
+            };
           const property =
             selectedName === undefined
               ? undefined
@@ -892,7 +1021,47 @@ function lowerInlineFlightAction(
             reject("stateful inline action object is exposed to direct eval");
           if (imported) return { name: imported.name, safe: imported.safe && property.safe };
         }
+        if (binding) {
+          const assigned = assignedHelpers.find(
+            (entry) =>
+              originalBinding(entry.binding) === originalBinding(binding) &&
+              (entry.name === undefined || entry.name === name),
+          );
+          if (assigned) {
+            return {
+              name: assigned.helper,
+              safe: false,
+              evalRisk: directEvals.some(
+                (call) =>
+                  call.scope.getBinding(callee.object!.name!) === binding ||
+                  call.scope.getBinding(assigned.binding.path.node.id?.name ?? "") ===
+                    assigned.binding,
+              ),
+            };
+          }
+        }
       };
+      owner.traverse({
+        AssignmentExpression(assignment) {
+          const helper = statefulCallee(assignment, assignment.node.right);
+          if (!helper) return;
+          let assigned = unwrap(assignment.node.left);
+          if (
+            !assigned ||
+            !["MemberExpression", "OptionalMemberExpression"].includes(assigned.type)
+          )
+            return;
+          const name = propertyName(assigned);
+          while (
+            assigned &&
+            ["MemberExpression", "OptionalMemberExpression"].includes(assigned.type)
+          )
+            assigned = unwrap(assigned.object);
+          if (assigned?.type !== "Identifier" || !assigned.name) return;
+          const binding = assignment.scope.getBinding(assigned.name);
+          if (binding) assignedHelpers.push({ binding, name, helper: helper.name });
+        },
+      });
       let statefulImport: string | undefined;
       const checkedStatefulCalls = new Set<SyntaxNode>();
       const references = declarationBinding.referencePaths.map((reference) => ({
@@ -953,14 +1122,46 @@ function lowerInlineFlightAction(
               ...alias.referencePaths.map((reference) => ({ reference, safe: false })),
             );
         }
+        if (
+          declarator?.node.type === "AssignmentExpression" &&
+          declarator.node.right === stored.node
+        ) {
+          let assigned = unwrap(declarator.node.left);
+          while (
+            assigned &&
+            ["MemberExpression", "OptionalMemberExpression"].includes(assigned.type)
+          )
+            assigned = unwrap(assigned.object);
+          if (assigned?.type === "Identifier" && assigned.name) {
+            const alias = declarator.scope.getBinding(assigned.name);
+            if (!alias && directEvals.length)
+              reject("inline action alias is exposed to direct eval");
+            if (
+              alias &&
+              directEvals.some((call) => call.scope.getBinding(assigned!.name!) === alias)
+            )
+              reject("inline action alias is exposed to direct eval");
+            if (alias)
+              references.push(
+                ...alias.referencePaths.map((reference) => ({ reference, safe: false })),
+              );
+          } else if (assigned && directEvals.length) {
+            reject("inline action alias is exposed to direct eval");
+          }
+        }
         for (
           let ancestor = expression.parentPath;
           ancestor && ancestor !== owner;
           ancestor = ancestor.parentPath
         ) {
           if (!["CallExpression", "OptionalCallExpression"].includes(ancestor.node.type)) continue;
+          if (getterCallee(ancestor, ancestor.node.callee))
+            reject(
+              "inline action helper through a getter cannot be proven safe; call the helper directly",
+            );
           const imported = statefulCallee(ancestor, ancestor.node.callee);
           if (!imported) continue;
+          if (imported.evalRisk) reject("stateful inline action helper is exposed to direct eval");
           if (!safe || !imported.safe)
             reject(
               "stateful inline action requires a direct helper call and unmodified const aliases",
@@ -977,8 +1178,9 @@ function lowerInlineFlightAction(
       }
       owner.traverse({
         "CallExpression|OptionalCallExpression"(call) {
-          if (checkedStatefulCalls.has(call.node) || !statefulCallee(call, call.node.callee))
-            return;
+          if (checkedStatefulCalls.has(call.node)) return;
+          const imported = statefulCallee(call, call.node.callee);
+          if (!imported) return;
           const callee = unwrap(call.node.callee);
           const bindingHelper =
             callee &&
@@ -1019,6 +1221,7 @@ function lowerInlineFlightAction(
               "ImportNamespaceSpecifier"
           )
             return;
+          if (imported.evalRisk) reject("stateful inline action helper is exposed to direct eval");
           reject(
             "stateful inline action identity is ambiguous; pass an unmodified action directly",
           );
