@@ -184,18 +184,7 @@ export class BrowserReload {
     ) {
       return response;
     }
-    const headers = new Headers(response.headers);
-    for (const header of [
-      "content-length",
-      "etag",
-      "last-modified",
-      "content-digest",
-      "digest",
-      "content-md5",
-    ]) {
-      headers.delete(header);
-    }
-    headers.set("cache-control", "no-store");
+    const prepared = this.finalizeInjectedResponse(response);
     const nonceAttribute =
       nonce === undefined
         ? ""
@@ -220,13 +209,27 @@ export class BrowserReload {
           body.append(script, { html: true });
         },
       })
-      .transform(
-        new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        }),
-      );
+      .transform(prepared);
+  }
+
+  finalizeInjectedResponse(response: Response): Response {
+    const headers = new Headers(response.headers);
+    for (const header of [
+      "content-length",
+      "etag",
+      "last-modified",
+      "content-digest",
+      "digest",
+      "content-md5",
+    ]) {
+      headers.delete(header);
+    }
+    headers.set("cache-control", "no-store");
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   }
 
   private script(version: string, flightRevision?: string, nonceAttribute = ""): string {

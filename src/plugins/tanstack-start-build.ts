@@ -3417,9 +3417,10 @@ export async function buildTanStackStart({
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
         ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
-        ${flightIsbot || flightDevGeneration ? 'import { AsyncLocalStorage } from "node:async_hooks";' : ""}
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const renderedResponseScope = new AsyncLocalStorage();
         ${flightIsbot ? "const prerenderScope = new AsyncLocalStorage();" : ""}
-        ${flightDevGeneration ? "const devResponseScope = new AsyncLocalStorage(); export const withFlightDevResponse = (inject, run) => devResponseScope.run(inject, run);" : ""}
+        ${flightDevGeneration ? "const devResponseScope = new AsyncLocalStorage(); export const withFlightDevResponse = (inject, run, finalize) => devResponseScope.run({ inject, finalize }, run);" : ""}
         const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
@@ -3460,7 +3461,18 @@ export async function buildTanStackStart({
               signal: request.signal, rendererSafePoint: "script-close",
             })`
             }, { status: getSsrStatus(router), headers: responseHeaders });
-            return createSsrStreamResponse(router, ${flightDevGeneration ? 'request.method === "HEAD" ? response : (devResponseScope.getStore()?.(response, router.options.ssr?.nonce) ?? response)' : "response"});
+            ${flightDevGeneration ? 'const prepared = request.method === "HEAD" ? response : (devResponseScope.getStore()?.inject(response, router.options.ssr?.nonce) ?? response);' : "const prepared = response;"}
+            const rendered = renderedResponseScope.getStore();
+            if (rendered) { rendered.body = prepared.body; rendered.injected = prepared !== response; }
+            const result = createSsrStreamResponse(router, prepared);
+            if (request.method === "HEAD" && rendered) {
+              const dispose = result.dispose;
+              result.dispose = (reason) => {
+                if (reason === "HEAD body stripped") rendered.head = true;
+                return dispose(reason);
+              };
+            }
+            return result;
           } catch (error) {
             router.serverSsr?.cleanup();
             throw error;
@@ -3494,7 +3506,28 @@ export async function buildTanStackStart({
             });
           }
           if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
-          return ${rsc ? "withFlightRequest(() => handler.fetch(request, ...options))" : "handler.fetch(request, ...options)"};
+          return ${
+            rsc
+              ? `renderedResponseScope.run({}, async () => {
+            const rendered = renderedResponseScope.getStore();
+            let response = await withFlightRequest(() => handler.fetch(request, ...options));
+            if ((response.body && response.body === rendered.body) || (request.method === "HEAD" && rendered.head)) {
+              ${
+                flightIsbot
+                  ? `const headers = new Headers(response.headers);
+              const vary = (headers.get("vary") ?? "").split(",").map(token => token.trim().toLowerCase());
+              if (!vary.includes("*") && !vary.includes("user-agent")) {
+                headers.append("vary", "User-Agent");
+                response = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+              }`
+                  : ""
+              }
+              ${flightDevGeneration ? "if (rendered.injected) response = devResponseScope.getStore()?.finalize(response) ?? response;" : ""}
+            }
+            return response;
+          })`
+              : "handler.fetch(request, ...options)"
+          };
         }
         export default ${
           flightIsbot

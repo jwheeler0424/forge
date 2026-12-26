@@ -40,6 +40,47 @@ test("escapes the nonce on both injected scripts without changing CSP", async ()
   expect(html).toContain("/_forge/browser-reload.js?v=version");
 });
 
+test("finalizes injected responses with immutable headers without changing the stream", async () => {
+  class ImmutableHeaders extends Headers {
+    override set(): void {
+      throw new TypeError("immutable");
+    }
+    override delete(): void {
+      throw new TypeError("immutable");
+    }
+  }
+  const response = new Response("injected", { status: 203, statusText: "Test" });
+  Object.defineProperty(response, "headers", {
+    value: new ImmutableHeaders({
+      "cache-control": "public, max-age=600",
+      etag: '"stale"',
+      "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+      "content-digest": "sha-256=:stale:",
+      digest: "stale",
+      "content-md5": "stale",
+      "content-length": "8",
+      vary: "Accept-Language",
+    }),
+  });
+  const result = new BrowserReload().finalizeInjectedResponse(response);
+  expect(result.body).toBe(response.body);
+  expect(result.status).toBe(203);
+  expect(result.statusText).toBe("Test");
+  expect(result.headers.get("vary")).toBe("Accept-Language");
+  expect(result.headers.get("cache-control")).toBe("no-store");
+  for (const header of [
+    "etag",
+    "last-modified",
+    "content-digest",
+    "digest",
+    "content-md5",
+    "content-length",
+  ]) {
+    expect(result.headers.has(header)).toBe(false);
+  }
+  expect(await result.text()).toBe("injected");
+});
+
 test("canceling a rewritten response cancels its original stream", async () => {
   const canceled = Promise.withResolvers<unknown>();
   const source = new ReadableStream({
@@ -50,14 +91,15 @@ test("canceling a rewritten response cancels its original stream", async () => {
       canceled.resolve(reason);
     },
   });
-  const response = new BrowserReload().injectResponse(
+  const browserReload = new BrowserReload();
+  const response = browserReload.injectResponse(
     new Response(source, { headers: { "content-type": "text/html" } }),
     "version",
     "/refresh.js",
     undefined,
     "nonce",
   );
-  await response.body!.cancel("test cancellation");
+  await browserReload.finalizeInjectedResponse(response).body!.cancel("test cancellation");
   expect(await Promise.race([canceled.promise, Bun.sleep(1000).then(() => "timeout")])).not.toBe(
     "timeout",
   );

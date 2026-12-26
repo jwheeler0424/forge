@@ -1592,6 +1592,176 @@ test("Forge rejects implicit Flight", async () => {
   await expect(buildTanStackStart(options)).rejects.toThrow("explicit tanstackStart.flight opt-in");
 });
 
+test.each(["production", "dev"] as const)(
+  "Flight %s preserves final response headers after route middleware",
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-final-headers-"));
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+        Bun.write(
+          join(root, "forge.config.ts"),
+          `import config from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "forge.config.ts")).href)};
+          export default { ...config, server: { port: 0 }, tanstackStart: { ...config.tanstackStart, flight: { ...config.tanstackStart.flight, streaming: "upstream" } } };`,
+        ),
+      ]);
+      const manifestPath = join(root, "package.json");
+      const manifest = await Bun.file(manifestPath).json();
+      manifest.imports = {
+        ...manifest.imports,
+        "#final-header-handlers": {
+          browser: "./src/final-header-handlers.browser.ts",
+          default: "./src/final-header-handlers.server.ts",
+        },
+      };
+      await Promise.all([
+        Bun.write(manifestPath, JSON.stringify(manifest)),
+        Bun.write(
+          join(root, "src/final-header-handlers.browser.ts"),
+          "export const handlers = {};",
+        ),
+        Bun.write(
+          join(root, "src/final-header-handlers.server.ts"),
+          `class ImmutableHeaders extends Headers {
+            set() { throw new TypeError("immutable"); }
+            delete() { throw new TypeError("immutable"); }
+            append() { throw new TypeError("immutable"); }
+          }
+          export const handlers = {
+            GET: async ({ request, next }) => {
+              const result = await next();
+              const params = new URL(request.url).searchParams;
+              if (params.has("replace")) return new Response("replacement", {
+                status: 202, headers: { "content-type": "text/html", "vary": "Accept-Language", "cache-control": "public, max-age=600", "etag": '"replacement"' },
+              });
+              result.response.headers.set("vary", params.get("vary") || "Accept-Language");
+              result.response.headers.set("cache-control", "public, max-age=600");
+              result.response.headers.set("etag", '"stale"');
+              result.response.headers.set("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+              result.response.headers.set("content-digest", "sha-256=:stale:");
+              if (params.has("rewrap")) return new Response(result.response.body, { status: 203, headers: result.response.headers });
+              if (params.has("immutable")) Object.defineProperty(result.response, "headers", { value: new ImmutableHeaders(result.response.headers) });
+              return result;
+            },
+          };`,
+        ),
+      ]);
+      const routerPath = join(root, "src/router.tsx");
+      await Bun.write(
+        routerPath,
+        'import { handlers as finalHeaderHandlers } from "#final-header-handlers";\n' +
+          (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n").replace(
+            `...nativeFormRouteOptions({
+    POST: async ({ request }) => new Response(await request.text(), { status: 201 }),
+  }),`,
+            "...nativeFormRouteOptions(finalHeaderHandlers),",
+          ),
+      );
+      const server =
+        mode === "dev"
+          ? await serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root)
+          : await serveBuiltStart(
+              (
+                await buildTanStackStart({
+                  root,
+                  outdir: "dist",
+                  flight: { ...flight, streaming: "upstream" },
+                })
+              ).serverEntry,
+            );
+      try {
+        for (const userAgent of [streamingUserAgent, "Googlebot"]) {
+          const response = await fetch(new URL("/plain", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(response.status).toBe(200);
+          if (mode === "dev") {
+            expect(response.headers.get("cache-control")).toBe("no-store");
+            expect(response.headers.get("etag")).toBeNull();
+            expect(response.headers.get("last-modified")).toBeNull();
+            expect(response.headers.get("content-digest")).toBeNull();
+          } else {
+            expect(response.headers.get("cache-control")).toBe("public, max-age=600");
+            expect(response.headers.get("etag")).toBe('"stale"');
+          }
+          expect(response.headers.get("vary")?.toLowerCase()).toBe("accept-language, user-agent");
+          const html = await response.text();
+          expect(html.includes("/_forge/browser-reload.js")).toBe(mode === "dev");
+          const rewrapped = await fetch(new URL("/plain?rewrap", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(rewrapped.status).toBe(203);
+          expect(rewrapped.headers.get("vary")?.toLowerCase()).toBe("accept-language, user-agent");
+          expect(rewrapped.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(rewrapped.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
+          await rewrapped.arrayBuffer();
+          const immutable = await fetch(new URL("/plain?immutable", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(immutable.status).toBe(200);
+          expect(immutable.headers.get("vary")?.toLowerCase()).toBe("accept-language, user-agent");
+          expect(immutable.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          await immutable.arrayBuffer();
+          for (const vary of ["*", "Accept-Encoding, uSeR-aGeNt"]) {
+            const preserved = await fetch(
+              new URL(`/plain?vary=${encodeURIComponent(vary)}`, server.url),
+              { headers: { "user-agent": userAgent } },
+            );
+            expect(preserved.headers.get("vary")).toBe(vary);
+            await preserved.arrayBuffer();
+          }
+          const replacement = await fetch(new URL("/plain?replace", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(replacement.status).toBe(202);
+          expect(replacement.headers.get("vary")).toBe("Accept-Language");
+          expect(replacement.headers.get("cache-control")).toBe("public, max-age=600");
+          expect(replacement.headers.get("etag")).toBe('"replacement"');
+          expect(await replacement.text()).toBe("replacement");
+          const head = await fetch(new URL("/plain", server.url), {
+            method: "HEAD",
+            headers: { "user-agent": userAgent },
+          });
+          expect(head.headers.get("vary")?.toLowerCase()).toBe("accept-language, user-agent");
+          expect(head.headers.get("cache-control")).toBe("public, max-age=600");
+          expect(await head.text()).toBe("");
+          const replacedHead = await fetch(new URL("/plain?replace", server.url), {
+            method: "HEAD",
+            headers: { "user-agent": userAgent },
+          });
+          expect(replacedHead.status).toBe(202);
+          expect(replacedHead.headers.get("vary")).toBe("Accept-Language");
+          expect(replacedHead.headers.get("cache-control")).toBe("public, max-age=600");
+        }
+        const concurrent = await Promise.all(
+          ["/plain", "/plain?replace", "/plain?rewrap"].map((path) =>
+            fetch(new URL(path, server.url)),
+          ),
+        );
+        expect(concurrent.map((response) => response.headers.get("vary"))).toEqual([
+          "Accept-Language, User-Agent",
+          "Accept-Language",
+          "Accept-Language, User-Agent",
+        ]);
+        expect(concurrent[1]!.headers.get("cache-control")).toBe("public, max-age=600");
+        await Promise.all(concurrent.map((response) => response.arrayBuffer()));
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
 test("Flight streaming modes vary HTML responses appropriately", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-flight-vary-"));
   try {

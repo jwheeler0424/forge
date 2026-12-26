@@ -1270,6 +1270,16 @@ test.each([
     false,
   ],
   [
+    "shadowed action with destructured object alias",
+    "const { action: alias } = { action: increment }; function invoke(increment) { eval('stateful(alias)'); } return alias;",
+    false,
+  ],
+  [
+    "shadowed action with destructured array alias",
+    "const [alias] = [increment]; function invoke(increment) { eval('stateful(alias)'); } return alias;",
+    false,
+  ],
+  [
     "shadowed action with property-assigned alias",
     "const box = {}; box.action = increment; function invoke(increment) { eval('stateful(box.action)'); } return box;",
     false,
@@ -1393,6 +1403,23 @@ test("inline providers can opt into an unrelated module-level action", () => {
     () => "0123456789abcdef01234567",
   );
   expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
+});
+
+test("inline providers preserve module actions passed to another function", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      import { other } from "./actions";
+      function Provider() {
+        async function increment(previous) { "use server"; return previous; }
+        consume(stateful(other));
+        return increment;
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).not.toThrow();
 });
 
 test.each([false, true])(
@@ -1581,6 +1608,75 @@ test("inline stateful helper objects that escape fail at build", () => {
       () => "0123456789abcdef01234567",
     ),
   ).toThrow(/stateful.*(direct|alias|identity)/i);
+});
+
+test.each([
+  ["returned helper", "const factory = () => stateful; return factory()(increment);"],
+  ["inline factory", "return (() => stateful)()(increment);"],
+  [
+    "factory object",
+    "const factory = () => ({ optIn: stateful }); return factory().optIn(increment);",
+  ],
+  [
+    "stored factory result",
+    "const factory = () => stateful; const optIn = factory(); return optIn(increment);",
+  ],
+  [
+    "stored factory property",
+    "const factory = () => stateful; const box = { optIn: factory() }; return box.optIn(increment);",
+  ],
+  ["helper wrapper", "const wrap = action => stateful(action); return wrap(increment);"],
+  ["escaped helper", "consume(stateful); return consume(increment);"],
+  ["escaped helper through another consumer", "register(stateful); return consume(increment);"],
+  ["helper escaped inside object", "register({ optIn: stateful }); return consume(increment);"],
+  [
+    "helper escaped inside aliased object",
+    "const box = { optIn: stateful }; register(box); return consume(increment);",
+  ],
+  ["escaped helper and returned action", "register(stateful); return increment;"],
+])("inline actions reject unproven %s at build", (_shape, statement) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider() {
+        async function increment(previous) { "use server"; return previous; }
+        ${statement}
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/inline action.*(helper|direct|safe)/i);
+});
+
+test("inline actions reject a module-level escaped helper at build", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      register(stateful);
+      function Provider() {
+        async function increment(previous) { "use server"; return previous; }
+        return consume(increment);
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/inline action.*(helper|direct|safe)/i);
+});
+
+test("string-named inline stateful import is preregistered", () => {
+  const lowered = lowerFlightServerFile(
+    "provider.js",
+    `import { "statefulFlightAction" as stateful } from "forge-start:flight-functions";
+    function Provider() {
+      async function increment(previous) { "use server"; return previous; }
+      return stateful(increment);
+    }`,
+    loadFlightParser(root),
+    () => "0123456789abcdef01234567",
+  );
+  expect(lowered?.contents).toContain("stateful(__forgeInlineFlightAction)");
 });
 
 test.each([

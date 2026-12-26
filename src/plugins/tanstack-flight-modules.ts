@@ -381,6 +381,8 @@ interface SyntaxNode {
   specifiers?: SyntaxNode[];
   attributes?: SyntaxNode[];
   properties?: SyntaxNode[];
+  elements?: (SyntaxNode | null)[];
+  argument?: SyntaxNode;
   key?: SyntaxNode;
   expression?: SyntaxNode;
   expressions?: SyntaxNode[];
@@ -925,7 +927,8 @@ function lowerInlineFlightAction(
           seen.add(binding.path);
           if (
             binding.path.node.type === "ImportSpecifier" &&
-            binding.path.node.imported?.name === "statefulFlightAction" &&
+            (binding.path.node.imported?.name ?? binding.path.node.imported?.value) ===
+              "statefulFlightAction" &&
             binding.path.parentPath?.node.source?.value === functionsId &&
             binding.path.node.local?.name
           )
@@ -1062,6 +1065,78 @@ function lowerInlineFlightAction(
           if (binding) assignedHelpers.push({ binding, name, helper: helper.name });
         },
       });
+      let escapedHelper = false;
+      const unprovenHelperCallee = (
+        path: ScopePath,
+        callee: SyntaxNode | null | undefined,
+        seen = new Set<ScopePath>(),
+      ): boolean => {
+        callee = unwrap(callee);
+        if (escapedHelper) return true;
+        if (statefulCallee(path, callee)) return true;
+        if (callee && ["CallExpression", "OptionalCallExpression"].includes(callee.type)) {
+          if (statefulCallee(path, callee.callee)) return false;
+          return unprovenHelperCallee(path, callee.callee, seen);
+        }
+        if (callee && ["MemberExpression", "OptionalMemberExpression"].includes(callee.type)) {
+          const object = unwrap(callee.object);
+          if (object && ["CallExpression", "OptionalCallExpression"].includes(object.type))
+            return unprovenHelperCallee(path, object, seen);
+          const name = propertyName(callee);
+          const property = name && objectProperty(path, object, name);
+          return !!property && unprovenHelperCallee(property.path, property.value, seen);
+        }
+        if (callee?.type !== "Identifier" || !callee.name) {
+          if (!callee) return false;
+          let found = false;
+          const expression = callee;
+          path.traverse({
+            ReferencedIdentifier(reference) {
+              if (
+                reference.node.start >= expression.start &&
+                reference.node.end <= expression.end &&
+                unprovenHelperCallee(reference, reference.node, seen)
+              )
+                found = true;
+            },
+            "MemberExpression|OptionalMemberExpression"(reference) {
+              if (
+                reference.node.start >= expression.start &&
+                reference.node.end <= expression.end &&
+                statefulCallee(reference, reference.node)
+              )
+                found = true;
+            },
+          });
+          return found;
+        }
+        const binding = path.scope.getBinding(callee.name);
+        if (!binding || seen.has(binding.path)) return false;
+        seen.add(binding.path);
+        let found = false;
+        binding.path.traverse({
+          ReferencedIdentifier(reference) {
+            if (
+              statefulCallee(reference, reference.node) ||
+              unprovenHelperCallee(reference, reference.node, seen)
+            )
+              found = true;
+          },
+          "MemberExpression|OptionalMemberExpression"(reference) {
+            if (statefulCallee(reference, reference.node)) found = true;
+          },
+        });
+        return found;
+      };
+      module.traverse({
+        "CallExpression|OptionalCallExpression"(call) {
+          if (escapedHelper || statefulCallee(call, call.node.callee)) return;
+          if (call.node.arguments?.some((argument) => unprovenHelperCallee(call, argument)))
+            escapedHelper = true;
+        },
+      });
+      if (escapedHelper)
+        reject("inline action helper escapes analysis; call statefulFlightAction directly");
       let statefulImport: string | undefined;
       const checkedStatefulCalls = new Set<SyntaxNode>();
       const references = declarationBinding.referencePaths.map((reference) => ({
@@ -1085,6 +1160,32 @@ function lowerInlineFlightAction(
         )
           stored = stored.parentPath;
         const declarator = stored.parentPath;
+        if (
+          declarator?.node.type === "VariableDeclarator" &&
+          declarator.node.init === stored.node &&
+          ["ObjectPattern", "ArrayPattern"].includes(declarator.node.id?.type ?? "")
+        ) {
+          const patternNames = (pattern: SyntaxNode | null | undefined): string[] => {
+            if (!pattern) return [];
+            if (pattern.type === "Identifier") return pattern.name ? [pattern.name] : [];
+            if (pattern.type === "ObjectProperty")
+              return typeof pattern.value === "object" ? patternNames(pattern.value) : [];
+            if (pattern.type === "AssignmentPattern") return patternNames(pattern.left);
+            if (pattern.type === "RestElement") return patternNames(pattern.argument);
+            return [...(pattern.properties ?? []), ...(pattern.elements ?? [])].flatMap(
+              patternNames,
+            );
+          };
+          for (const name of patternNames(declarator.node.id)) {
+            const alias = declarator.scope.getBinding(name);
+            if (!alias || alias.path !== declarator) continue;
+            if (directEvals.some((call) => call.scope.getBinding(name) === alias))
+              reject("inline action alias is exposed to direct eval");
+            references.push(
+              ...alias.referencePaths.map((reference) => ({ reference, safe: false })),
+            );
+          }
+        }
         if (
           declarator?.node.type === "VariableDeclarator" &&
           declarator.node.init === stored.node &&
@@ -1160,7 +1261,13 @@ function lowerInlineFlightAction(
               "inline action helper through a getter cannot be proven safe; call the helper directly",
             );
           const imported = statefulCallee(ancestor, ancestor.node.callee);
-          if (!imported) continue;
+          if (!imported) {
+            if (unprovenHelperCallee(ancestor, ancestor.node.callee))
+              reject(
+                "inline action helper cannot be proven safe; call statefulFlightAction directly",
+              );
+            continue;
+          }
           if (imported.evalRisk) reject("stateful inline action helper is exposed to direct eval");
           if (!safe || !imported.safe)
             reject(

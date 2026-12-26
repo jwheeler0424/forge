@@ -277,6 +277,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   | ((
                       inject: (response: Response, nonce?: string) => Response,
                       run: () => ReturnType<typeof fetch>,
+                      finalize: (response: Response) => Response,
                     ) => ReturnType<typeof fetch>)
                   | undefined,
                 withFlightRevision: withFlightRevision as
@@ -520,6 +521,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                         nonce,
                       ),
                     () => generation.fetch(request),
+                    (response) => browserReload.finalizeInjectedResponse(response),
                   );
                 }
                 const response = await generation.fetch(request);

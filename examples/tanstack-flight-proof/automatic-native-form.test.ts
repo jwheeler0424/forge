@@ -54,6 +54,10 @@ test.each([
     "const box = {}; box.action = submit; function invoke(submit) { eval('statefulFlightAction(box.action)'); } return box;",
   ],
   [
+    "destructured alias with shadowed action",
+    "const { action: alias } = { action: submit }; function invoke(submit) { eval('statefulFlightAction(alias)'); } return alias;",
+  ],
+  [
     "captured parameter with shadowed action",
     "function invoke(submit) { eval('value = 42'); } return submit;",
   ],
@@ -90,6 +94,41 @@ test.each([
 );
 
 test.each([
+  ["factory", "const factory = () => statefulFlightAction; return factory()(submit);"],
+  ["wrapper", "const wrap = action => statefulFlightAction(action); return wrap(submit);"],
+  ["escaped helper", "consume(statefulFlightAction); return consume(submit);"],
+])(
+  "production build rejects unproven inline action %s before execution",
+  async (_shape, statement) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-inline-helper-"));
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      await Bun.write(
+        join(root, "src/flight-provider.tsx"),
+        `import { renderServerComponent } from "@tanstack/react-start/rsc";
+      import { statefulFlightAction } from "forge-start:flight-functions";
+      throw new Error("provider executed during build");
+      function Provider() {
+        async function submit(previous) { "use server"; return previous + 1; }
+        ${statement}
+      }
+      export const renderFlight = () => renderServerComponent(<Provider />);`,
+      );
+      await expect(
+        buildTanStackStart({ root, outdir: "dist", flight: config.tanstackStart.flight }),
+      ).rejects.toThrow(/inline action.*(helper|direct|safe)/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
   [false, false, false, false, false],
   [true, false, false, false, false],
   [false, true, false, false, false],
@@ -109,6 +148,7 @@ test.each([
   [false, true, true, true, "object-unary"],
   [false, true, true, true, "object-default"],
   [false, true, true, true, "namespace-destructure"],
+  [false, true, true, true, "string-import"],
 ])(
   "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s, inline: %s; prebound rejection: no retries within 500ms)",
   async (mapped, transition, prebound, stateful, inline) => {
@@ -161,7 +201,7 @@ test.each([
           join(root, "src/flight-provider.tsx"),
           `
         import { renderServerComponent } from "@tanstack/react-start/rsc";
-        ${stateful ? (inline === "namespace-destructure" ? 'import * as flight from "forge-start:flight-functions";' : 'import { statefulFlightAction } from "forge-start:flight-functions";') : ""}
+        ${stateful ? (inline === "namespace-destructure" ? 'import * as flight from "forge-start:flight-functions";' : inline === "string-import" ? 'import { "statefulFlightAction" as statefulFlightAction } from "forge-start:flight-functions";' : 'import { statefulFlightAction } from "forge-start:flight-functions";') : ""}
         import { increment } from "./native-form-action";
         import { Form } from "../counter";
         ${
@@ -172,7 +212,7 @@ test.each([
             "use server";
             return increment(fixed, previous, fields);
           }
-          ${inline === "const" ? "const action = statefulFlightAction(submit);" : ""}
+          ${inline === "const" || inline === "string-import" ? "const action = statefulFlightAction(submit);" : ""}
           ${typeof inline === "string" && inline.startsWith("object-") ? "const box = { optIn: statefulFlightAction, label: 'submit' }; const alias = box;" : ""}
           ${inline === "object-read" ? "const label = box.label;" : ""}
           ${inline === "object-unary" ? "const missing = !box.label;" : ""}
