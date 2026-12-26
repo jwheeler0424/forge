@@ -268,12 +268,12 @@ function createFlightFormActionEncoder() {
     return record.value;
   };
 }
-async function validateProgressiveFlightState(state, output = false) {
+async function validateProgressiveFlightState(state, output = false, bound = [state[0]]) {
   if (output) {
-    const encoded = await encodeFlightFormState(state[0]);
+    const encoded = await encodeFlightFormState(bound.length === 1 ? bound[0] : bound);
     if (new TextEncoder().encode(encoded).byteLength > 32_768) {
-      projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
-      const body = await encodeNativeFlightReply({ id: state[2], bound: Promise.resolve([state[0]]) });
+      projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
+      const body = await encodeNativeFlightReply({ id: state[2], bound: Promise.resolve(bound) });
       const fields = new FormData();
       const prefix = "f".repeat(64);
       fields.set("$ACTION_REF_" + prefix, "");
@@ -1447,17 +1447,13 @@ async function decodeFlightFormGraph(metadata, prefix, reference, key, id, direc
   const multiple = metadata.has(prefix + "forge-args-v1");
   const graph = metadata.get(prefix + (multiple ? "forge-args-v1" : "forge-state-v1"));
   if (typeof graph !== "string" || new TextEncoder().encode(graph).byteLength > 32_768 || metadata.size !== (direct ? 3 : 4) ||
-      !metadata.has(reference) || metadata.has("$ACTION_KEY") === direct || !metadata.has(prefix + "0") ||
-      (multiple && !direct)) throw new Error("Invalid form graph metadata");
+      !metadata.has(reference) || metadata.has("$ACTION_KEY") === direct || !metadata.has(prefix + "0")) throw new Error("Invalid form graph metadata");
   const previous = decodeFlightFormState(JSON.parse(graph), false);
-  if (direct) {
-    if (multiple && (!Array.isArray(previous) || previous.length < 2 || previous.length > 32)) throw new Error("Invalid form graph arguments");
-    const bound = multiple ? previous : [previous];
-    await encodeFlightFormState(bound);
-    return bound;
-  }
-  await encodeFlightFormState([previous, key, id, 0]);
-  return previous;
+  if (multiple && (!Array.isArray(previous) || previous.length < 2 || previous.length > 32)) throw new Error("Invalid form graph arguments");
+  const bound = multiple ? previous : [previous];
+  await encodeFlightFormState(bound);
+  if (!direct) await encodeFlightFormState([bound[bound.length - 1], key, id, bound.length - 1]);
+  return bound;
 }
 async function decodeFormBound(metadata, prefix, key, id, direct = false) {
   const parts = new FormData();
@@ -1471,8 +1467,8 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
     else if (part === "0" || value.size > 16_384) throw new Error("Invalid form binary");
   }
   const root = models.get("1");
-  if (!Array.isArray(root) || (direct ? root.length > 32 : root.length !== 1)) throw new Error("Invalid form state");
-  if (!direct && root[0] === "$undefined" && [...parts.keys()].some(part => part !== "0" && part !== "1")) throw new Error("Invalid form state");
+  if (!Array.isArray(root) || root.length > 32 || (!direct && root.length === 0)) throw new Error("Invalid form state");
+  if (!direct && root.length === 1 && root[0] === "$undefined" && [...parts.keys()].some(part => part !== "0" && part !== "1")) throw new Error("Invalid form state");
   const active = new Set();
   const complete = new Set();
   let count = 0;
@@ -1555,13 +1551,10 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
     return value;
   }
   restoreUndefined(bound);
-  if (direct) {
-    projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in bound forms"); }, true);
-    await encodeFlightFormState(bound);
-    return bound;
-  }
-  await validateProgressiveFlightState([bound[0], key, id, 0]);
-  return bound[0];
+  projectFlightValues([bound], false, () => { throw new Error("Binary values are not supported in bound forms"); }, true);
+  await encodeFlightFormState(bound);
+  if (!direct) await validateProgressiveFlightState([bound[bound.length - 1], key, id, bound.length - 1]);
+  return bound;
 }
 async function inspectFlightForm(request, boundary) {
   const reader = request.clone().body.getReader();
@@ -1705,10 +1698,9 @@ export async function dispatchRegisteredNativeForm(request) {
       await action(...previous, fields);
       return { handled: true, direct: true };
     }
-    const result = await action(previous, fields);
-    const state = [result, key, id, 0];
-    if (!state || state[2] !== id || state[3] !== 0) return fail(400);
-    await validateProgressiveFlightState(state, true);
+    const result = await action(...previous, fields);
+    const state = [result, key, id, previous.length - 1];
+    await validateProgressiveFlightState(state, true, [...previous.slice(0, -1), result]);
     return { handled: true, formState: state };
   } catch { return fail(500); }
 }
@@ -1775,7 +1767,7 @@ export async function dispatchNativeForm(request) {
     graph = metadata.has(prefix + "forge-state-v1") || metadata.has(prefix + "forge-args-v1");
     if (graph) {
       previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
-      state = [null, key, id, 0];
+      state = [null, key, id, previous.length - 1];
     } else {
       previous = await decodeFormBound(metadata, prefix, key, id, boundDirect);
       if (!boundDirect) {
@@ -1786,7 +1778,7 @@ export async function dispatchNativeForm(request) {
         state = await decodeFormState(null, safeMetadata);
       }
     }
-    if (!boundDirect && (!state || state[2] !== id || state[3] !== 0)) return formError(400);
+    if (!boundDirect && (!state || state[2] !== id || state[3] !== previous.length - 1)) return formError(400);
   } catch { return formError(400); }
   try {
     request.signal.throwIfAborted();
@@ -1794,9 +1786,9 @@ export async function dispatchNativeForm(request) {
       await action(...previous, fields);
       return { direct: true };
     }
-    const result = await action(previous, fields);
+    const result = await action(...previous, fields);
     state[0] = result;
-    await validateProgressiveFlightState(state, true);
+    await validateProgressiveFlightState(state, true, [...previous.slice(0, -1), result]);
     return state;
   } catch { return formError(500); }
 }

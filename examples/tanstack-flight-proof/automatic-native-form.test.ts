@@ -44,13 +44,15 @@ async function runGeneratedFlightScript(source: string) {
 }
 
 test.each([
-  [false, false],
-  [true, false],
-  [false, true],
-  [true, true],
+  [false, false, false],
+  [true, false, false],
+  [false, true, false],
+  [true, true, false],
+  [false, true, true],
+  [true, true, true],
 ])(
-  "production Flight progressively submits binary state and hydrates without replay (mapped: %s, transition: %s)",
-  async (mapped, transition) => {
+  "production Flight progressively submits binary state and hydrates without replay (mapped: %s, transition: %s, prebound: %s)",
+  async (mapped, transition, prebound) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-progressive-binary-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -76,7 +78,8 @@ test.each([
         Bun.write(
           join(root, "src/native-form-action.ts"),
           `"use server";
-        export async function increment(previous, fields) {
+        export async function increment(${prebound ? "fixed, " : ""}previous, fields) {
+          ${prebound ? 'if (fixed !== "fixed") throw Error("Invalid binding");' : ""}
             if (!(${transition} && previous.count === 0) && (!(previous.file instanceof File) || previous.file !== previous.alias ||
               previous.file.name !== "state.txt" || previous.file.lastModified !== 123 ||
               await previous.file.text() !== "contents" || !(previous.bytes instanceof Uint16Array) ||
@@ -100,7 +103,8 @@ test.each([
         import { useActionState, useEffect, useState } from "react";
         export function Form({ action }) {
           const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
-          const [state, submit] = useActionState(action, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
+          const [bound] = useState(() => action.bind(null, "fixed"));
+          const [state, submit] = useActionState(${prebound ? "bound" : "action"}, ${transition ? "{ count: 0 }" : "{ file, alias: file, bytes: new Uint16Array([1, 257]), count: 0 }"}, "/");
           const [hydrated, setHydrated] = useState(false);
           useEffect(() => setHydrated(true), []);
           const valid = (${transition} && state.count === 0) || (state.file instanceof File && state.file === state.alias && state.file.name === "state.txt" &&
@@ -143,6 +147,9 @@ test.each([
       const errors: string[] = [];
       const posts: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
+      page.on("requestfailed", (request) =>
+        errors.push(request.failure()?.errorText ?? "request failed"),
+      );
       page.on("request", (request) => {
         if (request.method() === "POST") posts.push(request.url());
       });
@@ -150,8 +157,11 @@ test.each([
       await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
       await page.goto(url);
       expect(await page.locator("#binary-result").textContent()).toBe("0");
+      if (prebound) expect(await page.locator("form").getAttribute("action")).toBe("/");
+      if (prebound) expect(await page.locator("form").getAttribute("method")).toBe("POST");
+      if (prebound) expect(await page.locator('input[name^="$ACTION_REF_"]').count()).toBe(1);
       if (!transition) expect(await page.locator('input[name$=":forge-state-v1"]').count()).toBe(1);
-      for (const count of [1, 2]) {
+      for (const count of prebound ? [] : [1, 2]) {
         const response = page.waitForResponse((value) => value.request().method() === "POST");
         await page.getByRole("button", { name: "Increment" }).click();
         expect((await response).status()).toBe(200);
@@ -166,16 +176,17 @@ test.each([
       await page.getByRole("button", { name: "Increment" }).click();
       expect((await native).status()).toBe(200);
       await page.locator('button[data-hydrated="true"]').waitFor();
-      expect(await page.locator("#binary-result").textContent()).toBe("3");
-      expect(await (await fetch(new URL("/calls", url))).json()).toBe(3);
+      expect(await page.locator("#binary-result").textContent()).toBe(prebound ? "1" : "3");
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 1 : 3);
       const enhanced = page.waitForResponse((value) => value.request().method() === "POST");
       await page.getByRole("button", { name: "Increment" }).click();
       expect((await enhanced).status()).toBe(200);
       await page.waitForFunction(
-        () => document.querySelector("#binary-result")?.textContent === "4",
+        (expected) => document.querySelector("#binary-result")?.textContent === expected,
+        prebound ? "2" : "4",
       );
-      expect(await (await fetch(new URL("/calls", url))).json()).toBe(4);
-      expect(posts).toHaveLength(4);
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(prebound ? 2 : 4);
+      expect(posts).toHaveLength(prebound ? 2 : 4);
       expect(errors).toEqual([]);
       await context.close();
     } finally {

@@ -233,6 +233,7 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       ["/state", "forge:action#stateful"],
       ["/captured-form", "forge:file#0123456789abcdef01234567"],
       ["/file-state", "forge:file#111111111111111111111111"],
+      ["/prebound", "forge:action#prebound"],
     ]),
   });
   const browserSource = `${modules.source("browser", "virtual:tanstack-rsc-browser-decode")}
@@ -241,14 +242,17 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     const ordinary = codec.createServerReference("forge:action", "ordinary");
     const binary = codec.createServerReference("forge:action", "binary");
     const stateful = codec.createServerReference("forge:action", "stateful");
+    const prebound = codec.createServerReference("forge:action", "prebound").bind(null, "fixed");
     const fileAction = codec.createServerReference("forge:file", "111111111111111111111111");
     const captured = await createFromFetch(fetch("/captured"));
     function App() {
       const [ordinaryResult, setOrdinaryResult] = useState("pending");
       const [binaryResult, setBinaryResult] = useState("pending");
+      const [ordinaryMultiResult, setOrdinaryMultiResult] = useState("pending");
       const [capturedResult, setCapturedResult] = useState("pending");
       const [state, submit] = useActionState(stateful, 0);
       const [file, submitFile] = useActionState(fileAction, 0);
+      const [multiState, submitMulti] = useActionState(prebound, 0);
       globalThis.__flightState = state;
       globalThis.__flightFile = file;
       const valid = state && state.file instanceof File && state.file === state.alias &&
@@ -270,6 +274,11 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
           } catch (error) { setBinaryResult("error: " + error.message); }
         } }, "Binary"),
         React.createElement("output", { id: "binary-result" }, binaryResult),
+        React.createElement("button", { id: "ordinary-multi", onClick: async () => {
+          const result = await prebound(0, new FormData());
+          setOrdinaryMultiResult(result.file instanceof Blob && !(result.file instanceof File) ? "parcel" : "changed");
+        } }, "Ordinary multi"),
+        React.createElement("output", { id: "ordinary-multi-result" }, ordinaryMultiResult),
         React.createElement("button", { id: "captured", onClick: async () => {
           try {
             const fields = new FormData(); fields.set("field", "value");
@@ -284,7 +293,13 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
           React.createElement("button", { id: "stateful" }, "Stateful")),
         React.createElement("output", { id: "state-result" }, state === 0 ? "pending" : valid ? "valid " + state.version : "invalid"),
         React.createElement("form", { action: submitFile }, React.createElement("button", { id: "file" }, "File")),
-        React.createElement("output", { id: "file-result" }, file === 0 ? "pending" : file instanceof File && file.name === "state.txt" && file.type === "text/plain" && file.lastModified === 123 ? "valid" : "invalid"));
+        React.createElement("output", { id: "file-result" }, file === 0 ? "pending" : file instanceof File && file.name === "state.txt" && file.type === "text/plain" && file.lastModified === 123 ? "valid" : "invalid"),
+        React.createElement("form", { action: submitMulti }, React.createElement("button", { id: "prebound" }, "Prebound")),
+        React.createElement("output", { id: "prebound-result" }, multiState === 0 ? "pending" :
+          multiState.file instanceof File && multiState.file === multiState.fileAlias && multiState.file.name === "state.txt" &&
+          multiState.file.type === "text/plain" && multiState.file.lastModified === 123 && multiState.blob instanceof Blob &&
+          !(multiState.blob instanceof File) && multiState.blob === multiState.blobAlias && multiState.bytes instanceof Uint16Array &&
+          multiState.bytes === multiState.bytesAlias && multiState.bytes[1] === 257 ? "valid" : "invalid"));
     }
     createRoot(document.getElementById("root")).render(React.createElement(App));`;
   const build = await Bun.build({
@@ -311,7 +326,8 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
   expect(build.success).toBe(true);
   const browserCode = await build.outputs[0]!.text();
   const serverSource = `${modules.source("rsc", "forge-start:flight-functions")}
-    const calls = { ordinary: 0, binary: 0, stateful: 0, file: 0, captured: 0 };
+    const calls = { ordinary: 0, binary: 0, stateful: 0, file: 0, captured: 0, prebound: 0 };
+    const preboundRequests = [];
     registerFlightServerFunction("ordinary", async (value, fields) => {
       calls.ordinary++;
       if (value.label !== "ordinary" || fields.get("field") !== "value") throw Error("Incorrect ordinary arguments");
@@ -329,6 +345,14 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
       if ((previous !== 0 && (!(previous.file instanceof File) || previous.file !== previous.alias || previous.file.lastModified !== 123)) || fields.get("field") !== "value") throw Error("Incorrect stateful arguments");
       const file = new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
       return { file, alias: file, version: calls.stateful };
+    });
+    registerFlightServerFunction("prebound", async (fixed, previous) => {
+      if (fixed !== "fixed" || previous !== 0) throw Error("Incorrect prebound arguments");
+      calls.prebound++;
+      const file = new File(["data"], "state.txt", { type: "text/plain", lastModified: 123 });
+      const blob = new Blob(["blob"], { type: "application/octet-stream" });
+      const bytes = new Uint16Array([1, 257]);
+      return { file, fileAlias: file, blob, blobAlias: blob, bytes, bytesAlias: bytes };
     });
     registerFlightFileFunction("111111111111111111111111", async (previous) => {
       calls.file++;
@@ -356,12 +380,17 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     if (!rejected) throw Error("Oversized capture was accepted");
     const captured = [new Map([["key", "value"]]), 42, { $forge: "ordinary" }, deep, new Map([["key", "x".repeat(16_330)]]), new Map([["key", "x".repeat(low)]])].map(value => bindFlightFileFunction(capturedAction, value));
     sealFlightServerFunctions();
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
       const path = new URL(request.url).pathname;
+      if (request.method === "POST" && request.headers.get("x-forge-flight-action") === "forge:action#prebound") {
+        const body = await request.clone().formData();
+        preboundRequests.push([body.get("0"), body.get("$ACTION_FORGE_ARGUMENTS")]);
+      }
       if (path === "/action") return dispatchFlightServerFunction(request);
       if (path === "/captured") return new Response(renderToReadableStream(captured, { onError: () => {} }), { headers: { "content-type": "text/x-component" } });
-      if ((path === "/" || path === "/binary" || path === "/state" || path === "/captured-form" || path === "/file-state") && request.method === "POST") return dispatchNativeForm(request);
+      if ((path === "/" || path === "/binary" || path === "/state" || path === "/captured-form" || path === "/file-state" || path === "/prebound") && request.method === "POST") return dispatchNativeForm(request);
       if (path === "/counts") return Response.json(calls);
+      if (path === "/prebound-requests") return Response.json(preboundRequests);
       if (path === "/browser.js") return new Response(${JSON.stringify(browserCode)}, { headers: { "content-type": "text/javascript" } });
       return new Response('<div id="root"></div><script type="module" src="/browser.js"></script>', { headers: { "content-type": "text/html" } });
     }, error(error) { console.error(error); return new Response(null, { status: 500 }); } });
@@ -457,12 +486,41 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     expect(
       await page.evaluate(async () => await Reflect.get(globalThis, "__flightFile").text()),
     ).toBe("data");
+    const preboundResults = [];
+    for (const path of ["/unmapped", "/prebound"]) {
+      await page.goto(new URL(path, url).href);
+      const ordinaryMulti = page.waitForResponse((value) => value.request().method() === "POST");
+      await page.locator("#ordinary-multi").click();
+      expect((await ordinaryMulti).status()).toBe(200);
+      await page.waitForFunction(
+        () => document.querySelector("#ordinary-multi-result")?.textContent !== "pending",
+      );
+      expect(await page.locator("#ordinary-multi-result").textContent()).toBe("parcel");
+      const response = page.waitForResponse((value) => value.request().method() === "POST");
+      await page.locator("#prebound").click();
+      const post = await response;
+      await page.waitForFunction(
+        () => document.querySelector("#prebound-result")?.textContent !== "pending",
+      );
+      preboundResults.push([
+        new URL(post.url()).pathname,
+        post.status(),
+        await page.locator("#prebound-result").textContent(),
+      ]);
+    }
+    const requests = await (await fetch(new URL("/prebound-requests", url))).json();
+    expect(requests).toEqual(Array(4).fill([requests[0][0], "1"]));
+    expect(preboundResults).toEqual([
+      ["/action", 200, "valid"],
+      ["/prebound", 200, "valid"],
+    ]);
     expect(await (await fetch(new URL("/counts", url))).json()).toEqual({
       ordinary: 1,
       binary: 1,
       stateful: 2,
       file: 1,
       captured: 12,
+      prebound: 4,
     });
   } finally {
     await browser?.close();
@@ -1900,6 +1958,291 @@ test("the sealed automatic dispatcher accepts React's ordinary bound form metada
   expect(result).toEqual({ handled: true, direct: true, calls: 1 });
 });
 
+test("dispatches pre-bound action state graph arguments on both native form paths", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const [first, second, previous, fields] = args;
+      calls.push({ count: args.length, alias: first === second.shared && first === previous.shared,
+        value: first.value, previous: previous.value, field: fields.get("value") });
+      return "result";
+    });
+    sealFlightServerFunctions();
+    const shared = { value: "fixed" };
+    const graph = await encodeFlightFormState([shared, { shared }, { shared, value: "previous" }]);
+    const variants = [
+      {}, { graph: "not json" }, { graph: await encodeFlightFormState([]) },
+      { graph: await encodeFlightFormState([1]) }, { graph: await encodeFlightFormState(Array(33).fill(1)) },
+      { graph: await encodeFlightFormState({ value: 1 }) }, { graph: "x".repeat(32_769) },
+      { duplicate: true }, { extra: true }, { wrongId: true }, { origin: "https://other.test" }, { crossSite: true },
+    ];
+    const results = [];
+    for (const kind of ["registered", "configured"]) for (const variant of variants) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p/form");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: variant.wrongId ? "forge:action#other" : "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:forge-args-v1", variant.graph ?? graph);
+      if (variant.duplicate) fields.append("$ACTION_forge:forge-args-v1", graph);
+      if (variant.extra) fields.set("$ACTION_forge:extra", "1");
+      fields.set("value", "submitted");
+      const before = calls.length;
+      const request = new Request("https://example.test/form", { method: "POST",
+        headers: { origin: variant.origin ?? "https://example.test", ...(variant.crossSite ? { "sec-fetch-site": "cross-site" } : {}) }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, calls: calls.length - before,
+        state: dispatched.formState ?? (Array.isArray(dispatched) ? dispatched : null) });
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result.results).toEqual(
+    ["registered", "configured"].flatMap((kind) => [
+      { status: 200, calls: 1, state: ["result", "p/form", "forge:action#submit", 2] },
+      ...Array.from({ length: 8 }, () => ({ status: 400, calls: 0, state: null })),
+      { status: kind === "registered" ? 404 : 400, calls: 0, state: null },
+      ...Array.from({ length: 2 }, () => ({ status: 403, calls: 0, state: null })),
+    ]),
+  );
+  expect(result.calls).toEqual(
+    Array.from({ length: 2 }, () => ({
+      count: 4,
+      alias: true,
+      value: "fixed",
+      previous: "previous",
+      field: "submitted",
+    })),
+  );
+});
+
+test("dispatches pre-bound action state native fallback on both native form paths", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const [first, second, previous, fields] = args;
+      calls.push({ count: args.length, alias: first === second.shared && first === previous.shared,
+        value: first.value, previous: previous.value, field: fields.get("value") });
+      return "result";
+    });
+    sealFlightServerFunctions();
+    const shared = { value: "fixed" };
+    const bindings = [[shared, { shared }, { shared, value: "previous" }], [], Array(33).fill(1)];
+    const results = [];
+    for (const kind of ["registered", "configured"]) for (const bound of bindings) {
+      const encoded = await encodeReply({ id: "forge:action#submit", bound: Promise.resolve(bound) });
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p/form");
+      if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+      else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+      fields.set("value", "submitted");
+      const before = calls.length;
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, calls: calls.length - before,
+        state: dispatched.formState ?? (Array.isArray(dispatched) ? dispatched : null) });
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result.results).toEqual(
+    Array.from({ length: 2 }, () => [
+      { status: 200, calls: 1, state: ["result", "p/form", "forge:action#submit", 2] },
+      { status: 400, calls: 0, state: null },
+      { status: 400, calls: 0, state: null },
+    ]).flat(),
+  );
+  expect(result.calls).toEqual(
+    Array.from({ length: 2 }, () => ({
+      count: 4,
+      alias: true,
+      value: "fixed",
+      previous: "previous",
+      field: "submitted",
+    })),
+  );
+});
+
+test("preflights the complete next pre-bound action state binding", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async (fixed, previous, fields) => {
+      calls++;
+      return "r".repeat(Number(fields.get("size")));
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    const resubmissions = [];
+    for (const kind of ["registered", "configured"]) for (const variant of [
+      { fixed: "f".repeat(20_000), size: 14_000 },
+      { fixed: "f".repeat(25_000), size: 41_000 },
+      { fixed: new Blob(["b".repeat(10_000)]), size: 30_000 },
+    ]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p/form");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:forge-args-v1", await encodeFlightFormState([variant.fixed, 0]));
+      fields.set("size", String(variant.size));
+      const before = calls;
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = dispatched.formState ?? (Array.isArray(dispatched) ? dispatched : null);
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, calls: calls - before,
+        state: state && [state[0].length, ...state.slice(1)] });
+      if (state) {
+        const encoded = await encodeNativeFlightReply({ id: "forge:action#submit", bound: Promise.resolve([variant.fixed, state[0]]) });
+        const nextFields = new FormData();
+        nextFields.set("$ACTION_REF_forge", "");
+        nextFields.set("$ACTION_KEY", "p/form");
+        if (typeof encoded === "string") nextFields.set("$ACTION_forge:0", encoded);
+        else for (const [name, value] of encoded) nextFields.append("$ACTION_forge:" + name, value);
+        nextFields.set("size", "1");
+        const nextRequest = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: nextFields });
+        const next = kind === "registered" ? await dispatchRegisteredNativeForm(nextRequest) : await dispatchNativeForm(nextRequest);
+        resubmissions.push({ status: (next.response ?? next).status ?? 200, state: next.formState ?? (Array.isArray(next) ? next : null) });
+      }
+    }
+    console.log(JSON.stringify({ results, resubmissions }));`,
+    true,
+  );
+  expect(result.results).toEqual(
+    Array.from({ length: 2 }, () => [
+      { status: 200, calls: 1, state: [14_000, "p/form", "forge:action#submit", 1] },
+      { status: 500, calls: 1, state: null },
+      { status: 500, calls: 1, state: null },
+    ]).flat(),
+  );
+  expect(result.resubmissions).toEqual(
+    Array.from({ length: 2 }, () => ({
+      status: 200,
+      state: ["r", "p/form", "forge:action#submit", 1],
+    })),
+  );
+});
+
+test("React resumes and hydrates pre-bound action state with the dispatched arity", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const formState = await run(
+    `${generated}
+    registerFlightServerFunction("submit", async (first, second, previous) => first + second + previous);
+    sealFlightServerFunctions();
+    const fields = new FormData();
+    fields.set("$ACTION_REF_forge", "");
+    fields.set("$ACTION_KEY", "p/form");
+    fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+    fields.set("$ACTION_forge:forge-args-v1", await encodeFlightFormState(["a", "b", "c"]));
+    const result = await dispatchRegisteredNativeForm(new Request("https://example.test/form", {
+      method: "POST", headers: { origin: "https://example.test" }, body: fields,
+    }));
+    console.log(JSON.stringify(result.formState));`,
+    true,
+  );
+  expect(formState).toEqual(["abc", "p/form", "forge:action#submit", 2]);
+  const render = `
+    import React, { useActionState, useEffect, useState } from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createServerReference } from "react-server-dom-parcel/client.node";
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const action = createServerReference("forge:action", "submit").bind(null, "a", "b");
+    function App() {
+      const [state, submit] = useActionState(action, "initial", "/form");
+      const [hydrated, setHydrated] = useState(false);
+      useEffect(() => setHydrated(true), []);
+      return React.createElement("form", { action: submit },
+        React.createElement("output", { id: "state", "data-hydrated": hydrated }, state));
+    }
+  `;
+  const html = await run(`${render}
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(App), { formState: ${JSON.stringify(formState)} })).text()));
+  `);
+  expect(html).toContain(">abc</output>");
+  const wrongArity = await run(`${render}
+    console.log(JSON.stringify(await new Response(await renderToReadableStream(React.createElement(App), { formState: ["abc", "p/form", "forge:action#submit", 1] })).text()));
+  `);
+  expect(wrongArity).toContain(">initial</output>");
+  const browserSource = `
+    import React, { useActionState, useEffect, useState } from "react";
+    import { hydrateRoot } from "react-dom/client";
+    import { createServerReference } from "react-server-dom-parcel/client.browser";
+    const action = createServerReference("forge:action", "submit").bind(null, "a", "b");
+    function App() {
+      const [state, submit] = useActionState(action, "initial", "/form");
+      const [hydrated, setHydrated] = useState(false);
+      useEffect(() => setHydrated(true), []);
+      return React.createElement("form", { action: submit },
+        React.createElement("output", { id: "state", "data-hydrated": hydrated }, state));
+    }
+    globalThis.hydrationErrors = [];
+    hydrateRoot(document.getElementById("root"), React.createElement(App), {
+      formState: ${JSON.stringify(formState)}, onRecoverableError: error => globalThis.hydrationErrors.push(error.message),
+    });`;
+  const build = await Bun.build({
+    entrypoints: ["pre-bound-hydration-entry"],
+    target: "browser",
+    define: { "process.env.NODE_ENV": '"development"' },
+    plugins: [
+      {
+        name: "pre-bound-hydration-entry",
+        setup(builder) {
+          builder.onResolve({ filter: /^pre-bound-hydration-entry$/ }, () => ({
+            path: "entry",
+            namespace: "pre-bound",
+          }));
+          builder.onLoad({ filter: /.*/, namespace: "pre-bound" }, () => ({
+            contents: browserSource,
+            loader: "js",
+            resolveDir: root,
+          }));
+        },
+      },
+    ],
+  });
+  expect(build.success).toBe(true);
+  const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.setContent(`<div id="root">${html}</div>`);
+    await page.addScriptTag({
+      content: "globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });",
+    });
+    await page.addScriptTag({ content: await build.outputs[0]!.text() });
+    try {
+      await page.locator('#state[data-hydrated="true"]').waitFor({ timeout: 5_000 });
+    } catch {
+      throw new Error(`Hydration did not complete: ${pageErrors.join("; ")}`);
+    }
+    expect(await page.locator("#state").textContent()).toBe("abc");
+    expect(await page.evaluate(() => Reflect.get(globalThis, "hydrationErrors"))).toEqual([]);
+  } finally {
+    await browser.close();
+  }
+}, 25_000);
+
 test("dispatches bounded ordinary binary graph bindings and rejects invalid ones before mutation", async () => {
   const generated = createTanStackFlightModules({
     root,
@@ -2047,7 +2390,8 @@ test("encodes and dispatches multiple ordinary binary graph arguments on both na
   expect(result.results).toEqual(
     ["registered", "configured"].flatMap((kind) => [
       [200, 1],
-      ...Array.from({ length: 12 }, () => [400, 0]),
+      [200, 1],
+      ...Array.from({ length: 11 }, () => [400, 0]),
       [kind === "registered" ? 404 : 400, 0],
       [413, 0],
       [403, 0],
@@ -2055,7 +2399,7 @@ test("encodes and dispatches multiple ordinary binary graph arguments on both na
     ]),
   );
   expect(result.calls).toEqual(
-    Array.from({ length: 2 }, () => ({
+    Array.from({ length: 4 }, () => ({
       count: 4,
       alias: true,
       name: "bound.txt",
