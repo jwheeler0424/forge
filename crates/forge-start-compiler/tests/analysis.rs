@@ -2714,6 +2714,8 @@ fn shared_dynamic_providers_reject_dynamic_function_alias_access() {
         "((process) => process.fn[globalThis.key]('return 1')())({ fn: () => 1 })",
         "(() => { const object = { Module: () => 1 }; return object.Module[globalThis.key]('return 1')(); })()",
         "(() => { const object = { nested: {} }; object.nested = () => 1; return object.nested[globalThis.key]('return 1')(); })()",
+        "(() => { const object = { nested: {} }; const alias = object; alias.nested = () => 1; return object.nested[globalThis.key]('return 1')(); })()",
+        "(() => { const object = { nested: {}, change() { this.nested = () => 1; } }; object.change(); return object.nested[globalThis.key]('return 1')(); })()",
     ] {
         if lower_many_server_functions_for_file(
             &source.replace("HANDLER", expression),
@@ -2724,7 +2726,10 @@ fn shared_dynamic_providers_reject_dynamic_function_alias_access() {
             missed.push(expression);
         }
     }
-    assert!(missed.is_empty(), "missed dynamic function access: {missed:?}");
+    assert!(
+        missed.is_empty(),
+        "missed dynamic function access: {missed:?}"
+    );
 }
 
 #[test]

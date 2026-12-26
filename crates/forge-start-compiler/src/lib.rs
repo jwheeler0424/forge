@@ -1283,11 +1283,17 @@ fn is_local_object_path(expression: &Expression<'_>, path: &[Option<&str>]) -> b
     };
     match (expression.get_inner_expression(), step) {
         (Expression::ObjectExpression(object), Some(name)) if is_plain_local_object(expression) => {
-            let mut properties = object.properties.iter().filter_map(|property| match property {
-                ObjectPropertyKind::ObjectProperty(property)
-                    if property.key.static_name().is_some_and(|key| key == *name) => Some(property),
-                _ => None,
-            });
+            let mut properties = object
+                .properties
+                .iter()
+                .filter_map(|property| match property {
+                    ObjectPropertyKind::ObjectProperty(property)
+                        if property.key.static_name().is_some_and(|key| key == *name) =>
+                    {
+                        Some(property)
+                    }
+                    _ => None,
+                });
             properties.next().is_some_and(|property| {
                 is_local_object_path(&property.value, rest) && properties.next().is_none()
             })
@@ -1333,29 +1339,48 @@ fn is_proven_local_object(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
     is_proven_local_object_path(symbol, semantic, &[])
 }
 
-fn is_proven_local_object_path(symbol: SymbolId, semantic: &Semantic<'_>, path: &[Option<&str>]) -> bool {
-    if semantic.scoping().get_resolved_references(symbol).any(|reference| {
-        reference.is_write() || semantic.nodes().ancestor_kinds(reference.node_id()).any(|ancestor| {
+fn is_proven_local_object_path(
+    symbol: SymbolId,
+    semantic: &Semantic<'_>,
+    path: &[Option<&str>],
+) -> bool {
+    if semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .any(|reference| {
             let span = semantic.nodes().get_node(reference.node_id()).span();
-            match ancestor {
-                AstKind::AssignmentExpression(assignment) => {
-                    let left = assignment.left.span();
-                    left.start <= span.start && span.end <= left.end
-                }
-                AstKind::UpdateExpression(update) => {
-                    let argument = update.argument.span();
-                    argument.start <= span.start && span.end <= argument.end
-                }
-                _ => false,
-            }
+            reference.is_write()
+                || !matches!(semantic.nodes().ancestor_kinds(reference.node_id())
+                    .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                    Some(AstKind::StaticMemberExpression(member)) if member.object.get_inner_expression().span() == span)
+                    && !matches!(semantic.nodes().ancestor_kinds(reference.node_id())
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                        Some(AstKind::ComputedMemberExpression(member)) if member.object.get_inner_expression().span() == span)
+                || semantic
+                    .nodes()
+                    .ancestor_kinds(reference.node_id())
+                    .any(|ancestor| {
+                        match ancestor {
+                            AstKind::AssignmentExpression(assignment) => {
+                                let left = assignment.left.span();
+                                left.start <= span.start && span.end <= left.end
+                            }
+                            AstKind::UpdateExpression(update) => {
+                                let argument = update.argument.span();
+                                argument.start <= span.start && span.end <= argument.end
+                            }
+                            _ => false,
+                        }
+                    })
         })
-    }) {
+    {
         return false;
     }
     semantic.nodes().iter().any(|node| match node.kind() {
-        AstKind::VariableDeclarator(declaration) => declaration.init.as_ref().is_some_and(|value| {
-            pattern_has_local_object(&declaration.id, value, symbol, path)
-        }),
+        AstKind::VariableDeclarator(declaration) => declaration
+            .init
+            .as_ref()
+            .is_some_and(|value| pattern_has_local_object(&declaration.id, value, symbol, path)),
         AstKind::FormalParameters(parameters) => {
             let mut ancestors = semantic.nodes().ancestor_kinds(node.id());
             let Some(function_span) = ancestors.by_ref().find_map(|parent| match parent {
@@ -1365,17 +1390,34 @@ fn is_proven_local_object_path(symbol: SymbolId, semantic: &Semantic<'_>, path: 
             }) else {
                 return false;
             };
-            let Some(AstKind::CallExpression(call)) = ancestors
-                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)))
+            let Some(AstKind::CallExpression(call)) =
+                ancestors.find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_)))
             else {
                 return false;
             };
             call.callee.get_inner_expression().span() == function_span
-                && parameters.items.iter().enumerate().any(|(index, parameter)| {
-                    call.arguments.iter().take(index).all(|argument| argument.as_expression().is_some())
-                        && call.arguments.get(index).and_then(|argument| argument.as_expression())
-                            .is_some_and(|value| pattern_has_local_object(&parameter.pattern, value, symbol, path))
-                })
+                && parameters
+                    .items
+                    .iter()
+                    .enumerate()
+                    .any(|(index, parameter)| {
+                        call.arguments
+                            .iter()
+                            .take(index)
+                            .all(|argument| argument.as_expression().is_some())
+                            && call
+                                .arguments
+                                .get(index)
+                                .and_then(|argument| argument.as_expression())
+                                .is_some_and(|value| {
+                                    pattern_has_local_object(
+                                        &parameter.pattern,
+                                        value,
+                                        symbol,
+                                        path,
+                                    )
+                                })
+                    })
         }
         _ => false,
     })
@@ -1563,7 +1605,11 @@ fn has_own_primitive_constructor(expression: &Expression<'_>) -> bool {
     found
 }
 
-fn is_local_computed_receiver<'a>(expression: &'a Expression<'a>, semantic: &Semantic<'_>, path: &mut Vec<Option<&'a str>>) -> bool {
+fn is_local_computed_receiver<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'_>,
+    path: &mut Vec<Option<&'a str>>,
+) -> bool {
     match expression.get_inner_expression() {
         Expression::StaticMemberExpression(member) => {
             path.push(Some(member.property.name.as_str()));
@@ -1615,9 +1661,10 @@ fn is_proven_computed_receiver(expression: &Expression<'_>, semantic: &Semantic<
             (member.property.name == "env"
                 && is_process_module_loader_context(&member.object, scoping))
                 || (is_global_object(&member.object, scoping) && member.property.name != "process")
-                || (member.property.name == "Module" && is_safe_builtin_computed_receiver(&member.object, scoping))
+                || (member.property.name == "Module"
+                    && is_safe_builtin_computed_receiver(&member.object, scoping))
         }
-            Expression::CallExpression(_) => is_safe_builtin_computed_receiver(expression, scoping),
+        Expression::CallExpression(_) => is_safe_builtin_computed_receiver(expression, scoping),
         _ => false,
     }
 }
