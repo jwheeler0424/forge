@@ -252,13 +252,13 @@ function createFlightFormActionEncoder() {
       record = { status: "pending" };
       actions.set(id, record);
       record.promise = Promise.resolve(bound).then(async args => {
-        if (!Array.isArray(args) || args.length !== 1) throw new Error("Flight form action requires one bound state");
-        await encodeFlightFormState([args[0], "p", id, 0]);
-        const graph = await encodeFlightFormState(args[0]);
+        if (!Array.isArray(args) || !args.length || args.length > 32) throw new Error("Invalid Flight form action arguments");
+        if (args.length === 1) await encodeFlightFormState([args[0], "p", id, 0]);
+        const graph = await encodeFlightFormState(args.length === 1 ? args[0] : args);
         if (new TextEncoder().encode(graph).byteLength > 32_768) throw new Error("Flight form state exceeds form limits");
         const data = new FormData();
         data.set("$ACTION_forge:0", JSON.stringify({ id, bound: "$@1" }));
-        data.set("$ACTION_forge:forge-state-v1", graph);
+        data.set("$ACTION_forge:" + (args.length === 1 ? "forge-state-v1" : "forge-args-v1"), graph);
         record.value = { name: "$ACTION_REF_forge", method: "POST", encType: "multipart/form-data", data };
         record.status = "fulfilled";
       }).catch(error => { record.error = error; record.status = "rejected"; });
@@ -1097,7 +1097,7 @@ function hybridFlightFormEncoder(id, bound) {
   const args = Bun.peek(bound);
   if (!Array.isArray(args)) throw new Error("Invalid Flight form action");
   if (!args.length) return { name: "$ACTION_ID_" + id, method: "POST", encType: "multipart/form-data", data: null };
-  if (args.length === 1 && canInspectFlightGraph(args[0])) {
+  if (args.length <= 32 && canInspectFlightGraph(args.length === 1 ? args[0] : args)) {
     try {
       const result = graphFormEncoder(id, bound);
       const prefix = "f" + (formEncoderSequence++).toString(36);
@@ -1444,12 +1444,15 @@ const formLimit = 65_536;
 const formError = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
 const validFormKey = (key) => typeof key === "string" && key.length <= 2048 && (key.startsWith("p") || /^k\\d{1,32}$/.test(key));
 async function decodeFlightFormGraph(metadata, prefix, reference, key, id, direct = false) {
-  const graph = metadata.get(prefix + "forge-state-v1");
+  const multiple = metadata.has(prefix + "forge-args-v1");
+  const graph = metadata.get(prefix + (multiple ? "forge-args-v1" : "forge-state-v1"));
   if (typeof graph !== "string" || new TextEncoder().encode(graph).byteLength > 32_768 || metadata.size !== (direct ? 3 : 4) ||
-      !metadata.has(reference) || metadata.has("$ACTION_KEY") === direct || !metadata.has(prefix + "0")) throw new Error("Invalid form graph metadata");
+      !metadata.has(reference) || metadata.has("$ACTION_KEY") === direct || !metadata.has(prefix + "0") ||
+      (multiple && !direct)) throw new Error("Invalid form graph metadata");
   const previous = decodeFlightFormState(JSON.parse(graph), false);
   if (direct) {
-    const bound = [previous];
+    if (multiple && (!Array.isArray(previous) || previous.length < 2 || previous.length > 32)) throw new Error("Invalid form graph arguments");
+    const bound = multiple ? previous : [previous];
     await encodeFlightFormState(bound);
     return bound;
   }
@@ -1686,7 +1689,7 @@ export async function dispatchRegisteredNativeForm(request) {
     id = model.id;
     const entry = actions.get(model.id);
     if (!entry || entry.captures || !ownsFlightAction(id)) return fail(404);
-    graph = metadata.has(prefix + "forge-state-v1");
+    graph = metadata.has(prefix + "forge-state-v1") || metadata.has(prefix + "forge-args-v1");
     if (graph) {
       previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
       action = entry.action;
@@ -1769,7 +1772,7 @@ export async function dispatchNativeForm(request) {
     const model = JSON.parse(metadata.get(prefix + "0"));
     if (!model || Object.keys(model).length !== 2 || model.id !== id || model.bound !== "$@1") return formError(400);
     if ([...metadata.keys()].some(name => name !== reference && name !== "$ACTION_KEY" && !name.startsWith(prefix))) return formError(400);
-    graph = metadata.has(prefix + "forge-state-v1");
+    graph = metadata.has(prefix + "forge-state-v1") || metadata.has(prefix + "forge-args-v1");
     if (graph) {
       previous = await decodeFlightFormGraph(metadata, prefix, reference, key, id, boundDirect);
       state = [null, key, id, 0];

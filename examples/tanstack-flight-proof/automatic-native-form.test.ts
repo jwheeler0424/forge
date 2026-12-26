@@ -189,6 +189,133 @@ test.each([
 );
 
 test.each([false, true])(
+  "production Flight submits multiple ordinary binary bindings in Chrome (mapped: %s)",
+  async (mapped) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-flight-multi-binary-form-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      await Promise.all([
+        ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
+          cp(join(import.meta.dir, file), join(root, file), { recursive: true }),
+        ),
+        symlink(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "junction"),
+      ]);
+      if (mapped) {
+        const routerPath = join(root, "src/router.tsx");
+        const router = (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n");
+        await Bun.write(
+          routerPath,
+          router.replace(
+            '  path: "/",\n  staleTime: Infinity,',
+            '  path: "/",\n  ...nativeFormRouteOptions({ POST: ({ request, next }) => delegateNativeForm(request, next) }),\n  staleTime: Infinity,',
+          ),
+        );
+      }
+      await Promise.all([
+        Bun.write(
+          join(root, "src/native-form-action.ts"),
+          `"use server";
+          export async function increment(first, second, last, fields) {
+            if (first !== second.shared || first.file !== second.file || first.file.name !== "bound.txt" ||
+              first.file.type !== "text/plain" || first.file.lastModified !== 123 || await first.file.text() !== "file" ||
+              !(first.blob instanceof Blob) || first.blob.type !== "application/octet-stream" || await first.blob.text() !== "blob" ||
+              !(first.bytes instanceof Uint16Array) || first.bytes[1] !== 257 || first.$forge !== "literal" ||
+              last !== "last" || fields.get("value") !== "submitted") throw Error("Invalid binary arguments");
+            globalThis.__multiBinaryCalls = (globalThis.__multiBinaryCalls ?? 0) + 1;
+          }`,
+        ),
+        Bun.write(
+          join(root, "src/flight-provider.tsx"),
+          `
+          import { renderServerComponent } from "@tanstack/react-start/rsc";
+          import { increment } from "./native-form-action";
+          import { Form } from "../counter";
+          export const renderFlight = () => renderServerComponent(<Form action={increment} />);`,
+        ),
+        Bun.write(
+          join(root, "counter.tsx"),
+          `"use client";
+          import { useEffect, useState } from "react";
+          export function Form({ action }) {
+            const [hydrated, setHydrated] = useState(false);
+            useEffect(() => setHydrated(true), []);
+            const file = new File(["file"], "bound.txt", { type: "text/plain", lastModified: 123 });
+            const shared = { file, blob: new Blob(["blob"], { type: "application/octet-stream" }), bytes: new Uint16Array([1, 257]), $forge: "literal" };
+            return <form action={action.bind(null, shared, { shared, file }, "last")}>
+              <input name="value" value="submitted" readOnly /><button data-hydrated={hydrated}>Submit binary</button>
+            </form>;
+          }`,
+        ),
+      ]);
+      const { nativeForms: _nativeForms, ...flight } = config.tanstackStart.flight;
+      const { serverEntry } = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        flight: mapped
+          ? { ...flight, nativeForms: { "/": "src/native-form-action.ts#increment" } }
+          : flight,
+      });
+      child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          "--no-env-file",
+          "--eval",
+          `
+        import handler from ${JSON.stringify(pathToFileURL(serverEntry).href)};
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+          if (new URL(request.url).pathname === "/calls") return Response.json(globalThis.__multiBinaryCalls ?? 0);
+          return handler.fetch(request);
+        } });
+        console.log(server.url.href);`,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      const url = new TextDecoder().decode((await child.stdout.getReader().read()).value).trim();
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      page.setDefaultTimeout(8_000);
+      const errors: string[] = [];
+      const posts: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("request", (request) => {
+        if (request.method() === "POST") posts.push(request.url());
+      });
+      const devtools = await context.newCDPSession(page);
+      await devtools.send("Emulation.setScriptExecutionDisabled", { value: true });
+      await page.goto(url);
+      expect(await page.locator('input[name$=":forge-args-v1"]').count()).toBe(1);
+      expect(await page.locator('input[name="$ACTION_KEY"]').count()).toBe(0);
+      await page.route("**/*", async (route) => {
+        if (route.request().method() === "POST")
+          await devtools.send("Emulation.setScriptExecutionDisabled", { value: false });
+        await route.continue();
+      });
+      const native = page.waitForResponse((response) => response.request().method() === "POST");
+      await page.getByRole("button", { name: "Submit binary" }).click();
+      expect((await native).status()).toBe(200);
+      await page.locator('button[data-hydrated="true"]').waitFor();
+      expect(await (await fetch(new URL("/calls", url))).json()).toBe(1);
+      const enhanced = page.waitForResponse((response) => response.request().method() === "POST");
+      await page.getByRole("button", { name: "Submit binary" }).click();
+      expect((await enhanced).status()).toBe(200);
+      await expect.poll(async () => (await fetch(new URL("/calls", url))).json()).toBe(2);
+      expect(posts).toHaveLength(2);
+      expect(errors).toEqual([]);
+      await context.close();
+    } finally {
+      await browser?.close();
+      child?.kill();
+      if (child) await child.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.each([false, true])(
   "Forge submits ordinary bound forms in Chrome (mapped: %s)",
   async (mapped) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-bound-form-"));

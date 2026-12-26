@@ -1977,6 +1977,146 @@ test("dispatches bounded ordinary binary graph bindings and rejects invalid ones
   });
 });
 
+test("dispatches stateful pre-bound graph arguments on both native form paths", async () => {
+  const modules = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  });
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const [first, second, previous, fields] = args;
+      calls.push({ count: args.length, first, second, previous, field: fields.get("value") });
+      return previous + 1;
+    });
+    sealFlightServerFunctions();
+    const graph = await encodeFlightFormState(["fixed", 7, 10]);
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:forge-args-v1", graph);
+      fields.set("$ACTION_KEY", "p/form");
+      fields.set("value", "submitted");
+      const dispatched = await (kind === "registered" ? dispatchRegisteredNativeForm : dispatchNativeForm)(
+        new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields }));
+      results.push(dispatched.formState ?? (dispatched instanceof Response ? dispatched.status : dispatched));
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result).toEqual({
+    results: Array.from({ length: 2 }, () => [11, "p/form", "forge:action#submit", 2]),
+    calls: Array.from({ length: 2 }, () => ({
+      count: 4,
+      first: "fixed",
+      second: 7,
+      previous: 10,
+      field: "submitted",
+    })),
+  });
+});
+
+test("encodes and dispatches multiple ordinary binary graph arguments on both native form paths", async () => {
+  const modules = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  });
+  const encoder = modules.source("ssr", "virtual:tanstack-rsc-ssr-decode");
+  const entries = await run(`
+    ${encoder}
+    const file = new File(["file"], "bound.txt", { type: "text/plain", lastModified: 123 });
+    const sharedValue = { file, blob: new Blob(["blob"], { type: "application/octet-stream" }), bytes: new Uint16Array([1, 257]), $forge: "literal" };
+    const bound = Promise.resolve([sharedValue, { shared: sharedValue, file }, "last"]);
+    await bound;
+    let result;
+    for (;;) {
+      try { result = hybridFlightFormEncoder("forge:action#submit", bound); break; }
+      catch (error) { if (error instanceof Promise) await error; else throw error; }
+    }
+    console.log(JSON.stringify([[result.name, ""], ...result.data]));
+  `);
+  expect(entries.some(([name]: [string, string]) => name.endsWith(":forge-args-v1"))).toBe(true);
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async (...args) => {
+      const [first, second, third, fields] = args;
+      calls.push({ count: args.length, alias: first === second.shared && first.file === second.file,
+        name: first.file.name, modified: first.file.lastModified, fileType: first.file.type, fileText: await first.file.text(),
+        blob: first.blob instanceof Blob && !(first.blob instanceof File), blobType: first.blob.type,
+        blobText: await first.blob.text(), bytes: [...first.bytes], literal: first.$forge, third, field: fields.get("value") });
+    });
+    sealFlightServerFunctions();
+    const source = ${JSON.stringify(entries)};
+    const reference = source.find(([name]) => name.startsWith("$ACTION_REF_"))[0];
+    const graphName = source.find(([name]) => name.endsWith(":forge-args-v1"))[0];
+    const variants = [
+      {}, { key: "p/form" }, { graph: "not json" }, { graph: "x".repeat(32_769) },
+      { graph: await encodeFlightFormState([]) }, { graph: await encodeFlightFormState([1]) },
+      { graph: await encodeFlightFormState(Array(33).fill(1)) },
+      { graph: encodeProjectedFlightFormState([{ $forge: ["Blob", ["YQ=", "text/plain"]] }, 1]) },
+      { graph: encodeProjectedFlightFormState([{ $forge: ["File", ["YQ==", "TEXT/PLAIN", "name", 123]] }, 1]) },
+      { graph: encodeProjectedFlightFormState([{ $forge: ["Blob", [btoa("a".repeat(16_385)), ""]] }, 1]) },
+      { graph: JSON.stringify([[5, 0], [[0, [[5, 0]]]]]) },
+      { extra: true }, { duplicate: true }, { wrongId: true }, { oversized: true },
+      { origin: "https://other.test" }, { crossSite: true },
+    ];
+    const results = [];
+    for (const kind of ["registered", "configured"]) for (const variant of variants) {
+      const fields = new FormData();
+      for (const [name, value] of source) fields.append(name, value);
+      if (variant.graph !== undefined) fields.set(graphName, variant.graph);
+      if (variant.key) fields.set("$ACTION_KEY", variant.key);
+      if (variant.extra) fields.set(graphName.replace("forge-args-v1", "forge-state-v1"), "{}");
+      if (variant.duplicate) fields.append(graphName, fields.get(graphName));
+      if (variant.wrongId) fields.set(graphName.replace("forge-args-v1", "0"), JSON.stringify({ id: "forge:action#unknown", bound: "$@1" }));
+      fields.set("value", "submitted");
+      if (variant.oversized) fields.set("oversized", "x".repeat(65_536));
+      const before = calls.length;
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: variant.origin ?? "https://example.test", ...(variant.crossSite ? { "sec-fetch-site": "cross-site" } : {}) }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      results.push([(dispatched.response ?? dispatched).status ?? 200, calls.length - before]);
+    }
+    console.log(JSON.stringify({ results, calls }));`,
+    true,
+  );
+  expect(result.results).toEqual(
+    ["registered", "configured"].flatMap((kind) => [
+      [200, 1],
+      ...Array.from({ length: 12 }, () => [400, 0]),
+      [kind === "registered" ? 404 : 400, 0],
+      [413, 0],
+      [403, 0],
+      [403, 0],
+    ]),
+  );
+  expect(result.calls).toEqual(
+    Array.from({ length: 2 }, () => ({
+      count: 4,
+      alias: true,
+      name: "bound.txt",
+      modified: 123,
+      fileType: "text/plain",
+      fileText: "file",
+      blob: true,
+      blobType: "application/octet-stream",
+      blobText: "blob",
+      bytes: [1, 257],
+      literal: "literal",
+      third: "last",
+      field: "submitted",
+    })),
+  );
+});
+
 test("dispatches one ordinary graph-bound argument on both native form paths", async () => {
   const generated = createTanStackFlightModules({
     root,
@@ -3500,8 +3640,8 @@ test("bounds the custom React form encoder and rejects incompatible bindings", a
       return encoder(id, bound);
     }
   }
-  await expect(encode("forge:action#submit", [])).rejects.toThrow("one bound state");
-  await expect(encode("forge:action#submit", [0, 1])).rejects.toThrow("one bound state");
+  await expect(encode("forge:action#submit", [])).rejects.toThrow("arguments");
+  await expect(encode("forge:action#submit", Array(33).fill(0))).rejects.toThrow("arguments");
   await expect(encode("forge:action#submit", ["x".repeat(33_000)])).rejects.toThrow("form limits");
   const deep = Array.from({ length: 64 }).reduce<unknown>((value) => [value], null);
   await expect(encode("forge:action#submit", [deep])).rejects.toThrow("limits");

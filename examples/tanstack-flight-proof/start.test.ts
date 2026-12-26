@@ -11,6 +11,254 @@ import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
 
+test("pinned React allReady and infinite chunks render an unread suspended stream visibly", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const { createElement, Suspense, version } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  expect(version).toBe("19.3.1");
+  const gate = Promise.withResolvers<void>();
+  async function Deferred() {
+    await gate.promise;
+    return createElement("p", null, "deferred content");
+  }
+  const stream = await renderToReadableStream(
+    createElement(
+      Suspense,
+      { fallback: createElement("p", null, "pending") },
+      createElement(Deferred),
+    ),
+    { progressiveChunkSize: Infinity },
+  );
+  try {
+    let ready = false;
+    void stream.allReady.then(() => {
+      ready = true;
+    });
+    await Promise.resolve();
+    expect(ready).toBe(false);
+    gate.resolve();
+    await stream.allReady;
+    const markup = await new Response(stream).text();
+    expect(markup).toContain("deferred content");
+    expect(markup).not.toContain("<div hidden");
+    expect(markup).not.toContain("<script>");
+  } finally {
+    gate.resolve();
+  }
+});
+
+test.each([false, true])(
+  "pinned React ViewTransition image form visibility after early shell: %s",
+  async (consumeShell) => {
+    const reactModule: string = "react";
+    const serverModule: string = "react-dom/server";
+    const { createElement, Suspense, ViewTransition } = await import(reactModule);
+    const { renderToReadableStream } = await import(serverModule);
+    const gate = Promise.withResolvers<void>();
+    async function Deferred() {
+      await gate.promise;
+      return createElement(
+        ViewTransition,
+        null,
+        createElement(
+          "form",
+          { action: "/" },
+          createElement("img", {
+            alt: "sample",
+            src: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+          }),
+          createElement("button", null, "Submit"),
+        ),
+      );
+    }
+    const stream = await renderToReadableStream(
+      createElement(
+        "html",
+        null,
+        createElement("head"),
+        createElement(
+          "body",
+          null,
+          createElement(
+            Suspense,
+            { fallback: createElement("p", null, "pending") },
+            createElement(Deferred),
+          ),
+        ),
+      ),
+      { progressiveChunkSize: Infinity, nonce: "test-nonce" },
+    );
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let markup = "";
+      if (consumeShell) {
+        const shell = await reader.read();
+        expect(shell.done).toBe(false);
+        markup += decoder.decode(shell.value, { stream: true });
+        expect(markup).toContain("pending");
+      }
+      let ready = false;
+      void stream.allReady.then(() => {
+        ready = true;
+      });
+      await Promise.resolve();
+      expect(ready).toBe(false);
+      gate.resolve();
+      await stream.allReady;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        markup += decoder.decode(value, { stream: true });
+      }
+      markup += decoder.decode();
+      expect(markup).toContain('alt="sample"');
+      expect(markup.includes("<div hidden")).toBe(consumeShell);
+      expect(markup.includes('<script nonce="test-nonce">')).toBe(consumeShell);
+
+      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      for (const javaScriptEnabled of [false, true]) {
+        const page = await browser.newPage({ javaScriptEnabled });
+        await page.setContent(markup);
+        const form = page.locator("form");
+        expect(await form.count()).toBe(1);
+        if (consumeShell && javaScriptEnabled) await form.waitFor({ state: "visible" });
+        expect(await form.isVisible()).toBe(!consumeShell || javaScriptEnabled);
+        expect(await page.getByRole("img", { name: "sample" }).isVisible()).toBe(
+          !consumeShell || javaScriptEnabled,
+        );
+        await page.close();
+      }
+    } finally {
+      gate.resolve();
+      await browser?.close();
+    }
+  },
+  20_000,
+);
+
+test("pinned React allReady waits for every pending chunk with infinite chunk size", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const { createElement, Suspense } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  const firstGate = Promise.withResolvers<void>();
+  const lastGate = Promise.withResolvers<void>();
+  async function Deferred({ gate, label }: { gate: Promise<void>; label: string }) {
+    await gate;
+    return createElement("p", null, label);
+  }
+  const stream = await renderToReadableStream(
+    createElement(
+      "main",
+      null,
+      createElement(
+        Suspense,
+        { fallback: "first pending" },
+        createElement(Deferred, { gate: firstGate.promise, label: "first complete" }),
+      ),
+      createElement(
+        Suspense,
+        { fallback: "last pending" },
+        createElement(Deferred, { gate: lastGate.promise, label: "last complete" }),
+      ),
+    ),
+    { progressiveChunkSize: Infinity },
+  );
+  const reader = stream.getReader();
+  try {
+    const decoder = new TextDecoder();
+    let markup = decoder.decode((await reader.read()).value, { stream: true });
+    expect(markup).toContain("first pending");
+    expect(markup).toContain("last pending");
+    let ready = false;
+    void stream.allReady.then(() => {
+      ready = true;
+    });
+    firstGate.resolve();
+    while (!markup.includes("first complete")) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("Stream ended before the first deferred chunk");
+      markup += decoder.decode(value, { stream: true });
+    }
+    expect(ready).toBe(false);
+    expect(markup).not.toContain("last complete");
+    lastGate.resolve();
+    await stream.allReady;
+    expect(ready).toBe(true);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      markup += decoder.decode(value, { stream: true });
+    }
+    expect(markup + decoder.decode()).toContain("last complete");
+  } finally {
+    firstGate.resolve();
+    lastGate.resolve();
+  }
+});
+
+test("pinned React prerender and resume do not restore native formState", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const staticModule: string = "react-dom/static";
+  const clientModule: string = "react-server-dom-parcel/client.node";
+  const { createElement, Suspense, useActionState } = await import(reactModule);
+  const { renderToReadableStream, resume } = await import(serverModule);
+  const { prerender } = await import(staticModule);
+  const { createServerReference } = await import(clientModule);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "parcelRequire");
+  Object.defineProperty(globalThis, "parcelRequire", {
+    value: Object.assign(() => ({}), { meta: {} }),
+    configurable: true,
+    writable: true,
+  });
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  try {
+    const action = createServerReference("forge:action", "submit");
+    const formState = ["posted", "p/form", "forge:action#submit", 0];
+    function Form() {
+      const [state, submit] = useActionState(action, "initial", "/form");
+      return createElement("form", { action: submit }, createElement("output", null, state));
+    }
+    async function Deferred() {
+      started.resolve();
+      await gate.promise;
+      return createElement(Form);
+    }
+    const direct = await renderToReadableStream(createElement(Form), { formState });
+    expect(await new Response(direct).text()).toContain("<output>posted</output>");
+
+    const staticResult = await prerender(createElement(Form), { formState });
+    expect(staticResult.postponed).toBeNull();
+    expect(await new Response(staticResult.prelude).text()).toContain("<output>initial</output>");
+
+    const tree = createElement(
+      Suspense,
+      { fallback: createElement("p", null, "pending") },
+      createElement(Deferred),
+    );
+    const controller = new AbortController();
+    const pending = prerender(tree, { signal: controller.signal, formState, onError: () => {} });
+    await started.promise;
+    controller.abort();
+    const postponed = await pending;
+    expect(postponed.postponed).not.toBeNull();
+    await new Response(postponed.prelude).text();
+    gate.resolve();
+    const resumed = await resume(tree, postponed.postponed, { formState, onError: () => {} });
+    await resumed.allReady;
+    expect(await new Response(resumed).text()).toContain("<output>initial</output>");
+  } finally {
+    gate.resolve();
+    if (previous) Object.defineProperty(globalThis, "parcelRequire", previous);
+    else Reflect.deleteProperty(globalThis, "parcelRequire");
+  }
+});
+
 test("Flight native form fallback preserves handler next options", async () => {
   const { wrapNativeFormHandler } = await import("../../src/plugins/tanstack-flight-native-next");
   const state = [1, "p/native-form", "forge:file#action", 0] as const;
