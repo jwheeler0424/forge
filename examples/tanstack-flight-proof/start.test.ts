@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cp, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -995,6 +995,181 @@ export const handlers = {
   },
   30_000,
 );
+
+test("Forge Flight dev runs refresh under strict per-request nonce CSP", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forge-flight-dev-csp-"));
+  try {
+    await Promise.all([
+      cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true }),
+      ...["package.json", "counter.tsx", "counter.css"].map((file) =>
+        cp(join(import.meta.dir, file), join(root, file)),
+      ),
+      Bun.write(
+        join(root, "forge.config.ts"),
+        `import config from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "forge.config.ts")).href)};
+        export default { ...config, server: { port: 0 } };`,
+      ),
+    ]);
+    await mkdir(join(root, "node_modules"));
+    const packages = await readdir(join(import.meta.dir, "node_modules"));
+    await Promise.all(
+      packages.map((name) =>
+        symlink(
+          join(import.meta.dir, "node_modules", name),
+          join(root, "node_modules", name),
+          "junction",
+        ),
+      ),
+    );
+    await symlink(
+      join(import.meta.dir, "../tanstack-start-react-refresh/node_modules/react-refresh"),
+      join(root, "node_modules/react-refresh"),
+      "junction",
+    );
+    const manifestPath = join(root, "package.json");
+    const manifest = await Bun.file(manifestPath).json();
+    manifest.devDependencies["react-refresh"] = "0.18.0";
+    manifest.imports = {
+      ...manifest.imports,
+      "#csp-handlers": {
+        browser: "./src/csp-handlers.browser.ts",
+        default: "./src/csp-handlers.server.ts",
+      },
+    };
+    await Bun.write(manifestPath, JSON.stringify(manifest));
+    await Promise.all([
+      Bun.write(join(root, "src/csp-handlers.browser.ts"), "export const handlers = {};"),
+      Bun.write(
+        join(root, "src/csp-handlers.server.ts"),
+        `
+        export const handlers = {
+          GET: async ({ request, next }) => {
+            const result = await next();
+            const params = new URL(request.url).searchParams;
+            if (params.has("replace"))
+              return new Response("<html><head></head><body>replacement</body></html>", {
+                headers: { "content-type": "text/html", "content-security-policy": "default-src 'none'" },
+              });
+            if (params.has("rewrap")) return new Response(result.response.body, result.response);
+            return result;
+          },
+          POST: async ({ request }) => new Response(await request.text(), { status: 201 }),
+        };`,
+      ),
+    ]);
+    const boundaryPath = join(root, "src/counter.tsx");
+    await Bun.write(
+      boundaryPath,
+      (await Bun.file(boundaryPath).text()).replace(
+        "export default function SecondCounter()",
+        "export function SecondCounter()",
+      ),
+    );
+    const providerPath = join(root, flight.entry);
+    await Bun.write(
+      providerPath,
+      (await Bun.file(providerPath).text()).replace(
+        'import SecondCounter from "./counter";',
+        'import { SecondCounter } from "./counter";',
+      ),
+    );
+    const routerPath = join(root, "src/router.tsx");
+    const router = (
+      `import { handlers as cspHandlers } from "#csp-handlers";\n` +
+      (await Bun.file(routerPath).text()).replaceAll("\r\n", "\n")
+    )
+      .replace(
+        `...nativeFormRouteOptions({
+    POST: async ({ request }) => new Response(await request.text(), { status: 201 }),
+  }),`,
+        "...nativeFormRouteOptions(cspHandlers),",
+      )
+      .replace(
+        "const rootRoute = createRootRoute({",
+        `export function getRouter() {
+        const nonce = crypto.randomUUID();
+        const rootRoute = createRootRoute({
+          headers: () => ({ "content-security-policy": "script-src 'nonce-" + nonce + "' 'strict-dynamic'; object-src 'none'" }),`,
+      )
+      .replace(
+        "export function getRouter() {\n  return createRouter({",
+        "  return createRouter({\n    ssr: { nonce },",
+      );
+    await Bun.write(routerPath, router);
+    const server = await serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root);
+    try {
+      const responses = await Promise.all(
+        Array.from({ length: 4 }, (_, index) =>
+          fetch(new URL(index % 2 ? "/plain?rewrap" : "/plain", server.url), {
+            headers: { "x-forge-nonce": "spoofed", "x-forge-flight-nonce": "spoofed" },
+          }),
+        ),
+      );
+      const nonces = await Promise.all(
+        responses.map(async (response) => {
+          const policy = response.headers.get("content-security-policy");
+          const nonce = /^script-src 'nonce-([^']+)' 'strict-dynamic'; object-src 'none'$/.exec(
+            policy ?? "",
+          )?.[1];
+          expect(nonce).toBeDefined();
+          expect(nonce).not.toBe("spoofed");
+          const html = await response.text();
+          const scripts = [...html.matchAll(/<script\b[^>]*>/g)].map(([tag]) => tag);
+          const refresh = scripts.find((tag) => tag.includes("refresh"));
+          const reload = scripts.find((tag) => tag.includes("browser-reload.js"));
+          expect(refresh).toContain(`nonce="${nonce}"`);
+          expect(reload).toContain(`nonce="${nonce}"`);
+          return nonce;
+        }),
+      );
+      expect(new Set(nonces).size).toBe(4);
+      const replacement = await fetch(new URL("/plain?replace", server.url));
+      expect(replacement.headers.get("content-security-policy")).toBe("default-src 'none'");
+      expect(await replacement.text()).toBe("<html><head></head><body>replacement</body></html>");
+      const action = await fetch(new URL("/plain", server.url), { method: "POST", body: "action" });
+      expect(action.status).toBe(201);
+      expect(await action.text()).toBe("action");
+      const head = await fetch(new URL("/plain", server.url), { method: "HEAD" });
+      expect(await head.text()).toBe("");
+
+      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8_000);
+        const errors: string[] = [];
+        const sockets: string[] = [];
+        let documents = 0;
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text());
+        });
+        page.on("websocket", (socket) => sockets.push(socket.url()));
+        page.on("request", (request) => {
+          if (request.resourceType() === "document") documents++;
+        });
+        await page.goto(new URL("/plain", server.url).href);
+        await page.getByRole("link", { name: "Open Flight" }).waitFor();
+        await expect
+          .poll(() => sockets.some((url) => url.includes("forge-browser-reload")))
+          .toBe(true);
+        expect(errors).toEqual([]);
+        expect(await page.evaluate(() => typeof Reflect.get(globalThis, "$RefreshReg$"))).toBe(
+          "function",
+        );
+        await Bun.write(routerPath, router.replace("Open Flight", "Open updated Flight"));
+        await page.getByRole("link", { name: "Open updated Flight" }).waitFor();
+        expect(documents).toBeGreaterThan(1);
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 40_000);
 
 test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generation", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-start-flight-dev-test-"));

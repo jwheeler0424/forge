@@ -359,11 +359,16 @@ tanstackStart: {
 },
 ```
 
-Omitting `streaming` keeps the conservative default; `"upstream"` is the only
-accepted explicit value. In upstream mode, non-bot requests can receive the
-shell before suspended content, including forms, resolves, even for action-capable
-providers, mapped paths, and restored form state. Requests recognized as bots by
-the installed `isbot` wait for `allReady`. React uses
+The accepted explicit values are `"buffered"` and `"upstream"`; omission from
+the merged configuration defaults to `"buffered"`, the conservative behavior
+described above. Configuration layers merge recursively, so a higher-precedence
+layer that omits `streaming` retains a lower layer's setting. Explicitly set
+`streaming: "buffered"` in the higher-precedence layer to reset `"upstream"`.
+
+In upstream mode, non-bot requests can receive the shell before suspended content,
+including forms, resolves, even for action-capable providers, mapped paths, and
+restored form state. Requests recognized as bots by the installed `isbot` and
+Forge-managed prerender requests wait for `allReady`. React uses
 `progressiveChunkSize: Infinity`, but a streamed form may remain hidden without
 JavaScript. Conservative mode improves visibility but does not guarantee it for
 every response.

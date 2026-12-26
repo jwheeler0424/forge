@@ -44,19 +44,20 @@ async function runGeneratedFlightScript(source: string) {
 }
 
 test.each([
-  [false, false, false, false],
-  [true, false, false, false],
-  [false, true, false, false],
-  [true, true, false, false],
-  [false, true, true, false],
-  [true, true, true, false],
-  [false, false, true, true],
-  [true, false, true, true],
-  [false, true, true, true],
-  [true, true, true, true],
+  [false, false, false, false, false],
+  [true, false, false, false, false],
+  [false, true, false, false, false],
+  [true, true, false, false, false],
+  [false, true, true, false, false],
+  [true, true, true, false, false],
+  [false, false, true, true, false],
+  [true, false, true, true, false],
+  [false, true, true, true, false],
+  [true, true, true, true, false],
+  [false, true, true, true, true],
 ])(
-  "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s; prebound rejection: no retries within 500ms)",
-  async (mapped, transition, prebound, stateful) => {
+  "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s, inline: %s; prebound rejection: no retries within 500ms)",
+  async (mapped, transition, prebound, stateful, inline) => {
     const root = await mkdtemp(join(tmpdir(), "forge-flight-progressive-binary-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -109,8 +110,22 @@ test.each([
         ${stateful ? 'import { statefulFlightAction } from "forge-start:flight-functions";' : ""}
         import { increment } from "./native-form-action";
         import { Form } from "../counter";
+        ${
+          inline
+            ? `
+        function Provider() {
+          async function submit(fixed, previous, fields) {
+            "use server";
+            return increment(fixed, previous, fields);
+          }
+          const action = statefulFlightAction(submit);
+          return <Form action={action.bind(null, "fixed")} />;
+        }
+        export const renderFlight = () => renderServerComponent(<Provider />);`
+            : `
         ${stateful ? "const statefulIncrement = statefulFlightAction(increment);" : ""}
-        export const renderFlight = () => renderServerComponent(<Form action={${prebound ? `${stateful ? "statefulIncrement" : "increment"}.bind(null, "fixed")` : "increment"}} />);`,
+        export const renderFlight = () => renderServerComponent(<Form action={${prebound ? `${stateful ? "statefulIncrement" : "increment"}.bind(null, "fixed")` : "increment"}} />);`
+        }`,
         ),
         Bun.write(
           join(root, "counter.tsx"),

@@ -27,11 +27,13 @@ test("prerender requests preserve anonymous headers across redirects and crawlin
   await withOutput(async (outdir) => {
     const visited: string[] = [];
     const headers: [string, string][][] = [];
+    const requests: Request[] = [];
     const handler = {
       fetch(request: Request) {
         const path = new URL(request.url).pathname;
         visited.push(path);
         headers.push([...request.headers.entries()]);
+        requests.push(request);
         if (path === "/start")
           return new Response(null, { status: 302, headers: { location: "/page" } });
         return html(
@@ -46,6 +48,7 @@ test("prerender requests preserve anonymous headers across redirects and crawlin
 
     expect(visited).toEqual(["/start", "/page", "/child"]);
     expect(headers).toEqual(Array(3).fill([["accept", "text/html"]]));
+    expect(requests.map((request) => request.signal.aborted)).toEqual([true, false, false]);
     expect(await readFile(join(outdir, "public", "start", "index.html"), "utf8")).toBe(
       '<p>completed</p><a href="/child">child</a>',
     );
@@ -373,6 +376,7 @@ test("cancels discarded redirect and error response bodies", async () => {
   for (const status of [302, 404, 200]) {
     await withOutput(async (outdir) => {
       let cancelled = false;
+      let request: Request | undefined;
       const body = new ReadableStream<Uint8Array>({
         cancel() {
           cancelled = true;
@@ -380,14 +384,16 @@ test("cancels discarded redirect and error response bodies", async () => {
         },
       });
       const handler = {
-        fetch: () =>
-          new Response(body, {
+        fetch: (received: Request) => {
+          request = received;
+          return new Response(body, {
             status,
             headers: {
               location: "https://outside.test/",
               "content-type": "text/plain",
             },
-          }),
+          });
+        },
       };
       await expect(
         prerenderStartPaths({
@@ -398,6 +404,7 @@ test("cancels discarded redirect and error response bodies", async () => {
         }),
       ).rejects.toThrow();
       expect(cancelled).toBe(true);
+      expect(request?.signal.aborted).toBe(true);
       await expect(access(join(outdir, "public", "index.html"))).rejects.toThrow();
     });
   }

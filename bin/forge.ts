@@ -259,9 +259,11 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 undefined,
                 provisionalMiddlewareFiles,
               );
-              const { default: handler, withFlightRevision } = await import(
-                pathToFileURL(serverEntry).href
-              );
+              const {
+                default: handler,
+                withFlightRevision,
+                withFlightDevResponse,
+              } = await import(pathToFileURL(serverEntry).href);
               const fetch: (request: Request) => Promise<Response> | Response =
                 handler.fetch.bind(handler);
               const assetPaths = startFlight ? [] : await ordinaryStartAssetPaths(generation);
@@ -271,6 +273,12 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 fetch,
                 originalFetch: fetch,
                 flightDevGeneration,
+                withFlightDevResponse: withFlightDevResponse as
+                  | ((
+                      inject: (response: Response, nonce?: string) => Response,
+                      run: () => ReturnType<typeof fetch>,
+                    ) => ReturnType<typeof fetch>)
+                  | undefined,
                 withFlightRevision: withFlightRevision as
                   | ((
                       provider: unknown,
@@ -501,6 +509,19 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 }
                 const { version } = browserReload.snapshot();
                 const generation = current;
+                if (generation.withFlightDevResponse) {
+                  return generation.withFlightDevResponse(
+                    (response, nonce) =>
+                      browserReload.injectResponse(
+                        response,
+                        version,
+                        generation.refreshBootstrap,
+                        generation.revisionUrl,
+                        nonce,
+                      ),
+                    () => generation.fetch(request),
+                  );
+                }
                 const response = await generation.fetch(request);
                 return request.method === "HEAD"
                   ? response

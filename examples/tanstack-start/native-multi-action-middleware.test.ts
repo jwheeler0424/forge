@@ -8,6 +8,92 @@ import { pathToFileURL } from "node:url";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
+test.each(["direct", "transitive", "dynamic"])(
+  "rejects %s reentrant shared dynamic imported middleware across mapped targets",
+  async (kind) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-"));
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSharedImportedChoice");
+    try {
+      Object.defineProperty(globalThis, "__forgeSharedImportedChoice", {
+        configurable: true,
+        value: true,
+      });
+      await Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","browser":{"./src/guard.ts":"./src/guard.client.ts"}}',
+      );
+      await Bun.write(
+        join(root, "src/router.ts"),
+        'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSharedImportedChoice = true" }}/></head><body><Outlet/><Scripts/></body></html> });',
+      );
+      await Bun.write(
+        join(root, "src/guard.ts"),
+        `import { createMiddleware } from "@tanstack/react-start";
+       ${kind === "direct" ? 'import "./actions";' : kind === "transitive" ? 'import "./bridge";' : ""}
+       export const guard = createMiddleware({ type: "function" })
+         .client(({ next }) => next({ sendContext: { trace: "ssr:" } }))
+         .server(({ context, next }) => { ${kind === "dynamic" ? 'void import("./actions");' : ""} return next({ context: { trace: context.trace + "private-guard:" } }); });`,
+      );
+      await Bun.write(join(root, "src/bridge.ts"), 'export { first } from "./actions";');
+      await Bun.write(
+        join(root, "src/guard.client.ts"),
+        `import { createMiddleware } from "@tanstack/react-start";
+       export const guard = createMiddleware({ type: "function" })
+         .client(({ next }) => next({ sendContext: { trace: "browser:" } }))
+         .server(({ next }) => next({ context: { trace: "private-browser-sentinel" } }));`,
+      );
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+       import { guard } from "./guard";
+       const choice = globalThis.__forgeSharedImportedChoice;
+       const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []);
+       export const first = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-first");
+       export const second = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-second");`,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `import { useState } from "react";
+       import { createFileRoute } from "@tanstack/react-router";
+       import { first, second } from "../actions";
+       import { guard } from "../guard";
+       const original = guard.options.client;
+       guard.options.client = (options) => { globalThis.__forgeSharedImportedIdentity = true; return original(options); };
+       export const Route = createFileRoute("/")({ loader: async () => [await first(), await second(), !!globalThis.__forgeSharedImportedIdentity], component: Page });
+       function Page() {
+         const values = Route.useLoaderData();
+         const [result, setResult] = useState("waiting");
+         return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedIdentity].join("|"))}>Run</button><output>{result}</output></>;
+       }`,
+      );
+      const rustCompiler = join(
+        process.env.CARGO_TARGET_DIR ??
+          join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+        "debug",
+        `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      );
+      await expect(
+        buildTanStackStart({
+          root,
+          outdir: "dist",
+          rustCompiler,
+          serverFunctionModules: ["src/actions.ts"],
+        }),
+      ).rejects.toThrow("Middleware graph re-enters action module");
+      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, "__forgeSharedImportedChoice", descriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeSharedImportedChoice");
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 test("Bun server bundles permit builtin named imports to be redirected to application code", async () => {
   const applicationModule = pathToFileURL(
     join(import.meta.dir, "../../src/plugins/tanstack-start-rust.ts"),

@@ -3,7 +3,11 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { chromium } from "playwright-core";
-import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-modules";
+import {
+  createTanStackFlightModules,
+  loadFlightParser,
+  lowerFlightServerFile,
+} from "../../src/plugins/tanstack-flight-modules";
 
 const root = import.meta.dir;
 
@@ -940,6 +944,96 @@ test("stateful enhanced preflight accounts for native metadata and field count",
     [500, 1],
     [500, 1],
   ]);
+});
+
+test("capture-free inline actions opt into repeated enhanced binary state before sealing", async () => {
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const lowered = lowerFlightServerFile(
+    "provider.js",
+    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    function Provider() {
+      async function increment(fixed, previous, fields) {
+        "use server";
+        return update(fixed, previous, fields);
+      }
+      const action = stateful(increment);
+      return action.bind(null, "fixed");
+    }`,
+    loadFlightParser(root),
+    () => "0123456789abcdef01234567",
+  );
+  expect(lowered?.kind).toBe("inline");
+  const provider = lowered!.contents
+    .replace(
+      'import { statefulFlightAction as stateful } from "forge-start:flight-functions";',
+      "const stateful = statefulFlightAction;",
+    )
+    .replace(
+      'import { registerFlightFileFunction as __forgeRegisterFlightFile } from "forge-start:flight-functions";',
+      "const __forgeRegisterFlightFile = registerFlightFileFunction;",
+    );
+  const result = await run(
+    `import { encodeReply, createFromReadableStream } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    let calls = 0;
+    async function update(fixed, previous, fields) {
+      if (fixed !== "fixed" || fields.get("intent") !== "increment" ||
+          !(previous.file instanceof File) || previous.file !== previous.alias ||
+          previous.file.name !== "state.txt" || await previous.file.text() !== "contents") throw Error("Invalid state");
+      calls++;
+      const file = new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 });
+      return { file, alias: file, count: previous.count + 1 };
+    }
+    ${provider}
+    sealFlightServerFunctions();
+    const action = Provider();
+    let previous = { file: new File(["contents"], "state.txt", { type: "text/plain", lastModified: 123 }), count: 0 };
+    previous.alias = previous.file;
+    class BrowserFormData extends FormData { toJSON() { return this; } }
+    const statuses = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fields = new BrowserFormData(); fields.set("intent", "increment");
+      const body = await encodeReply([await projectFlightFormValue(["fixed", previous]), fields]);
+      body.append("$ACTION_FORGE_ARGUMENTS", "1");
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "x-forge-flight-action": action.$$id }, body,
+      }));
+      statuses.push(response.status);
+      if (response.ok) previous = decodeFlightFormState(JSON.parse(await createFromReadableStream(response.body)));
+    }
+    console.log(JSON.stringify({ statuses, calls, count: previous.count, alias: previous.file === previous.alias }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [200, 200], calls: 2, count: 2, alias: true });
+});
+
+test("inline stateful registration requires the actual unshadowed opt-in import", () => {
+  for (const source of [
+    `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+    function Provider() {
+      const stateful = action => action;
+      async function increment(previous, fields) { "use server"; return previous; }
+      const action = stateful(increment);
+      return action;
+    }`,
+    `import { statefulFlightAction as stateful } from "another-module";
+    function Provider() {
+      async function increment(previous, fields) { "use server"; return previous; }
+      const action = stateful(increment);
+      return action;
+    }`,
+  ]) {
+    const lowered = lowerFlightServerFile(
+      "provider.js",
+      source,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    );
+    expect(lowered?.contents).not.toContain("stateful(__forgeInlineFlightAction)");
+  }
 });
 
 test("sealed capture-free inline actions cannot register stateful aliases after rendering begins", async () => {

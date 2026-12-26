@@ -384,6 +384,9 @@ interface SyntaxNode {
   local?: SyntaxNode;
   exported?: SyntaxNode;
   source?: SyntaxNode | null;
+  imported?: SyntaxNode;
+  callee?: SyntaxNode;
+  arguments?: SyntaxNode[];
   kind?: string;
   exportKind?: string;
   async?: boolean;
@@ -615,6 +618,31 @@ function lowerInlineFlightAction(
         hoisted +
         contents.slice(actionName.end, path.node.start) +
         contents.slice(path.node.end, end);
+      const statefulImport = declarationBinding.referencePaths.flatMap((reference) => {
+        const call = reference.parentPath;
+        const declarator = call?.parentPath;
+        const variable = declarator?.parentPath;
+        const callee = call?.node.callee;
+        if (
+          call?.node.type !== "CallExpression" ||
+          call.node.arguments?.length !== 1 ||
+          call.node.arguments[0] !== reference.node ||
+          callee?.type !== "Identifier" ||
+          !callee.name ||
+          declarator?.node.type !== "VariableDeclarator" ||
+          declarator.node.init !== call.node ||
+          variable?.node.type !== "VariableDeclaration" ||
+          variable.node.kind !== "const" ||
+          variable.parentPath !== ownerBody
+        )
+          return [];
+        const binding = call.scope.getBinding(callee.name);
+        return binding?.path.node.type === "ImportSpecifier" &&
+          binding.path.node.imported?.name === "statefulFlightAction" &&
+          binding.path.parentPath?.node.source?.value === functionsId
+          ? [callee.name]
+          : [];
+      })[0];
       const first = (ownerBody.node.body as SyntaxNode[])[0]!.start;
       const withoutAction = contents.slice(0, start) + contents.slice(end);
       transformed =
@@ -622,7 +650,8 @@ function lowerInlineFlightAction(
         `var ${actionName.name} = ${hoisted};\n` +
         withoutAction.slice(first) +
         `\n${declaration}\nimport { registerFlightFileFunction as ${register} } from ${literal(functionsId)};\n` +
-        `${register}(${target}, ${hoisted});`;
+        `${register}(${target}, ${hoisted});` +
+        (statefulImport ? `\n${statefulImport}(${hoisted});` : "");
     },
   });
   if (transformed === undefined) return reject("no supported action declaration found");

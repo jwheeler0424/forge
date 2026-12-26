@@ -21,6 +21,48 @@ function nextSnapshot(socket: WebSocket): Promise<ReturnType<BrowserReload["snap
   });
 }
 
+test("escapes the nonce on both injected scripts without changing CSP", async () => {
+  const browserReload = new BrowserReload();
+  const policy = "script-src 'nonce-test' 'strict-dynamic'";
+  const response = browserReload.injectResponse(
+    new Response("<html><head></head><body>page</body></html>", {
+      headers: { "content-type": "text/html", "content-security-policy": policy },
+    }),
+    "version",
+    "/refresh.js",
+    undefined,
+    `a&"'<>`,
+  );
+  const html = await response.text();
+  expect(response.headers.get("content-security-policy")).toBe(policy);
+  expect(html.match(/nonce="a&amp;&quot;&#39;&lt;&gt;"/g)).toHaveLength(2);
+  expect(html).toContain('src="/refresh.js"');
+  expect(html).toContain("/_forge/browser-reload.js?v=version");
+});
+
+test("canceling a rewritten response cancels its original stream", async () => {
+  const canceled = Promise.withResolvers<unknown>();
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("<html><head></head><body>"));
+    },
+    cancel(reason) {
+      canceled.resolve(reason);
+    },
+  });
+  const response = new BrowserReload().injectResponse(
+    new Response(source, { headers: { "content-type": "text/html" } }),
+    "version",
+    "/refresh.js",
+    undefined,
+    "nonce",
+  );
+  await response.body!.cancel("test cancellation");
+  expect(await Promise.race([canceled.promise, Bun.sleep(1000).then(() => "timeout")])).not.toBe(
+    "timeout",
+  );
+});
+
 test("serves a reload client only when browser reload is enabled", async () => {
   const root = await mkdtemp(join(tmpdir(), "forge-browser-reload-"));
   try {

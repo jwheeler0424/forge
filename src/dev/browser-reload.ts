@@ -172,6 +172,7 @@ export class BrowserReload {
     version: string,
     refreshBootstrap?: string,
     flightRevision?: string,
+    nonce?: string,
   ): Response {
     if (
       !response.body ||
@@ -195,12 +196,23 @@ export class BrowserReload {
       headers.delete(header);
     }
     headers.set("cache-control", "no-store");
-    const script = this.script(version, flightRevision);
+    const nonceAttribute =
+      nonce === undefined
+        ? ""
+        : ` nonce="${nonce
+            .replaceAll("&", "&amp;")
+            .replaceAll('"', "&quot;")
+            .replaceAll("'", "&#39;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")}"`;
+    const script = this.script(version, flightRevision, nonceAttribute);
     return new HTMLRewriter()
       .on("head", {
         element(head) {
           if (refreshBootstrap)
-            head.prepend(`<script src="${refreshBootstrap}"></script>`, { html: true });
+            head.prepend(`<script${nonceAttribute} src="${refreshBootstrap}"></script>`, {
+              html: true,
+            });
         },
       })
       .on("body", {
@@ -217,9 +229,9 @@ export class BrowserReload {
       );
   }
 
-  private script(version: string, flightRevision?: string): string {
+  private script(version: string, flightRevision?: string, nonceAttribute = ""): string {
     const revision = flightRevision ? ` data-forge-flight-revision="${flightRevision}"` : "";
-    return `<script defer src="${browserReloadClientPath}?v=${encodeURIComponent(version)}"${revision}></script>`;
+    return `<script${nonceAttribute} defer src="${browserReloadClientPath}?v=${encodeURIComponent(version)}"${revision}></script>`;
   }
 
   serveClient(method: string): Response {

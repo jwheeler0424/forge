@@ -89,10 +89,13 @@ async function requestPage(
       throw controller.signal.reason;
     }
     const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-    const body =
-      response.status === 200 && !response.redirected && mime === "text/html"
-        ? await readBody(response, path, controller.signal)
-        : undefined;
+    let body: ArrayBuffer | undefined;
+    if (response.status === 200 && !response.redirected && mime === "text/html") {
+      body = await readBody(response, path, controller.signal);
+    } else {
+      void response.body?.cancel().catch(() => {});
+      controller.abort(new Error(`Cannot prerender Start path ${path}: response discarded`));
+    }
     return { response, body };
   })();
   try {
@@ -305,7 +308,6 @@ export async function prerenderStartPaths({
       const location = response.headers.get("location")?.trim();
       const target = location && internalPath(location, new URL(requestPath, "http://localhost"));
       const canonical = target?.replace(/\/$/, "") || "/";
-      void response.body?.cancel().catch(() => {});
       if (!target || /\.css$/i.test(target) || count >= maxRedirects || redirects.has(canonical))
         throw new Error(`Cannot prerender Start path ${path}: invalid or excessive redirect`);
       redirects.add(canonical);
@@ -321,7 +323,6 @@ export async function prerenderStartPaths({
             ? "expected text/html"
             : undefined;
     if (refusal) {
-      void response.body?.cancel().catch(() => {});
       throw new Error(`Cannot prerender Start path ${path}: ${refusal}`);
     }
 

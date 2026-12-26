@@ -107,6 +107,8 @@ tanstackStart: {
 
 Use root-relative seed paths without query strings, fragments, encoded segments, or traversal. With crawling disabled redirects fail; with it enabled unsafe, cyclic, or excessive redirects fail. Non-200 responses, non-HTML responses, output collisions, and pre-existing destination files also fail the build. Use a clean output directory for repeat builds. Prerendering does not remove prior output or roll back pages already written if a later request fails.
 
+The prerender response body size limit is enforced after the React handler yields a response. While `allReady` is pending, the renderer may buffer memory outside that byte limit until timeout, so the limit is not a strict renderer heap cap.
+
 An omitted or empty list does nothing. `forge dev` and `forge start` do not prerender; `forge start` still serves the built request handler. To serve the static files directly, deploy `dist/public` to a host that resolves directory URLs to `index.html`. If you delegate to a framework build script, use that framework's prerender configuration instead.
 
 ## TanStack Start Route Stylesheets
@@ -214,7 +216,9 @@ tanstackStart: {
 },
 ```
 
-Omitting `streaming` selects the conservative default; `"upstream"` is the only accepted explicit value. In upstream mode, non-bot requests can receive an early shell even for action-capable providers, mapped forms, or restored form state. Requests recognized as bots by the installed `isbot` wait for React's `allReady`. React uses `progressiveChunkSize: Infinity`, but a suspended form may arrive in hidden HTML and remain invisible without JavaScript. Use the conservative default when progressive form visibility is important, while testing the actual page because it is not guaranteed there either.
+The accepted explicit values are `"buffered"` and `"upstream"`; when the merged configuration omits `streaming`, it defaults to `"buffered"`, the conservative behavior described above. Configuration layers merge recursively, so omitting the option in a higher-precedence layer preserves a lower layer's `"upstream"` setting. Set `streaming: "buffered"` in the higher-precedence layer to reset it.
+
+In upstream mode, non-bot requests can receive an early shell even for action-capable providers, mapped forms, or restored form state. Requests recognized as bots by the installed `isbot` and Forge-managed prerender requests wait for React's `allReady`. React uses `progressiveChunkSize: Infinity`, but a suspended form may arrive in hidden HTML and remain invisible without JavaScript. Use buffered mode when progressive form visibility is important, while testing the actual page because it is not guaranteed there either.
 
 React's streamed boundary reveal uses inline scripts. Configure the router's `ssr.nonce` and a matching Content Security Policy when required, and allow the scripts and client assets needed for reveal and hydration. A blocked or disabled script can leave content hidden or the page unhydrated. Once the shell and status have been committed, a later rendering error cannot change that HTTP status; React can emit an error/recovery instruction in the stream instead. Treat a successful status alone as insufficient evidence that every boundary rendered successfully.
 

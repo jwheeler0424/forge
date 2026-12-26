@@ -2647,6 +2647,7 @@ export async function buildTanStackStart({
           projected,
           `export { ${importedName} } from ${JSON.stringify(browserEntry)};`,
         );
+        const actionModule = await realpath(path);
         const serverSeen = new Set<string>();
         let serverBytes = 0;
         const followServer = async (
@@ -2662,6 +2663,8 @@ export async function buildTanStackStart({
           );
           const { resolved } = resolvedDependency;
           packageRoot = resolvedDependency.packageRoot;
+          if (resolved === actionModule)
+            throw new Error(`Middleware graph re-enters action module ${file}`);
           if (serverSeen.has(resolved)) return;
           if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
           serverSeen.add(resolved);
@@ -3181,7 +3184,9 @@ export async function buildTanStackStart({
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
         ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
-        ${flightIsbot ? 'import { AsyncLocalStorage } from "node:async_hooks"; const prerenderScope = new AsyncLocalStorage();' : ""}
+        ${flightIsbot || flightDevGeneration ? 'import { AsyncLocalStorage } from "node:async_hooks";' : ""}
+        ${flightIsbot ? "const prerenderScope = new AsyncLocalStorage();" : ""}
+        ${flightDevGeneration ? "const devResponseScope = new AsyncLocalStorage(); export const withFlightDevResponse = (inject, run) => devResponseScope.run(inject, run);" : ""}
         const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
@@ -3215,13 +3220,14 @@ export async function buildTanStackStart({
             if (!vary.includes("*") && !vary.includes("user-agent")) responseHeaders.append("vary", "User-Agent");`
                 : ""
             }
-            return createSsrStreamResponse(router, new Response(${
+            const response = new Response(${
               flightIsbot
                 ? "responseStream"
                 : `transformReadableStreamWithRouter(router, stream, {
               signal: request.signal, rendererSafePoint: "script-close",
             })`
-            }, { status: getSsrStatus(router), headers: responseHeaders }));
+            }, { status: getSsrStatus(router), headers: responseHeaders });
+            return createSsrStreamResponse(router, ${flightDevGeneration ? 'request.method === "HEAD" ? response : (devResponseScope.getStore()?.(response, router.options.ssr?.nonce) ?? response)' : "response"});
           } catch (error) {
             router.serverSsr?.cleanup();
             throw error;
