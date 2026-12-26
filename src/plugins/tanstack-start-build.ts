@@ -3418,9 +3418,8 @@ export async function buildTanStackStart({
         import { renderToReadableStream } from "react-dom/server";
         ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
         import { AsyncLocalStorage } from "node:async_hooks";
-        const renderedResponseScope = new AsyncLocalStorage();
         ${flightIsbot ? "const prerenderScope = new AsyncLocalStorage();" : ""}
-        ${flightDevGeneration ? "const devResponseScope = new AsyncLocalStorage(); export const withFlightDevResponse = (inject, run, finalize) => devResponseScope.run({ inject, finalize }, run);" : ""}
+        ${flightDevGeneration ? "const devResponseScope = new AsyncLocalStorage(); export const withFlightDevResponse = (inject, run) => devResponseScope.run({ inject }, run);" : ""}
         const formPaths = new Map(${nativeForms ?? "[]"});
         const handler = { fetch: createStartHandler(async (ctx) => {
           const { request, router, responseHeaders } = ctx;
@@ -3462,17 +3461,7 @@ export async function buildTanStackStart({
             })`
             }, { status: getSsrStatus(router), headers: responseHeaders });
             ${flightDevGeneration ? 'const prepared = request.method === "HEAD" ? response : (devResponseScope.getStore()?.inject(response, router.options.ssr?.nonce) ?? response);' : "const prepared = response;"}
-            const rendered = renderedResponseScope.getStore();
-            if (rendered) { rendered.body = prepared.body; rendered.injected = prepared !== response; }
-            const result = createSsrStreamResponse(router, prepared);
-            if (request.method === "HEAD" && rendered) {
-              const dispose = result.dispose;
-              result.dispose = (reason) => {
-                if (reason === "HEAD body stripped") rendered.head = true;
-                return dispose(reason);
-              };
-            }
-            return result;
+            return createSsrStreamResponse(router, prepared);
           } catch (error) {
             router.serverSsr?.cleanup();
             throw error;
@@ -3508,10 +3497,8 @@ export async function buildTanStackStart({
           if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
           return ${
             rsc
-              ? `renderedResponseScope.run({}, async () => {
-            const rendered = renderedResponseScope.getStore();
+              ? `(async () => {
             let response = await withFlightRequest(() => handler.fetch(request, ...options));
-            if ((response.body && response.body === rendered.body) || (request.method === "HEAD" && rendered.head)) {
               ${
                 flightIsbot
                   ? `const headers = new Headers(response.headers);
@@ -3522,10 +3509,8 @@ export async function buildTanStackStart({
               }`
                   : ""
               }
-              ${flightDevGeneration ? "if (rendered.injected) response = devResponseScope.getStore()?.finalize(response) ?? response;" : ""}
-            }
             return response;
-          })`
+          })()`
               : "handler.fetch(request, ...options)"
           };
         }

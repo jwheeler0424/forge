@@ -1632,10 +1632,19 @@ test.each(["production", "dev"] as const)(
           }
           export const handlers = {
             GET: async ({ request, next }) => {
-              const result = await next();
               const params = new URL(request.url).searchParams;
+              if (params.has("asset-not-modified")) return new Response(null, {
+                status: 304, headers: { "vary": "Accept-Language", "cache-control": "public, max-age=600", "etag": '"asset"', "x-forge-injected": "true" },
+              });
+              if (params.has("not-modified")) return new Response(null, {
+                status: 304, headers: { "content-type": "text/html", "vary": "Accept-Language", "cache-control": "public, max-age=600", "etag": '"stale"', "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT" },
+              });
+              const result = await next();
               if (params.has("replace")) return new Response("replacement", {
                 status: 202, headers: { "content-type": "text/html", "vary": "Accept-Language", "cache-control": "public, max-age=600", "etag": '"replacement"' },
+              });
+              if (params.has("replace-asset")) return new Response("replacement", {
+                status: 202, headers: { "content-type": "application/javascript", "vary": "Accept-Language", "cache-control": "public, max-age=600", "etag": '"replacement"' },
               });
               result.response.headers.set("vary", params.get("vary") || "Accept-Language");
               result.response.headers.set("cache-control", "public, max-age=600");
@@ -1643,6 +1652,12 @@ test.each(["production", "dev"] as const)(
               result.response.headers.set("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
               result.response.headers.set("content-digest", "sha-256=:stale:");
               if (params.has("rewrap")) return new Response(result.response.body, { status: 203, headers: result.response.headers });
+              if (params.has("transform")) {
+                const transformed = new Response(result.response.body.pipeThrough(new TransformStream()), { status: 203, headers: result.response.headers });
+                if (params.has("change-type")) transformed.headers.set("content-type", "application/octet-stream");
+                if (params.has("immutable")) Object.defineProperty(transformed, "headers", { value: new ImmutableHeaders(transformed.headers) });
+                return transformed;
+              }
               if (params.has("immutable")) Object.defineProperty(result.response, "headers", { value: new ImmutableHeaders(result.response.headers) });
               return result;
             },
@@ -1700,6 +1715,55 @@ test.each(["production", "dev"] as const)(
           );
           expect(rewrapped.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
           await rewrapped.arrayBuffer();
+          const transformed = await fetch(new URL("/plain?transform", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(transformed.status).toBe(203);
+          expect(transformed.headers.get("vary")?.toLowerCase()).toBe(
+            "accept-language, user-agent",
+          );
+          expect(transformed.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(transformed.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
+          expect((await transformed.text()).includes("/_forge/browser-reload.js")).toBe(
+            mode === "dev",
+          );
+          const changedType = await fetch(new URL("/plain?transform&change-type", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(changedType.status).toBe(203);
+          expect(changedType.headers.get("content-type")).toBe("application/octet-stream");
+          expect(changedType.headers.get("vary")?.toLowerCase()).toBe(
+            "accept-language, user-agent",
+          );
+          expect(changedType.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(changedType.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
+          expect(changedType.headers.get("last-modified")).toBe(
+            mode === "dev" ? null : "Wed, 21 Oct 2015 07:28:00 GMT",
+          );
+          expect(changedType.headers.get("content-digest")).toBe(
+            mode === "dev" ? null : "sha-256=:stale:",
+          );
+          expect((await changedType.text()).includes("/_forge/browser-reload.js")).toBe(
+            mode === "dev",
+          );
+          const immutableTransform = await fetch(
+            new URL("/plain?transform&immutable", server.url),
+            {
+              headers: { "user-agent": userAgent },
+            },
+          );
+          expect(immutableTransform.status).toBe(203);
+          expect(immutableTransform.headers.get("vary")?.toLowerCase()).toBe(
+            "accept-language, user-agent",
+          );
+          expect(immutableTransform.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          await immutableTransform.arrayBuffer();
           const immutable = await fetch(new URL("/plain?immutable", server.url), {
             headers: { "user-agent": userAgent },
           });
@@ -1711,7 +1775,7 @@ test.each(["production", "dev"] as const)(
           await immutable.arrayBuffer();
           for (const vary of ["*", "Accept-Encoding, uSeR-aGeNt"]) {
             const preserved = await fetch(
-              new URL(`/plain?vary=${encodeURIComponent(vary)}`, server.url),
+              new URL(`/plain?transform&vary=${encodeURIComponent(vary)}`, server.url),
               { headers: { "user-agent": userAgent } },
             );
             expect(preserved.headers.get("vary")).toBe(vary);
@@ -1721,36 +1785,82 @@ test.each(["production", "dev"] as const)(
             headers: { "user-agent": userAgent },
           });
           expect(replacement.status).toBe(202);
-          expect(replacement.headers.get("vary")).toBe("Accept-Language");
-          expect(replacement.headers.get("cache-control")).toBe("public, max-age=600");
-          expect(replacement.headers.get("etag")).toBe('"replacement"');
+          expect(replacement.headers.get("vary")).toBe("Accept-Language, User-Agent");
+          expect(replacement.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(replacement.headers.get("etag")).toBe(mode === "dev" ? null : '"replacement"');
           expect(await replacement.text()).toBe("replacement");
+          const replacedAsset = await fetch(new URL("/plain?replace-asset", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(replacedAsset.status).toBe(202);
+          expect(replacedAsset.headers.get("content-type")).toBe("application/javascript");
+          expect(replacedAsset.headers.get("vary")).toBe("Accept-Language, User-Agent");
+          expect(replacedAsset.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(replacedAsset.headers.get("etag")).toBe(mode === "dev" ? null : '"replacement"');
+          expect(await replacedAsset.text()).toBe("replacement");
           const head = await fetch(new URL("/plain", server.url), {
             method: "HEAD",
             headers: { "user-agent": userAgent },
           });
           expect(head.headers.get("vary")?.toLowerCase()).toBe("accept-language, user-agent");
-          expect(head.headers.get("cache-control")).toBe("public, max-age=600");
+          expect(head.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(head.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
           expect(await head.text()).toBe("");
           const replacedHead = await fetch(new URL("/plain?replace", server.url), {
             method: "HEAD",
             headers: { "user-agent": userAgent },
           });
           expect(replacedHead.status).toBe(202);
-          expect(replacedHead.headers.get("vary")).toBe("Accept-Language");
-          expect(replacedHead.headers.get("cache-control")).toBe("public, max-age=600");
+          expect(replacedHead.headers.get("vary")).toBe("Accept-Language, User-Agent");
+          expect(replacedHead.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(replacedHead.headers.get("etag")).toBe(mode === "dev" ? null : '"replacement"');
+          const notModified = await fetch(new URL("/plain?not-modified", server.url), {
+            headers: { "user-agent": userAgent },
+          });
+          expect(notModified.status).toBe(304);
+          expect(notModified.headers.get("vary")).toBe("Accept-Language, User-Agent");
+          expect(notModified.headers.get("cache-control")).toBe(
+            mode === "dev" ? "no-store" : "public, max-age=600",
+          );
+          expect(notModified.headers.get("etag")).toBe(mode === "dev" ? null : '"stale"');
+          expect(notModified.headers.get("last-modified")).toBe(
+            mode === "dev" ? null : "Wed, 21 Oct 2015 07:28:00 GMT",
+          );
+          expect(await notModified.text()).toBe("");
+          const assetNotModified = await fetch(new URL("/plain?asset-not-modified", server.url), {
+            headers: { "user-agent": userAgent, accept: "application/javascript" },
+          });
+          expect(assetNotModified.status).toBe(304);
+          expect(assetNotModified.headers.get("content-type")).toBeNull();
+          expect(assetNotModified.headers.get("vary")).toBe("Accept-Language, User-Agent");
+          expect(assetNotModified.headers.get("cache-control")).toBe("public, max-age=600");
+          expect(assetNotModified.headers.get("etag")).toBe('"asset"');
+          expect(await assetNotModified.text()).toBe("");
         }
         const concurrent = await Promise.all(
-          ["/plain", "/plain?replace", "/plain?rewrap"].map((path) =>
+          ["/plain", "/plain?replace", "/plain?rewrap", "/plain?asset-not-modified"].map((path) =>
             fetch(new URL(path, server.url)),
           ),
         );
         expect(concurrent.map((response) => response.headers.get("vary"))).toEqual([
           "Accept-Language, User-Agent",
-          "Accept-Language",
+          "Accept-Language, User-Agent",
+          "Accept-Language, User-Agent",
           "Accept-Language, User-Agent",
         ]);
-        expect(concurrent[1]!.headers.get("cache-control")).toBe("public, max-age=600");
+        expect(concurrent[1]!.headers.get("cache-control")).toBe(
+          mode === "dev" ? "no-store" : "public, max-age=600",
+        );
+        expect(concurrent[3]!.headers.get("cache-control")).toBe("public, max-age=600");
+        expect(concurrent[3]!.headers.get("etag")).toBe('"asset"');
         await Promise.all(concurrent.map((response) => response.arrayBuffer()));
       } finally {
         await server.stop();

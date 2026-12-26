@@ -97,6 +97,14 @@ test.each([
   ["factory", "const factory = () => statefulFlightAction; return factory()(submit);"],
   ["wrapper", "const wrap = action => statefulFlightAction(action); return wrap(submit);"],
   ["escaped helper", "consume(statefulFlightAction); return consume(submit);"],
+  [
+    "class getter",
+    "class Box { get optIn() { return statefulFlightAction; } } const box = new Box(); return box.optIn(submit);",
+  ],
+  [
+    "side-effectful getter",
+    "let optIn = action => action; const box = { get setup() { optIn = statefulFlightAction; } }; box.setup; return optIn(submit);",
+  ],
 ])(
   "production build rejects unproven inline action %s before execution",
   async (_shape, statement) => {
@@ -112,12 +120,13 @@ test.each([
         join(root, "src/flight-provider.tsx"),
         `import { renderServerComponent } from "@tanstack/react-start/rsc";
       import { statefulFlightAction } from "forge-start:flight-functions";
+      import { Counter } from "../counter";
       throw new Error("provider executed during build");
       function Provider() {
         async function submit(previous) { "use server"; return previous + 1; }
         ${statement}
       }
-      export const renderFlight = () => renderServerComponent(<Provider />);`,
+      export const renderFlight = () => renderServerComponent(<><Counter initial={1} /><Provider /></>);`,
       );
       await expect(
         buildTanStackStart({ root, outdir: "dist", flight: config.tanstackStart.flight }),

@@ -81,6 +81,45 @@ test("finalizes injected responses with immutable headers without changing the s
   expect(await result.text()).toBe("injected");
 });
 
+test("protects final HTML responses without changing other assets", async () => {
+  const browserReload = new BrowserReload();
+  for (const [status, type] of [
+    [200, "text/html; charset=utf-8"],
+    [304, "text/html"],
+  ] as const) {
+    const response = new Response(null, {
+      status,
+      headers: {
+        ...(type ? { "content-type": type } : {}),
+        "cache-control": "public, max-age=600",
+        etag: '"stale"',
+        "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+      },
+    });
+    const result = browserReload.finalizeHtmlResponse(response);
+    expect(result.status).toBe(status);
+    expect(result.body).toBeNull();
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(result.headers.has("etag")).toBe(false);
+    expect(result.headers.has("last-modified")).toBe(false);
+  }
+  for (const status of [200, 304]) {
+    const asset = new Response(null, {
+      status,
+      headers: { "content-type": "text/javascript", "cache-control": "public", etag: '"asset"' },
+    });
+    expect(browserReload.finalizeHtmlResponse(asset)).toBe(asset);
+  }
+  const untypedAsset = new Response(null, {
+    status: 304,
+    headers: { "cache-control": "public, max-age=600", etag: '"asset"' },
+  });
+  const result = browserReload.finalizeHtmlResponse(untypedAsset);
+  expect(result).toBe(untypedAsset);
+  expect(result.headers.get("cache-control")).toBe("public, max-age=600");
+  expect(result.headers.get("etag")).toBe('"asset"');
+});
+
 test("canceling a rewritten response cancels its original stream", async () => {
   const canceled = Promise.withResolvers<unknown>();
   const source = new ReadableStream({
@@ -99,7 +138,10 @@ test("canceling a rewritten response cancels its original stream", async () => {
     undefined,
     "nonce",
   );
-  await browserReload.finalizeInjectedResponse(response).body!.cancel("test cancellation");
+  const transformed = new Response(response.body!.pipeThrough(new TransformStream()), {
+    headers: response.headers,
+  });
+  await browserReload.finalizeHtmlResponse(transformed).body!.cancel("test cancellation");
   expect(await Promise.race([canceled.promise, Bun.sleep(1000).then(() => "timeout")])).not.toBe(
     "timeout",
   );

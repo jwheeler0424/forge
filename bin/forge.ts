@@ -277,7 +277,6 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   | ((
                       inject: (response: Response, nonce?: string) => Response,
                       run: () => ReturnType<typeof fetch>,
-                      finalize: (response: Response) => Response,
                     ) => ReturnType<typeof fetch>)
                   | undefined,
                 withFlightRevision: withFlightRevision as
@@ -511,7 +510,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 const { version } = browserReload.snapshot();
                 const generation = current;
                 if (generation.withFlightDevResponse) {
-                  return generation.withFlightDevResponse(
+                  let injected = false;
+                  const response = await generation.withFlightDevResponse(
                     (response, nonce) =>
                       browserReload.injectResponse(
                         response,
@@ -519,20 +519,27 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                         generation.refreshBootstrap,
                         generation.revisionUrl,
                         nonce,
+                        () => {
+                          injected = true;
+                        },
                       ),
                     () => generation.fetch(request),
-                    (response) => browserReload.finalizeInjectedResponse(response),
                   );
+                  return injected
+                    ? browserReload.finalizeInjectedResponse(response)
+                    : browserReload.finalizeHtmlResponse(response);
                 }
                 const response = await generation.fetch(request);
-                return request.method === "HEAD"
-                  ? response
-                  : browserReload.injectResponse(
-                      response,
-                      version,
-                      generation.refreshBootstrap,
-                      generation.revisionUrl,
-                    );
+                const prepared =
+                  request.method === "HEAD"
+                    ? response
+                    : browserReload.injectResponse(
+                        response,
+                        version,
+                        generation.refreshBootstrap,
+                        generation.revisionUrl,
+                      );
+                return browserReload.finalizeHtmlResponse(prepared);
               },
               onChange(paths) {
                 return enqueue(() => rebuild(paths.map((path) => `src/${path}`)));

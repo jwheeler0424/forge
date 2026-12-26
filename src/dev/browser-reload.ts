@@ -173,6 +173,7 @@ export class BrowserReload {
     refreshBootstrap?: string,
     flightRevision?: string,
     nonce?: string,
+    onInjected?: () => void,
   ): Response {
     if (
       !response.body ||
@@ -195,7 +196,7 @@ export class BrowserReload {
             .replaceAll("<", "&lt;")
             .replaceAll(">", "&gt;")}"`;
     const script = this.script(version, flightRevision, nonceAttribute);
-    return new HTMLRewriter()
+    const injected = new HTMLRewriter()
       .on("head", {
         element(head) {
           if (refreshBootstrap)
@@ -210,6 +211,14 @@ export class BrowserReload {
         },
       })
       .transform(prepared);
+    onInjected?.();
+    return injected;
+  }
+
+  finalizeHtmlResponse(response: Response): Response {
+    const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (type !== "text/html") return response;
+    return this.finalizeInjectedResponse(response);
   }
 
   finalizeInjectedResponse(response: Response): Response {

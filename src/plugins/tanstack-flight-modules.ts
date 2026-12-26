@@ -845,7 +845,9 @@ function lowerInlineFlightAction(
                     property.value.left?.name === callee!.name),
             );
             const name = selected && propertyName(selected);
-            const property = name && objectProperty(binding.path, binding.path.node.init, name);
+            const property = name
+              ? objectProperty(binding.path, binding.path.node.init, name)
+              : undefined;
             return property?.value.type === "ObjectMethod" && property.value.kind === "get";
           }
           return getterCallee(binding.path, binding.path.node.init, seen);
@@ -853,7 +855,7 @@ function lowerInlineFlightAction(
         if (!callee || !["MemberExpression", "OptionalMemberExpression"].includes(callee.type))
           return false;
         const name = propertyName(callee);
-        const property = name && objectProperty(path, callee.object, name);
+        const property = name ? objectProperty(path, callee.object, name) : undefined;
         return property?.value.type === "ObjectMethod" && property.value.kind === "get";
       };
       const assignedHelpers: {
@@ -1084,7 +1086,9 @@ function lowerInlineFlightAction(
             return unprovenHelperCallee(path, object, seen);
           const name = propertyName(callee);
           const property = name && objectProperty(path, object, name);
-          return !!property && unprovenHelperCallee(property.path, property.value, seen);
+          return property
+            ? unprovenHelperCallee(property.path, property.value, seen)
+            : unprovenHelperCallee(path, object, seen);
         }
         if (callee?.type !== "Identifier" || !callee.name) {
           if (!callee) return false;
@@ -1113,7 +1117,11 @@ function lowerInlineFlightAction(
         const binding = path.scope.getBinding(callee.name);
         if (!binding || seen.has(binding.path)) return false;
         seen.add(binding.path);
-        let found = false;
+        let found = binding.constantViolations.some(
+          (violation) =>
+            violation.node.type === "AssignmentExpression" &&
+            unprovenHelperCallee(violation, violation.node.right, new Set(seen)),
+        );
         binding.path.traverse({
           ReferencedIdentifier(reference) {
             if (
@@ -1177,7 +1185,8 @@ function lowerInlineFlightAction(
             );
           };
           for (const name of patternNames(declarator.node.id)) {
-            const alias = declarator.scope.getBinding(name);
+            const alias: ReturnType<ScopePath["scope"]["getBinding"]> =
+              declarator.scope.getBinding(name);
             if (!alias || alias.path !== declarator) continue;
             if (directEvals.some((call) => call.scope.getBinding(name) === alias))
               reject("inline action alias is exposed to direct eval");

@@ -8,6 +8,26 @@ import { pathToFileURL } from "node:url";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
+function compilerPath(targetDir: string | null | undefined = process.env.CARGO_TARGET_DIR) {
+  return join(
+    targetDir ?? join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    "debug",
+    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+  );
+}
+
+const rustCompiler = compilerPath();
+
+test("compiler selection does not bypass CARGO_TARGET_DIR", async () => {
+  const source = await Bun.file(import.meta.path).text();
+  expect(source).not.toContain(["../../crates/forge-start-compiler/target", "debug"].join("/"));
+  const executable = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
+  expect(compilerPath("custom-target")).toBe(join("custom-target", "debug", executable));
+  expect(compilerPath(null)).toBe(
+    join(import.meta.dir, "../../crates/forge-start-compiler/target", "debug", executable),
+  );
+});
+
 async function expectPrivateClientAsset(
   assetUrl: URL,
   expectedContents: string,
@@ -118,12 +138,6 @@ test.each([
   "preserves the initial %s diagnostic when projected retries fail",
   async (_kind, importPath, initialExit, failure) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-shared-diagnostic-"));
-    const rustCompiler = join(
-      process.env.CARGO_TARGET_DIR ??
-        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-      "debug",
-      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-    );
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeDiagnosticExecuted");
     const reads: string[] = [];
     const guard =
@@ -262,12 +276,6 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
       export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: Page });
       function Page() { const values = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second()].join("|"))}>Run</button><output>{result}</output></>; }`,
     );
-    const rustCompiler = join(
-      process.env.CARGO_TARGET_DIR ??
-        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-      "debug",
-      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-    );
     const result = await buildTanStackStart({
       root,
       outdir: "dist",
@@ -341,12 +349,6 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
 
 test("dev rebuilds shared imported middleware when the server leaf changes", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-dev-"));
-  const rustCompiler = join(
-    process.env.CARGO_TARGET_DIR ??
-      join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-    "debug",
-    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-  );
   const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const guard = (value: string) =>
     `import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: ${JSON.stringify(value)} } }));`;
@@ -580,12 +582,6 @@ test.each([
         return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedCalled].join("|"))}>Run</button><output>{result}</output></>;
       }`,
       );
-      const rustCompiler = join(
-        process.env.CARGO_TARGET_DIR ??
-          join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-        "debug",
-        `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-      );
       await expect(
         buildTanStackStart({
           root,
@@ -670,12 +666,6 @@ test.each(["direct", "transitive", "dynamic"])(
          return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedIdentity].join("|"))}>Run</button><output>{result}</output></>;
        }`,
       );
-      const rustCompiler = join(
-        process.env.CARGO_TARGET_DIR ??
-          join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-        "debug",
-        `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-      );
       await expect(
         buildTanStackStart({
           root,
@@ -754,12 +744,6 @@ test("fails closed for shared dynamic middleware with target-specific imported s
       join(root, "src/actions.ts"),
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => "private-first"); export const second = createServerFn().middleware([group]).handler(() => "private-second");',
     );
-    const rustCompiler = join(
-      process.env.CARGO_TARGET_DIR ??
-        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-      "debug",
-      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-    );
     await expect(
       buildTanStackStart({
         root,
@@ -813,11 +797,6 @@ test("rejects side effects in a browser-mapped shared selector without executing
     await Bun.write(
       join(root, "src/actions.ts"),
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { value: "public-client" } })).server(({ context, next }) => next({ context: { value: context.value + ":private-middleware" } })); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-second");',
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     await expect(
       buildTanStackStart({
@@ -885,11 +864,6 @@ test("runs shared nested middleware in each Rust-compiled action's order during 
         return <><p>{first}</p><p>{second}</p></>;
       }
     `,
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     const result = await buildTanStackStart({
       root,
@@ -970,11 +944,6 @@ test("rejects getter-based mixed middleware predicates before executing applicat
       export const first = action().middleware(choice ? [client, server] : [server]).handler(() => { globalThis.__forgeUnstableExecuted; return "private-first"; });
     `,
     );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
     await expect(
       buildTanStackStart({
         root,
@@ -1026,11 +995,6 @@ test("rejects shared provider dynamic module loads during build before executing
       join(root, "src/routes/index.tsx"),
       `import { createFileRoute } from "@tanstack/react-router";
        export const Route = createFileRoute("/")({ component: () => null });`,
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     for (const expression of [
       `(await import("./actions")).first === first`,
@@ -1127,11 +1091,6 @@ test("rejects unproven shared dynamic actions with a direct server-only leaf", a
        export const first = createServerFn().middleware([group]).handler(() => secret("first"));
        export const second = createServerFn().middleware([group]).handler(() => secret("second"));`,
     );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
     const build = buildTanStackStart({
       root,
       outdir: "dist",
@@ -1221,11 +1180,6 @@ test("compares upstream and Forge shared selector initialization", async () => {
     expect(provider).toContain("private-upstream");
     expect(provider).toContain("first_createServerFn_handler");
     expect(provider).toContain("second_createServerFn_handler");
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
     const lowered = await lowerRustStartFunctions(rustCompiler, "src/actions.ts", source);
     expect(lowered.providers).toHaveLength(2);
     expect(lowered.providers[0]!.code).toContain("second_createServerFn_handler");
@@ -1338,11 +1292,6 @@ test("preserves shared middleware observations in SSR and browser RPC", async ()
          useEffect(() => { document.body.dataset.ready = "true"; }, []);
          return <><p id="ssr">{value}</p><button id="run" onClick={async () => setResult(await second())}>Run</button><output>{result}</output></>;
        }`,
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     const result = await buildTanStackStart({
       root,
@@ -1477,11 +1426,6 @@ test("matches pinned upstream constructor literals in Forge SSR and browser RPC"
          return <><p id="ssr">{values.join(",")}</p><button id="run" onClick={async () => setResult([await first(), await second()].join(","))}>Run</button><output>{result}</output></>;
        }`,
     );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
     const result = await buildTanStackStart({
       root,
       outdir: "dist",
@@ -1582,11 +1526,6 @@ test("matches upstream shared-provider identity through a global loader", async 
     const provider = await compiler.compile({ code: source, id: `${id}?tss-serverfn-split` });
     expect(ssr).not.toBeNull();
     expect(provider).not.toBeNull();
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-    );
     const lowered = await lowerRustStartFunctions(rustCompiler, "src/actions.ts", source);
     expect(lowered.providers).toHaveLength(2);
     expect(events).toEqual([]);
@@ -1732,10 +1671,6 @@ test("fails closed for a server-only imported selector shared by actions", async
       join(root, "src/routes/index.tsx"),
       'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });',
     );
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-    );
     await expect(
       buildTanStackStart({
         root,
@@ -1839,11 +1774,6 @@ test.each([false, true])(
         return <><p id="ssr">{data.first}|{data.second}</p><button id="run" onClick={async () => { const one = await first(); globalThis.__forgeSharedValue = false; const two = await second(); setResult(one + "|" + two); }}>Run</button><output>{result}</output></>;
       }
     `,
-      );
-      const suffix = process.platform === "win32" ? ".exe" : "";
-      const rustCompiler = join(
-        import.meta.dir,
-        `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
       );
       if (cyclic) {
         const compiler = Bun.spawn([rustCompiler, "lower-many-v1", "ts", "src/actions.ts"], {
@@ -1970,11 +1900,6 @@ for (const shared of [false, true]) {
         }
       `,
       );
-      const suffix = process.platform === "win32" ? ".exe" : "";
-      const rustCompiler = join(
-        import.meta.dir,
-        `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-      );
       const result = await buildTanStackStart({
         root,
         outdir: "dist",
@@ -2047,11 +1972,6 @@ test("defers shared throwing middleware selectors until provider initialization"
       source
         .replace('import { marker } from "./sentinel.server";', "")
         .replace('marker() ? "private-first" : "private-other"', '"private-first"'),
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     await lowerRustStartFunctions(
       rustCompiler,
@@ -2163,11 +2083,6 @@ test("preserves logical predicate short-circuiting across SSR and browser caller
         return <><p>{data.first}</p><p>{data.second}</p><button id="run-first" onClick={async () => setResult(await first())}>First</button><button id="run" onClick={async () => setResult(await second())}>Second</button><output>{result}</output></>;
       }
     `,
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     const actionsPath = join(root, "src/actions.ts");
     const unstableActions = await Bun.file(actionsPath).text();

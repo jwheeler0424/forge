@@ -1771,6 +1771,48 @@ test("inline actions preserve unrelated getter calls with module actions", () =>
 });
 
 test.each([
+  [
+    "class getter",
+    "class Box { get optIn() { return stateful; } } const box = new Box(); return box.optIn(increment);",
+  ],
+  [
+    "side-effectful getter",
+    "let optIn = action => action; const box = { get setup() { optIn = stateful; } }; box.setup; return optIn(increment);",
+  ],
+])("inline actions reject unproven %s before sealing", (_shape, statement) => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      function Provider() {
+        async function increment(previous) { "use server"; return previous; }
+        ${statement}
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).toThrow(/inline action.*(helper|direct|safe)/i);
+});
+
+test("inline actions preserve unrelated class getter calls with module actions and ordinary getters", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "provider.js",
+      `import { statefulFlightAction as stateful } from "forge-start:flight-functions";
+      import { other } from "./actions";
+      function Provider() {
+        class Box { get optIn() { return stateful; } get label() { throw new Error("executed at build"); } }
+        const box = new Box();
+        async function increment(previous) { "use server"; return previous; }
+        return { ordinary: increment, other: box.optIn(other), label: box.label };
+      }`,
+      loadFlightParser(root),
+      () => "0123456789abcdef01234567",
+    ),
+  ).not.toThrow();
+});
+
+test.each([
   "return flight.statefulFlightAction(increment);",
   "const optIn = flight.statefulFlightAction; return optIn(increment);",
   "const { statefulFlightAction: optIn } = flight; return optIn(increment);",
