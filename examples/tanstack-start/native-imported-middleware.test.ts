@@ -583,8 +583,10 @@ test("dev watches only the current imported middleware graph and recovers after 
   const namedHelper = join(member, "named.ts");
   const dynamicHelper = join(member, "dynamic.ts");
   const rustCompiler = join(
-    import.meta.dir,
-    `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    process.env.CARGO_TARGET_DIR ??
+      join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    "debug",
+    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
   );
   const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const middleware = (value: string) => `

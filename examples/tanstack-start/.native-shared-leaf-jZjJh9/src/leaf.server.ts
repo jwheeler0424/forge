@@ -1,0 +1,1 @@
+export function secret(value: string) { return "private-leaf:" + value; }

@@ -1265,20 +1265,62 @@ fn has_unproven_create_require_pattern<'a>(
     true
 }
 
+fn is_global_object(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    match expression.get_inner_expression() {
+        Expression::Identifier(reference) => {
+            matches!(reference.name.as_str(), "global" | "globalThis")
+                && resolved_symbol(scoping, reference).is_none()
+        }
+        Expression::StaticMemberExpression(member) => {
+            matches!(member.property.name.as_str(), "global" | "globalThis")
+                && is_global_object(&member.object, scoping)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name)
+                if name.value == "global" || name.value == "globalThis")
+                && is_global_object(&member.object, scoping)
+        }
+        _ => false,
+    }
+}
+
+fn is_process_module_builtin(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    let Expression::CallExpression(call) = expression.get_inner_expression() else {
+        return false;
+    };
+    is_process_module_loader_context(expression, scoping)
+        && !matches!(call.arguments.first().and_then(|argument| argument.as_expression()).map(Expression::get_inner_expression),
+            Some(Expression::StringLiteral(name)) if name.value != "module" && name.value != "node:module")
+}
+
+fn is_process_module_namespace(expression: &Expression<'_>, scoping: &Scoping) -> bool {
+    match expression.get_inner_expression() {
+        Expression::StaticMemberExpression(member) if member.property.name == "Module" => {
+            is_process_module_namespace(&member.object, scoping)
+        }
+        Expression::ComputedMemberExpression(member) if matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "Module") => {
+            is_process_module_namespace(&member.object, scoping)
+        }
+        _ => is_process_module_builtin(expression, scoping),
+    }
+}
+
 fn is_process_module_loader_context(expression: &Expression<'_>, scoping: &Scoping) -> bool {
     match expression.get_inner_expression() {
         Expression::Identifier(reference) => {
             reference.name == "process" && resolved_symbol(scoping, reference).is_none()
         }
         Expression::StaticMemberExpression(member) => {
-            member.property.name == "process"
-                && matches!(member.object.get_inner_expression(), Expression::Identifier(reference)
-                    if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+            (member.property.name == "process"
+                && is_global_object(&member.object, scoping))
+                || (member.property.name == "Module"
+                    && is_process_module_namespace(&member.object, scoping))
         }
         Expression::ComputedMemberExpression(member) => {
-            matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "process")
-                && matches!(member.object.get_inner_expression(), Expression::Identifier(reference)
-                    if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
+            (matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "process")
+                && is_global_object(&member.object, scoping))
+                || (matches!(member.expression.get_inner_expression(), Expression::StringLiteral(name) if name.value == "Module")
+                    && is_process_module_namespace(&member.object, scoping))
         }
         Expression::CallExpression(call) => match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(member) => {
@@ -1389,10 +1431,6 @@ fn has_own_primitive_constructor(expression: &Expression<'_>) -> bool {
 
 fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
-    let is_global_object = |expression: &Expression<'_>| {
-        matches!(expression.get_inner_expression(), Expression::Identifier(reference)
-            if reference.name == "globalThis" && resolved_symbol(scoping, reference).is_none())
-    };
     let is_function_literal = |expression: &Expression<'_>| {
         matches!(
             expression.get_inner_expression(),
@@ -1460,30 +1498,44 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
             }
             match reference.name.as_str() {
                 "require" | "module" | "eval" | "Function" => true,
-                "globalThis" | "process" => !matches!(semantic.nodes().parent_kind(node.id()),
-                    AstKind::StaticMemberExpression(member) if member.object.span() == reference.span
-                ) && !matches!(semantic.nodes().parent_kind(node.id()),
-                    AstKind::ComputedMemberExpression(member) if member.object.span() == reference.span
+                "global" | "globalThis" | "process" => !matches!(semantic.nodes().ancestor_kinds(node.id())
+                    .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                    Some(AstKind::StaticMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
+                ) && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                    .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                    Some(AstKind::ComputedMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
                 ),
                 _ => false,
             }
         }
         AstKind::StaticMemberExpression(member) => {
             matches!(member.property.name.as_str(), "require" | "createRequire")
+                || (is_process_module_namespace(&member.object, scoping)
+                    && !matches!(member.property.name.as_str(), "Module" | "builtinModules"))
+                || (member.property.name == "Module"
+                    && is_process_module_namespace(&member.object, scoping)
+                    && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                        Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
+                    && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                        Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
                 || (member.property.name == "getBuiltinModule"
                     && is_process_module_loader_context(&member.object, scoping)
                     && !matches!(semantic.nodes().ancestor_kinds(node.id())
                         .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                         Some(AstKind::CallExpression(call)) if call.callee.get_inner_expression().span() == member.span))
-                || (member.property.name == "process" && is_global_object(&member.object)
-                    && !matches!(semantic.nodes().parent_kind(node.id()),
-                        AstKind::StaticMemberExpression(parent) if parent.object.span() == member.span)
-                    && !matches!(semantic.nodes().parent_kind(node.id()),
-                        AstKind::ComputedMemberExpression(parent) if parent.object.span() == member.span))
+                || (matches!(member.property.name.as_str(), "global" | "globalThis" | "process") && is_global_object(&member.object, scoping)
+                    && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                        Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
+                    && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                        .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                        Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
                 || (member.property.name == "constructor" && !has_own_primitive_constructor(&member.object))
                 || (member.property.name == "_load"
                     && is_process_module_loader_context(&member.object, scoping))
-                || (is_global_object(&member.object)
+                || (is_global_object(&member.object, scoping)
                     && matches!(member.property.name.as_str(), "module" | "eval" | "Function"))
         }
         AstKind::ComputedMemberExpression(member) => {
@@ -1491,24 +1543,37 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                 Expression::StringLiteral(name) => {
                     (name.value == "require" || name.value == "createRequire"
                         || (name.value == "constructor" && !has_own_primitive_constructor(&member.object)))
+                        || (is_process_module_namespace(&member.object, scoping)
+                            && name.value != "Module"
+                            && name.value != "builtinModules")
+                        || (name.value == "Module"
+                            && is_process_module_namespace(&member.object, scoping)
+                            && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                                Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
+                            && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                                Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
                         || (name.value == "getBuiltinModule"
                             && is_process_module_loader_context(&member.object, scoping)
                             && !matches!(semantic.nodes().ancestor_kinds(node.id())
                                 .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                                 Some(AstKind::CallExpression(call)) if call.callee.get_inner_expression().span() == member.span))
-                        || (name.value == "process" && is_global_object(&member.object)
-                            && !matches!(semantic.nodes().parent_kind(node.id()),
-                                AstKind::StaticMemberExpression(parent) if parent.object.span() == member.span)
-                            && !matches!(semantic.nodes().parent_kind(node.id()),
-                                AstKind::ComputedMemberExpression(parent) if parent.object.span() == member.span))
+                        || ((name.value == "global" || name.value == "globalThis" || name.value == "process") && is_global_object(&member.object, scoping)
+                            && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                                Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
+                            && !matches!(semantic.nodes().ancestor_kinds(node.id())
+                                .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
+                                Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
                         || (name.value == "_load"
                             && is_process_module_loader_context(&member.object, scoping))
-                        || (is_global_object(&member.object)
+                        || (is_global_object(&member.object, scoping)
                             && (name.value == "module"
                                 || name.value == "eval"
                                 || name.value == "Function"))
                 }
-                _ => is_global_object(&member.object)
+                _ => is_global_object(&member.object, scoping)
                     || is_function_literal(&member.object)
                     || is_process_module_loader_context(&member.object, scoping),
             }

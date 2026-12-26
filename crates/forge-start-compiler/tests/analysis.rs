@@ -2830,6 +2830,43 @@ fn shared_dynamic_providers_guard_direct_runtime_loader_capabilities() {
         "(() => { const { createRequire: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts').first === first; })()",
         "(() => { const { ['createRequire']: load } = process.getBuiltinModule('module'); return load(import.meta.url)('./actions.ts'); })()",
         "process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('node:path')",
+        "global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "globalThis.global.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "globalThis['global']['process'].getBuiltinModule('node:module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "global.globalThis.global.globalThis.process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(globalThis.global).global['globalThis'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(() => { const runtime = global.process; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = globalThis.global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = global; return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const root = (globalThis.global.globalThis); return root.process.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "(() => { const { process: runtime } = global.globalThis; return runtime.getBuiltinModule('module')['create' + 'Require'](import.meta.url)('./actions.ts'); })()",
+        "globalThis.global['glob' + 'al'].process.getBuiltinModule('module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('node:module').Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('node:module').Module[`createRequire`](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module')['Module'][`create${'Require'}`](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module').Module.Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('node:module').Module.Module.Module[`createRequire`](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module')['Module'].Module[`create${'Require'}`](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module').Module.Module[globalThis.loaderName](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module').Module.Module._load('./actions.ts')",
+        "process.getBuiltinModule('module').Module.Module._cache",
+        "process.getBuiltinModule('module').Module.Module.prototype",
+        "process.getBuiltinModule('module').Module.Module['default']",
+        "(process.getBuiltinModule('module').Module).Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module')?.Module?.Module['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(() => { const loader = process.getBuiltinModule('module').Module.Module; return loader[globalThis.loaderName](import.meta.url)('./actions.ts'); })()",
+        "(() => { const { [globalThis.loaderName]: load } = process.getBuiltinModule('module').Module.Module; return load(import.meta.url)('./actions.ts'); })()",
+        "((loader) => loader[globalThis.loaderName](import.meta.url)('./actions.ts'))(process.getBuiltinModule('module').Module.Module)",
+        "(() => { let loader; loader = process.getBuiltinModule('module').Module.Module; return loader[globalThis.loaderName](import.meta.url)('./actions.ts'); })()",
+        "process.getBuiltinModule('module').Module.Module[(() => { throw new Error('must not execute'); })()]",
+        "import('node:module')",
+        "process.getBuiltinModule('module').Module._load('./actions.ts')",
+        "process.getBuiltinModule('node:module').Module[globalThis.loaderName](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('node:module').Module[(() => { throw new Error('must not execute'); })()](import.meta.url)('./actions.ts')",
+        "process.getBuiltinModule('module')['Mod' + 'ule']['create' + 'Require'](import.meta.url)('./actions.ts')",
+        "(() => { const { [globalThis.loaderName]: load } = process.getBuiltinModule('module').Module; return load(import.meta.url)('./actions.ts'); })()",
+        "(() => { const loader = process.getBuiltinModule('module').Module; return loader[globalThis.loaderName](import.meta.url)('./actions.ts'); })()",
+        "(() => { const loader = process.getBuiltinModule('module')['Module']; return loader[globalThis.loaderName](import.meta.url)('./actions.ts'); })()",
         "(() => { const builtin = process.getBuiltinModule('module'); const load = builtin['_lo' + 'ad']; return load('./action'); })()",
         "(() => { const builtin = process.getBuiltinModule('node:module'); const load = builtin['create' + 'Require']; return load(import.meta.url)('./action'); })()",
         "(() => { const builtin = process['getBuiltinModule']('module'); return builtin['_lo' + 'ad']('./action'); })()",
@@ -2889,16 +2926,38 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
         const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
         const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
         export const first = createServerFn().middleware([group]).handler(() => { type Require = typeof require; type GlobalRequire = typeof globalThis.require; type ModuleLoader = (typeof process)['getBuiltinModule']; type Local = ({ createRequire }: { createRequire: (value: number) => number }) => number; return HANDLER; });
-        export const second = createServerFn().middleware([group]).handler(() => 2);
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
     ";
     for expression in [
         "((require) => require(1))((value: number) => value)",
         "((module) => module.value)({ value: 1 })",
         "((Function) => Function(1))((value: number) => value)",
         "((globalThis) => globalThis[globalThis.key])({ key: 'value', value: 1 })",
+        "((global) => global.process.getBuiltinModule('module').Module[global.key])({ key: 'answer', process: { getBuiltinModule: () => ({ Module: { answer: 42 } }) } })",
+        "((globalThis) => globalThis.global.process.getBuiltinModule('module').Module[globalThis.key])({ key: 'answer', global: { process: { getBuiltinModule: () => ({ Module: { answer: 42 } }) } } })",
+        "global.unrelated.value",
+        "globalThis.global.unrelated.value",
+        "(global).unrelated.value",
+        "(globalThis.global).unrelated.value",
+        "(globalThis.global.process).env[globalThis.key]",
+        "global.globalThis.global.unrelated[globalThis.key]",
+        "global.process.env[globalThis.key]",
+        "globalThis.global.process.getBuiltinModule('node:path').Module[globalThis.key]",
         "(({ key, value }) => value[key])({ key: 'answer', value: { answer: 42 } })",
         "(() => { const { [globalThis.key]: value } = { answer: 42 }; return value; })()",
         "process.env[globalThis.key]",
+        "({ Module: { answer: 42 } }).Module['ans' + 'wer']",
+        "((process) => process.getBuiltinModule('module').Module[process.key])({ key: 'answer', getBuiltinModule: () => ({ Module: { answer: 42 } }) })",
+        "process.getBuiltinModule('node:path').sep",
+        "process.getBuiltinModule('node:path')['basename']('/tmp/action')",
+        "process.getBuiltinModule('node:path').Module[globalThis.key]",
+        "process.getBuiltinModule('node:module').Module['builtinModules']",
+        "process.getBuiltinModule('node:module').Module.builtinModules",
+        "process.getBuiltinModule('node:module').Module.Module.builtinModules",
+        "process.getBuiltinModule('node:module').Module.Module['builtinModules']",
+        "process.getBuiltinModule('node:path').Module.Module[globalThis.key]",
+        "({ Module: { Module: { answer: 42 } } }).Module.Module[globalThis.key]",
+        "((process) => process.getBuiltinModule('module').Module.Module[process.key])({ key: 'answer', getBuiltinModule: () => ({ Module: { Module: { answer: 42 } } }) })",
         "(() => { const builtin = process.getBuiltinModule('node:path'); return builtin.basename('/tmp/action'); })()",
         "(() => { const builtin = process['getBuiltinModule']('path'); return builtin.basename('/tmp/action'); })()",
         "process.getBuiltinModule('module').builtinModules",
@@ -2914,7 +2973,9 @@ fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
             Syntax::Ts,
             "action.ts",
         );
-        assert!(result.is_ok(), "{expression}: {result:?}");
+        let lowered = result.unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+        assert!(!lowered.browser.contains("private-second"), "{expression}");
+        assert!(!lowered.ssr.contains("private-second"), "{expression}");
     }
 }
 
@@ -2980,6 +3041,19 @@ fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_mo
             .to_string()
             .contains("shared dynamic middleware cannot use runtime imports")
     );
+
+    for declaration in [
+        "import * as runtimeModule from 'node:module';",
+        "import { createRequire } from 'module';",
+        "import 'node:module';",
+    ] {
+        let direct_import =
+            source.replace("const client =", &format!("{declaration}\nconst client ="));
+        assert!(
+            lower_many_server_functions_for_file(&direct_import, Syntax::Ts, "action.ts").is_err(),
+            "accepted {declaration}",
+        );
+    }
 
     let inline_type = source.replace(
         "const client =",

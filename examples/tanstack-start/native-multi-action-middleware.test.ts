@@ -8,6 +8,448 @@ import { pathToFileURL } from "node:url";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { lowerRustStartFunctions } from "../../src/plugins/tanstack-start-rust.ts";
 
+test.each([
+  ["shared import", "./guard.server.ts", 6, "retry"],
+  ["unsupported lowering", "./guard", 1, "retry"],
+  ["unsafe browser projection", "./guard.server.ts", 6, "projection"],
+  ["invalid browser source", "./guard.server.ts", 6, "parse"],
+  ["reentrant server graph", "./guard.server.ts", 6, "reentry"],
+  ["unprovable server import", "./guard.server.ts", 6, "dynamic"],
+  ["unsupported server leaf", "./guard.server.ts", 6, "leaf"],
+  ["unprovable import in unsupported server leaf", "./guard.server.ts", 6, "leaf-dynamic"],
+])(
+  "preserves the initial %s diagnostic when projected retries fail",
+  async (_kind, importPath, initialExit, failure) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-diagnostic-"));
+    const rustCompiler = join(
+      process.env.CARGO_TARGET_DIR ??
+        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+      "debug",
+      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeDiagnosticExecuted");
+    const reads: string[] = [];
+    const guard =
+      'import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next());';
+    const source = `import { createMiddleware, createServerFn } from "@tanstack/react-start";
+    import { guard } from ${JSON.stringify(importPath)};
+    const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+    const group = createMiddleware({ type: "function" }).middleware(globalThis.flip ? [client] : []);
+    export const first = createServerFn().middleware([group]).handler(() => guard());
+    export const second = createServerFn().middleware([group]).handler(() => 2);`;
+    try {
+      Object.defineProperty(globalThis, "__forgeDiagnosticExecuted", {
+        configurable: true,
+        set() {
+          reads.push("executed");
+        },
+      });
+      await Promise.all(
+        Object.entries({
+          [join(root, "package.json")]:
+            '{"type":"module","browser":{"./src/guard.server.ts":"./src/guard.ts"}}',
+          [join(root, "src/router.ts")]:
+            'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+          [join(root, "src/routes/__root.tsx")]:
+            'import { createRootRoute, Outlet } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <Outlet/> });',
+          [join(root, "src/routes/index.tsx")]:
+            'import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("/")({ component: () => null });',
+          [join(root, "src/guard.ts")]:
+            failure === "projection"
+              ? `${guard.replace("export const guard", "export let guard")} guard = globalThis.__forgeDiagnosticExecuted;`
+              : failure === "parse"
+                ? "export const = ;"
+                : guard,
+          [join(root, "src/guard.server.ts")]:
+            failure === "reentry"
+              ? `${guard} export { first } from "./actions";`
+              : failure === "dynamic"
+                ? `${guard} void import(globalThis.__forgeDiagnosticPath);`
+                : failure === "leaf" || failure === "leaf-dynamic"
+                  ? `${guard} globalThis.__forgeDiagnosticExecuted = true; ${failure === "leaf-dynamic" ? "void import(globalThis.__forgeDiagnosticPath);" : ""}`
+                  : guard,
+          [join(root, "src/actions.ts")]: source,
+        }).map(([file, contents]) => Bun.write(file, contents)),
+      );
+      await expect(lowerRustStartFunctions(rustCompiler, "src/actions.ts", source)).rejects.toThrow(
+        `(exit ${initialExit})`,
+      );
+      await expect(
+        lowerRustStartFunctions(
+          rustCompiler,
+          "src/actions.ts",
+          source,
+          "react",
+          "forge-start:middleware:test",
+          "shared",
+        ),
+      ).rejects.toThrow("(exit 1)");
+      const diagnostic =
+        failure === "projection"
+          ? "could not project middleware guard"
+          : failure === "parse"
+            ? "Unexpected token"
+            : failure === "reentry"
+              ? "Middleware graph re-enters action module"
+              : failure === "dynamic" || failure === "leaf-dynamic"
+                ? "Unprovable dynamic middleware import"
+                : initialExit === 6
+                  ? "(exit 6): shared dynamic middleware cannot use runtime imports"
+                  : "(exit 1)";
+      const build = buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      });
+      await expect(build).rejects.toThrow(diagnostic);
+      if (failure === "parse")
+        await expect(build).rejects.toThrow(
+          "(exit 6): shared dynamic middleware cannot use runtime imports",
+        );
+      expect(reads).toEqual([]);
+      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, "__forgeDiagnosticExecuted", descriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeDiagnosticExecuted");
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test("lowers shared dynamic imported middleware with target-specific resolution", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-success-"));
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSharedImportedEnabled");
+  const eventsDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "__forgeSharedImportedEvents",
+  );
+  try {
+    Object.defineProperty(globalThis, "__forgeSharedImportedEnabled", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(globalThis, "__forgeSharedImportedEvents", {
+      configurable: true,
+      value: [],
+    });
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","browser":{"./src/guard.ts":"./src/guard.client.ts"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSharedImportedEnabled = true; globalThis.__forgeSharedImportedEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });',
+    );
+    await Bun.write(
+      join(root, "src/guard.ts"),
+      'import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { trace: "ssr:" } })).server(({ context, next }) => next({ context: { trace: context.trace + "private-middleware:" } }));',
+    );
+    await Bun.write(
+      join(root, "src/guard.client.ts"),
+      'import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { trace: "browser:" } })).server(({ next }) => next({ context: { trace: "private-client-server" } }));',
+    );
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { guard } from "./guard"; const choice = globalThis.__forgeSharedImportedEnabled; const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-second");',
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      `import { useEffect, useState } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; import { guard } from "../guard";
+      const original = guard.options.client; let calls = 0; guard.options.client = async (options) => { const call = ++calls; globalThis.__forgeSharedImportedEvents.push("start:" + call); const result = await original(options); globalThis.__forgeSharedImportedEvents.push("end:" + call); return result; };
+      export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: Page });
+      function Page() { const values = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second()].join("|"))}>Run</button><output>{result}</output></>; }`,
+    );
+    const rustCompiler = join(
+      process.env.CARGO_TARGET_DIR ??
+        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+      "debug",
+      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+    );
+    const result = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      rustCompiler,
+      serverFunctionModules: ["src/actions.ts"],
+    });
+    for await (const asset of new Bun.Glob("**/*").scan({
+      cwd: join(root, "dist/public"),
+      onlyFiles: true,
+    })) {
+      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toMatch(
+        /private-(middleware|client-server|first|second)/,
+      );
+    }
+    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+    const response = await handler.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(
+      "ssr:private-middleware:private-first|ssr:private-middleware:private-second",
+    );
+    expect(Reflect.get(globalThis, "__forgeSharedImportedEvents")).toEqual([
+      "start:1",
+      "end:1",
+      "start:2",
+      "end:2",
+    ]);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+    try {
+      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await browser.navigate(server.url.href);
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
+      );
+      await browser.click("#run");
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent !== "waiting") return resolve(true); if (performance.now() > deadline) return reject(new Error("Actions did not finish")); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(await browser.evaluate("document.querySelector('output').textContent")).toBe(
+        "browser:private-middleware:private-first|browser:private-middleware:private-second",
+      );
+      expect(await browser.evaluate("globalThis.__forgeSharedImportedEvents")).toEqual([
+        "start:1",
+        "end:1",
+        "start:2",
+        "end:2",
+      ]);
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "__forgeSharedImportedEnabled", descriptor);
+    else Reflect.deleteProperty(globalThis, "__forgeSharedImportedEnabled");
+    if (eventsDescriptor)
+      Object.defineProperty(globalThis, "__forgeSharedImportedEvents", eventsDescriptor);
+    else Reflect.deleteProperty(globalThis, "__forgeSharedImportedEvents");
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("dev rebuilds shared imported middleware when the server leaf changes", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-dev-"));
+  const rustCompiler = join(
+    process.env.CARGO_TARGET_DIR ??
+      join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    "debug",
+    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+  );
+  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const guard = (value: string) =>
+    `import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: ${JSON.stringify(value)} } }));`;
+  let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
+  let socket: WebSocket | undefined;
+  try {
+    await Promise.all(
+      Object.entries({
+        [join(root, "package.json")]: '{"type":"module"}',
+        [join(root, "forge.config.ts")]:
+          `import { tanstackStartPlugin } from ${JSON.stringify(plugin)}; export default { plugins: [tanstackStartPlugin], server: { port: 0 }, tanstackStart: { rustCompiler: ${JSON.stringify(rustCompiler)}, serverFunctionModules: ["src/actions.ts"] } };`,
+        [join(root, "src/router.ts")]:
+          'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; globalThis.__forgeSharedDevChoice = true; export const getRouter = () => createRouter({ routeTree });',
+        [join(root, "src/routes/__root.tsx")]:
+          'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });',
+        [join(root, "src/routes/index.tsx")]:
+          'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });',
+        [join(root, "src/actions.ts")]:
+          'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { guard } from "./guard"; const choice = globalThis.__forgeSharedDevChoice; const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value);',
+        [join(root, "src/guard.ts")]: guard("before"),
+      }).map(([file, source]) => Bun.write(file, source)),
+    );
+    child = Bun.spawn(
+      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "inherit" },
+    );
+    const deadline = AbortSignal.timeout(90_000);
+    deadline.addEventListener("abort", () => child?.kill(), { once: true });
+    const reader = child.stdout.getReader();
+    let output = "";
+    let url = "";
+    try {
+      while (!url) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error(`Start dev exited before listening: ${output}`);
+        output += new TextDecoder().decode(chunk.value);
+        url = output.match(/http:\/\/\S+/)?.[0] ?? "";
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    expect(await (await fetch(url)).text()).toContain("before|before");
+    const endpoint = new URL("/_hmr", url);
+    endpoint.protocol = "ws:";
+    socket = new WebSocket(endpoint);
+    await new Promise<void>((resolve, reject) => {
+      socket!.addEventListener("open", () => resolve(), { once: true, signal: deadline });
+      deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+    });
+    const update = new Promise<MessageEvent>((resolve, reject) => {
+      socket!.addEventListener("message", (event) => resolve(event), {
+        once: true,
+        signal: deadline,
+      });
+      deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+    });
+    await Bun.write(join(root, "src/guard.ts"), guard("after"));
+    expect(JSON.parse((await update).data).type).toBe("update");
+    expect(await (await fetch(url)).text()).toContain("after|after");
+  } finally {
+    socket?.close();
+    if (child) {
+      child.kill();
+      await child.exited;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 100_000);
+
+test.each([
+  [
+    "side effect",
+    "globalThis.__forgeUnexpectedEffect = true;",
+    "Forge Rust compiler could not lower src/actions.ts",
+  ],
+  [
+    "computed import",
+    "void import(globalThis.__forgeRuntimePath);",
+    "Unprovable dynamic middleware import",
+  ],
+  [
+    "opaque loader",
+    'void globalThis[globalThis.__forgeRuntimeLoader]("./actions");',
+    "Forge Rust compiler could not lower src/actions.ts",
+  ],
+  [
+    "aliased require",
+    'const load = require; void load("./actions");',
+    "Forge Rust compiler could not lower src/actions.ts",
+  ],
+  [
+    "Function constructor",
+    'void Function("return import(\\"./actions\\")")();',
+    "Forge Rust compiler could not lower src/actions.ts",
+  ],
+  [
+    "aliased createRequire",
+    'const load = globalThis.createRequire; void load(import.meta.url)("./actions");',
+    "Forge Rust compiler could not lower src/actions.ts",
+  ],
+  [
+    "imported createRequire",
+    'const load = makeLoader(import.meta.url); void load("./actions");',
+    "Forge Rust compiler could not lower src/actions.ts",
+    'import { createRequire as makeLoader } from "node:module";',
+  ],
+  [
+    "top-level side effect",
+    "",
+    "Forge Rust compiler could not lower src/actions.ts",
+    "globalThis.__forgeUnexpectedEffect = true;",
+  ],
+])(
+  "fails closed for %s shared dynamic imported middleware across mapped targets before execution",
+  async (_kind, serverLoad, diagnostic, serverPrefix = "") => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-closed-"));
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSharedImportedSuccess");
+    const effectDescriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeUnexpectedEffect");
+    const reads: string[] = [];
+    try {
+      Object.defineProperty(globalThis, "__forgeSharedImportedSuccess", {
+        configurable: true,
+        get() {
+          reads.push("selector");
+          return true;
+        },
+      });
+      Object.defineProperty(globalThis, "__forgeUnexpectedEffect", {
+        configurable: true,
+        set() {
+          reads.push("effect");
+        },
+      });
+      await Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","browser":{"./src/guard.ts":"./src/guard.client.ts"}}',
+      );
+      await Bun.write(
+        join(root, "src/router.ts"),
+        'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSharedImportedSuccess = true" }}/></head><body><Outlet/><Scripts/></body></html> });',
+      );
+      await Bun.write(
+        join(root, "src/guard.ts"),
+        `import { createMiddleware } from "@tanstack/react-start"; ${serverPrefix}
+      export const guard = createMiddleware({ type: "function" })
+        .client(({ next }) => next({ sendContext: { trace: "ssr:" } }))
+        .server(({ context, next }) => { ${serverLoad} return next({ context: { trace: context.trace + "private-server:" } }); });`,
+      );
+      await Bun.write(
+        join(root, "src/guard.client.ts"),
+        `import { createMiddleware } from "@tanstack/react-start";
+      export const guard = createMiddleware({ type: "function" })
+        .client(({ next }) => next({ sendContext: { trace: "browser:" } }))
+        .server(({ next }) => next({ context: { trace: "private-browser-callback" } }));`,
+      );
+      await Bun.write(
+        join(root, "src/actions.ts"),
+        `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+      import { guard } from "./guard";
+      const choice = globalThis.__forgeSharedImportedSuccess;
+      const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []);
+      export const first = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-first");
+      export const second = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-second");`,
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `import { useEffect, useState } from "react";
+      import { createFileRoute } from "@tanstack/react-router";
+      import { first, second } from "../actions";
+      import { guard } from "../guard";
+      const original = guard.options.client;
+      guard.options.client = (options) => { globalThis.__forgeSharedImportedCalled = true; return original(options); };
+      export const Route = createFileRoute("/")({ loader: async () => [await first(), await second(), !!globalThis.__forgeSharedImportedCalled], component: Page });
+      function Page() {
+        const values = Route.useLoaderData();
+        const [result, setResult] = useState("waiting");
+        useEffect(() => { document.body.dataset.ready = "true"; }, []);
+        return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedCalled].join("|"))}>Run</button><output>{result}</output></>;
+      }`,
+      );
+      const rustCompiler = join(
+        process.env.CARGO_TARGET_DIR ??
+          join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+        "debug",
+        `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      );
+      await expect(
+        buildTanStackStart({
+          root,
+          outdir: "dist",
+          rustCompiler,
+          serverFunctionModules: ["src/actions.ts"],
+        }),
+      ).rejects.toThrow(diagnostic);
+      expect(reads).toEqual([]);
+      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, "__forgeSharedImportedSuccess", descriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeSharedImportedSuccess");
+      if (effectDescriptor)
+        Object.defineProperty(globalThis, "__forgeUnexpectedEffect", effectDescriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeUnexpectedEffect");
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 test.each(["direct", "transitive", "dynamic"])(
   "rejects %s reentrant shared dynamic imported middleware across mapped targets",
   async (kind) => {
@@ -154,10 +596,11 @@ test("fails closed for shared dynamic middleware with target-specific imported s
       join(root, "src/actions.ts"),
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => "private-first"); export const second = createServerFn().middleware([group]).handler(() => "private-second");',
     );
-    const suffix = process.platform === "win32" ? ".exe" : "";
     const rustCompiler = join(
-      import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+      process.env.CARGO_TARGET_DIR ??
+        join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+      "debug",
+      `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     await expect(
       buildTanStackStart({
@@ -531,14 +974,14 @@ test("rejects unproven shared dynamic actions with a direct server-only leaf", a
       import.meta.dir,
       `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
-    await expect(
-      buildTanStackStart({
-        root,
-        outdir: "dist",
-        rustCompiler,
-        serverFunctionModules: ["src/actions.ts"],
-      }),
-    ).rejects.toThrow("shared dynamic middleware cannot use runtime imports");
+    const build = buildTanStackStart({
+      root,
+      outdir: "dist",
+      rustCompiler,
+      serverFunctionModules: ["src/actions.ts"],
+    });
+    await expect(build).rejects.toThrow("shared dynamic middleware cannot use runtime imports");
+    await expect(build).rejects.toThrow("Unsupported middleware path");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

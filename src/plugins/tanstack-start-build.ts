@@ -15,6 +15,7 @@ import {
 } from "../dev/start-react-refresh.ts";
 import {
   SharedDynamicMiddlewareImportError,
+  UnsupportedRustStartLoweringError,
   createRustStartAnalyzer,
   invokeRustStartCompiler,
   lowerRustStartFunctions,
@@ -138,6 +139,177 @@ type MiddlewareSyntax = {
 
 function middlewareName(node: MiddlewareSyntax | undefined): string | undefined {
   return node?.type === "Identifier" ? node.name : undefined;
+}
+
+type SharedMiddlewareNode = {
+  type: string;
+  name?: string;
+  value?: unknown;
+  source?: SharedMiddlewareNode;
+  specifiers?: SharedMiddlewareNode[];
+  imported?: SharedMiddlewareNode;
+  local?: SharedMiddlewareNode;
+  declaration?: SharedMiddlewareNode;
+  declarations?: SharedMiddlewareNode[];
+  id?: SharedMiddlewareNode;
+  init?: SharedMiddlewareNode;
+  kind?: string;
+  callee?: SharedMiddlewareNode;
+  arguments?: SharedMiddlewareNode[];
+  object?: SharedMiddlewareNode;
+  property?: SharedMiddlewareNode;
+  computed?: boolean;
+  properties?: SharedMiddlewareNode[];
+  key?: SharedMiddlewareNode;
+  shorthand?: boolean;
+  method?: boolean;
+  params?: SharedMiddlewareNode[];
+  body?: SharedMiddlewareNode | SharedMiddlewareNode[];
+  argument?: SharedMiddlewareNode;
+  left?: SharedMiddlewareNode;
+  right?: SharedMiddlewareNode;
+  operator?: string;
+  async?: boolean;
+  generator?: boolean;
+  importKind?: string;
+  attributes?: unknown[];
+  assertions?: unknown[];
+};
+
+function safeSharedMiddlewareLeaf(body: MiddlewareSyntax[], runtime: StartFramework, name: string) {
+  const [importNode, exportNode] = body as unknown as SharedMiddlewareNode[];
+  const [specifier] = importNode?.specifiers ?? [];
+  if (
+    body.length !== 2 ||
+    importNode?.type !== "ImportDeclaration" ||
+    importNode.source?.value !== `@tanstack/${runtime}-start` ||
+    importNode.importKind === "type" ||
+    importNode.specifiers?.length !== 1 ||
+    specifier?.type !== "ImportSpecifier" ||
+    specifier.importKind === "type" ||
+    specifier.imported?.name !== "createMiddleware" ||
+    !specifier.local?.name ||
+    importNode.attributes?.length ||
+    importNode.assertions?.length ||
+    exportNode?.type !== "ExportNamedDeclaration" ||
+    exportNode.declaration?.type !== "VariableDeclaration" ||
+    exportNode.declaration.kind !== "const" ||
+    exportNode.declaration.declarations?.length !== 1
+  )
+    return false;
+  const [declaration] = exportNode.declaration.declarations;
+  if (declaration?.id?.type !== "Identifier" || declaration.id.name !== name) return false;
+  const safeKey = (node: SharedMiddlewareNode | undefined) =>
+    node?.type === "Identifier" &&
+    !!node.name &&
+    !["constructor", "prototype", "__proto__"].includes(node.name);
+  const value = (node: SharedMiddlewareNode | undefined, hasContext: boolean): boolean => {
+    if (!node) return false;
+    if (["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral"].includes(node.type))
+      return true;
+    if (node.type === "MemberExpression")
+      return (
+        hasContext &&
+        !node.computed &&
+        node.object?.type === "Identifier" &&
+        node.object.name === "context" &&
+        safeKey(node.property)
+      );
+    if (node.type === "BinaryExpression")
+      return node.operator === "+" && value(node.left, hasContext) && value(node.right, hasContext);
+    if (node.type !== "ObjectExpression" || !node.properties) return false;
+    const keys = new Set<string>();
+    return node.properties.every((property) => {
+      if (
+        property.type !== "ObjectProperty" ||
+        property.computed ||
+        property.shorthand ||
+        property.method ||
+        !safeKey(property.key)
+      )
+        return false;
+      const key = property.key!.name!;
+      if (keys.has(key)) return false;
+      keys.add(key);
+      return value(property.value as SharedMiddlewareNode | undefined, hasContext);
+    });
+  };
+  const callback = (node: SharedMiddlewareNode | undefined): boolean => {
+    if (
+      node?.type !== "ArrowFunctionExpression" ||
+      node.async ||
+      node.generator ||
+      node.params?.length !== 1
+    )
+      return false;
+    const parameter = node.params[0];
+    if (parameter?.type !== "ObjectPattern" || !parameter.properties) return false;
+    const names = new Set<string>();
+    for (const property of parameter.properties) {
+      const local = property.value as SharedMiddlewareNode | undefined;
+      const key = property.key?.name;
+      if (
+        property.type !== "ObjectProperty" ||
+        property.computed ||
+        !["next", "context"].includes(key ?? "") ||
+        local?.type !== "Identifier" ||
+        local.name !== key ||
+        names.has(key!)
+      )
+        return false;
+      names.add(key!);
+    }
+    if (!names.has("next")) return false;
+    let expression = node.body as SharedMiddlewareNode | undefined;
+    if (expression?.type === "BlockStatement") {
+      const statements = expression.body as SharedMiddlewareNode[];
+      if (statements.length !== 1 || statements[0]?.type !== "ReturnStatement") return false;
+      expression = statements[0].argument;
+    }
+    return (
+      expression?.type === "CallExpression" &&
+      expression.callee?.type === "Identifier" &&
+      expression.callee.name === "next" &&
+      (expression.arguments?.length ?? 0) <= 1 &&
+      (expression.arguments?.every((argument) => value(argument, names.has("context"))) ?? true)
+    );
+  };
+  let initializer = declaration.init;
+  const methods = new Set<string>();
+  while (
+    initializer?.type === "CallExpression" &&
+    initializer.callee?.type === "MemberExpression"
+  ) {
+    const member = initializer.callee;
+    const method = member.property?.name;
+    if (
+      member.computed ||
+      !["client", "server"].includes(method ?? "") ||
+      methods.has(method!) ||
+      initializer.arguments?.length !== 1 ||
+      !callback(initializer.arguments[0])
+    )
+      return false;
+    methods.add(method!);
+    initializer = member.object;
+  }
+  const options = initializer?.arguments?.[0];
+  const option = options?.properties?.[0];
+  return (
+    initializer?.type === "CallExpression" &&
+    initializer.callee?.type === "Identifier" &&
+    initializer.callee.name === specifier.local.name &&
+    initializer.arguments?.length === 1 &&
+    options?.type === "ObjectExpression" &&
+    options.properties?.length === 1 &&
+    option?.type === "ObjectProperty" &&
+    !option.computed &&
+    !option.shorthand &&
+    option.key?.name === "type" &&
+    (option.value as SharedMiddlewareNode | undefined)?.type === "StringLiteral" &&
+    (option.value as SharedMiddlewareNode).value === "function" &&
+    methods.size > 0
+  );
 }
 
 const namespace = "forge-start";
@@ -851,6 +1023,7 @@ function nativePlugin(
   middlewareFiles?: ReadonlyMap<string, string>,
   middlewareSources?: ReadonlySet<string>,
   middlewareResolutions?: ReadonlyMap<string, string>,
+  verifiedServerMiddleware?: ReadonlyMap<string, string>,
 ): BunPlugin {
   const host = new ForgePluginHost();
   host.register(tanstackRouterPlugin);
@@ -1076,6 +1249,10 @@ function nativePlugin(
         );
       }
       builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
+        if (!browser && verifiedServerMiddleware?.size && scriptFile.test(resolvedPath)) {
+          const contents = verifiedServerMiddleware.get(await realpath(resolvedPath));
+          if (contents !== undefined) return loadLowered(resolvedPath, contents);
+        }
         if (browser && middlewareFiles?.size && scriptFile.test(resolvedPath)) {
           const contents = middlewareFiles.get(await realpath(resolvedPath));
           if (contents !== undefined) return loadLowered(resolvedPath, contents);
@@ -2478,6 +2655,7 @@ export async function buildTanStackStart({
   const middlewareFiles = new Map<string, string>();
   const browserMiddlewareSources = new Set<string>();
   const serverMiddlewareSources = new Set<string>();
+  const verifiedServerMiddleware = new Map<string, string>();
   const middlewareManifestWatchFiles = new Set<string>();
   const middlewareResolver = createMiddlewareGraphResolver({
     root: explicitActions ? await realpath(root) : root,
@@ -2520,7 +2698,6 @@ export async function buildTanStackStart({
           runtime,
         );
       } catch (originalError) {
-        if (originalError instanceof SharedDynamicMiddlewareImportError) throw originalError;
         const app = createRequire(resolve(root, "package.json"));
         const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
         const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
@@ -2615,7 +2792,19 @@ export async function buildTanStackStart({
           }
           return resolved;
         };
-        const browserEntry = await discoverMiddleware(path, actionImport.source.value);
+        let browserEntry: string;
+        try {
+          browserEntry = await discoverMiddleware(path, actionImport.source.value);
+        } catch (error) {
+          if (
+            originalError instanceof SharedDynamicMiddlewareImportError &&
+            (serverModule.test(actionImport.source.value) ||
+              /\.server(?:\.[cm]?[jt]sx?)?$/.test(actionImport.source.value))
+          ) {
+            throw new Error(`${originalError.message}\n${String(error)}`, { cause: error });
+          }
+          throw error;
+        }
         const graphProjection = await planRustStartMiddlewareGraph(
           resolve(root, rustCompiler),
           [...graph.values()],
@@ -2649,6 +2838,8 @@ export async function buildTanStackStart({
         );
         const actionModule = await realpath(path);
         const serverSeen = new Set<string>();
+        const serverBodies = new Map<string, MiddlewareSyntax[]>();
+        const serverContents = new Map<string, string>();
         let serverBytes = 0;
         const followServer = async (
           importer: string,
@@ -2678,7 +2869,10 @@ export async function buildTanStackStart({
           const contents = await Bun.file(resolved).text();
           serverBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
           if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
-          const pending: unknown[] = [...parseModule(contents, resolved)];
+          const body = parseModule(contents, resolved);
+          serverBodies.set(resolved, body);
+          serverContents.set(resolved, contents);
+          const pending: unknown[] = [...body];
           const dependencies = new Set<string>();
           while (pending.length) {
             const value = pending.pop();
@@ -2738,13 +2932,52 @@ export async function buildTanStackStart({
           }
         };
         await followServer(path, actionImport.source.value);
-        compiled = await lowerRustStartFunctions(
-          resolve(root, rustCompiler),
-          file,
-          source,
-          runtime,
-          projected,
-        );
+        try {
+          compiled = await lowerRustStartFunctions(
+            resolve(root, rustCompiler),
+            file,
+            source,
+            runtime,
+            projected,
+          );
+        } catch (error) {
+          if (!(error instanceof UnsupportedRustStartLoweringError)) throw error;
+          const [serverPath] = serverSeen;
+          const serverBody = serverPath && serverBodies.get(serverPath);
+          const serverSource = serverPath && serverContents.get(serverPath);
+          if (
+            serverSeen.size !== 1 ||
+            !serverPath ||
+            !serverBody ||
+            serverSource === undefined ||
+            !safeSharedMiddlewareLeaf(serverBody, runtime, importedName)
+          )
+            throw originalError instanceof SharedDynamicMiddlewareImportError
+              ? originalError
+              : error;
+          await checkActionRuntime(file, serverPath);
+          const previous = verifiedServerMiddleware.get(serverPath);
+          if (previous !== undefined && previous !== serverSource)
+            throw new Error(`Conflicting middleware sources for ${serverPath}`);
+          verifiedServerMiddleware.set(serverPath, serverSource);
+          try {
+            compiled = await lowerRustStartFunctions(
+              resolve(root, rustCompiler),
+              file,
+              source,
+              runtime,
+              projected,
+              "shared",
+            );
+          } catch (retryError) {
+            if (
+              retryError instanceof UnsupportedRustStartLoweringError &&
+              originalError instanceof SharedDynamicMiddlewareImportError
+            )
+              throw originalError;
+            throw retryError;
+          }
+        }
       }
       registerAction(file, path, compiled);
     }
@@ -3292,6 +3525,7 @@ export async function buildTanStackStart({
           undefined,
           serverMiddlewareSources,
           middlewareResolver.resolutions.server,
+          verifiedServerMiddleware,
         ),
       ],
     });

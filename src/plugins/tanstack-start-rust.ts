@@ -5,6 +5,7 @@ const sharedDynamicImportDiagnostic =
   "shared dynamic middleware cannot use runtime imports until their module graph is proven safe; remove the import or move the decision into middleware callbacks";
 
 export class SharedDynamicMiddlewareImportError extends Error {}
+export class UnsupportedRustStartLoweringError extends Error {}
 
 export type StartFramework = "react" | "vue" | "solid";
 
@@ -14,13 +15,18 @@ export async function lowerRustStartFunctions(
   source: string,
   framework: StartFramework = "react",
   projectedImport?: string,
+  projectedMode: "single" | "shared" = "single",
 ) {
   if (Buffer.byteLength(source) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
     [
-      projectedImport ? "lower-imported-v1" : "lower-many-v1",
+      projectedImport
+        ? projectedMode === "shared"
+          ? "lower-many-imported-v1"
+          : "lower-imported-v1"
+        : "lower-many-v1",
       file.endsWith(".tsx") ? "tsx" : "ts",
       file,
       ...(projectedImport ? [projectedImport] : []),
@@ -32,6 +38,10 @@ export async function lowerRustStartFunctions(
   if (code === 6)
     throw new SharedDynamicMiddlewareImportError(
       `Forge Rust compiler could not lower ${file} (exit ${code}): ${sharedDynamicImportDiagnostic}`,
+    );
+  if (code === 1)
+    throw new UnsupportedRustStartLoweringError(
+      `Forge Rust compiler could not lower ${file} (exit ${code})`,
     );
   if (code !== 0)
     throw new Error(

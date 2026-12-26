@@ -57,6 +57,11 @@ test.each([
   [false, true, true, true, "const"],
   [false, true, true, true, "jsx"],
   [false, true, true, true, "return"],
+  [false, true, true, true, "object-jsx"],
+  [false, true, true, true, "object-return"],
+  [false, true, true, true, "object-read"],
+  [false, true, true, true, "object-unary"],
+  [false, true, true, true, "object-default"],
 ])(
   "production Flight progressively submits binary state without hydration replay (mapped: %s, transition: %s, prebound: %s, stateful opt-in: %s, inline: %s; prebound rejection: no retries within 500ms)",
   async (mapped, transition, prebound, stateful, inline) => {
@@ -121,9 +126,13 @@ test.each([
             return increment(fixed, previous, fields);
           }
           ${inline === "const" ? "const action = statefulFlightAction(submit);" : ""}
-          ${inline === "return" ? "return statefulFlightAction(submit);" : `return <Form action={${inline === "jsx" ? "statefulFlightAction(submit)" : "action"}.bind(null, "fixed")} />;`}
+          ${typeof inline === "string" && inline.startsWith("object-") ? "const box = { optIn: statefulFlightAction, label: 'submit' }; const alias = box;" : ""}
+          ${inline === "object-read" ? "const label = box.label;" : ""}
+          ${inline === "object-unary" ? "const missing = !box.label;" : ""}
+          ${inline === "object-default" ? "const { optIn = statefulFlightAction } = box;" : ""}
+          ${inline === "return" || inline === "object-return" || inline === "object-read" || inline === "object-unary" || inline === "object-default" ? `return ${inline === "return" ? "statefulFlightAction" : inline === "object-default" ? "optIn" : "alias.optIn"}(submit);` : `return <Form action={${inline === "jsx" ? "statefulFlightAction(submit)" : inline === "object-jsx" ? "alias.optIn(submit)" : "action"}.bind(null, "fixed")} />;`}
         }
-        export const renderFlight = () => ${inline === "return" ? 'renderServerComponent(<Form action={Provider().bind(null, "fixed")} />)' : "renderServerComponent(<Provider />)"};`
+        export const renderFlight = () => ${inline === "return" || inline === "object-return" || inline === "object-read" || inline === "object-unary" || inline === "object-default" ? 'renderServerComponent(<Form action={Provider().bind(null, "fixed")} />)' : "renderServerComponent(<Provider />)"};`
             : `
         ${stateful ? "const statefulIncrement = statefulFlightAction(increment);" : ""}
         export const renderFlight = () => renderServerComponent(<Form action={${prebound ? `${stateful ? "statefulIncrement" : "increment"}.bind(null, "fixed")` : "increment"}} />);`
