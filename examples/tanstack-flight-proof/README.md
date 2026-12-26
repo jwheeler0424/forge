@@ -211,9 +211,11 @@ Unbound actions use direct action metadata; multiple bound arguments and graphs
 that cannot be inspected or encoded fall back to React-compatible encoding.
 Fallback does not guarantee a usable progressive form: React's tested binary
 initial-state fallback requires JavaScript, and native validation still rejects
-binary values and nested `undefined` in React's native metadata. Root
-`undefined` previous state is tested without JavaScript, through hydration, and
-in an enhanced submission. Direct-import references and other paths may use
+binary values in React's native metadata. Bounded nested `undefined` is supported
+in native metadata; the codec tests cover a large state round trip through
+registered and mapped dispatch. Root `undefined` previous state is tested
+without JavaScript, through hydration, and in an enhanced submission.
+Direct-import references and other paths may use
 different encoders. Flight can turn a server-supplied `File` into a `Blob`,
 losing its name and `lastModified` before form encoding. The separately
 installed encoder in the [graph encoder proof](./native-form-codec.test.ts)
@@ -244,9 +246,11 @@ separate 16 KiB budgets in addition to the 64 KiB total multipart limit.
 Enhanced captured calls do not make captured references valid native form targets.
 
 Previous state is validated before the action runs, but returned state is
-validated or serialized afterward. An invalid or unserializable result can fail the
-response after the action has already mutated data; failure does not imply
-rollback. Design mutations and retries accordingly.
+validated or serialized afterward. The preflight for a returned state's
+subsequent native submission is conservative and reserves multipart overhead.
+An invalid, oversized, or unserializable result can fail the response after the
+action has already mutated data; failure does not imply rollback. Design
+mutations and retries accordingly.
 
 For compatibility, opt in to an explicit map with
 `tanstackStart.flight.nativeForms` from exact document paths to app-local

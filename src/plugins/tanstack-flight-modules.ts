@@ -273,6 +273,21 @@ async function validateProgressiveFlightState(state, output = false) {
     const encoded = await encodeFlightFormState(state[0]);
     if (new TextEncoder().encode(encoded).byteLength > 32_768) {
       projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
+      const body = await encodeNativeFlightReply({ id: state[2], bound: Promise.resolve([state[0]]) });
+      const fields = new FormData();
+      const prefix = "f".repeat(64);
+      fields.set("$ACTION_REF_" + prefix, "");
+      fields.set("$ACTION_KEY", state[1]);
+      const parts = typeof body === "string" ? [["0", body]] : [...body];
+      if (parts.length > 126) throw new Error("Flight form state exceeds form limits");
+      for (const [name, value] of parts) {
+        const field = "$ACTION_" + prefix + ":" + name;
+        if (field.length > 256) throw new Error("Flight form state exceeds form limits");
+        fields.append(field, value);
+      }
+      const request = new Request("https://example.invalid/", { method: "POST", body: fields });
+      const reserve = Math.max(1024, 70 * (parts.length + 3));
+      if ((await request.arrayBuffer()).byteLength > 65_536 - reserve) throw new Error("Flight form state exceeds form limits");
     }
   } else projectFlightValues([state], false, () => { throw new Error("Binary values are not supported in progressive form state"); }, true);
   await encodeFlightFormState(state);
@@ -1120,7 +1135,7 @@ function hybridFlightFormEncoder(id, bound) {
 
   function source(graph: FlightGraph, id: string): string {
     if (graph === "rsc" && id === functionsId) {
-      return `import { decodeAction, decodeFormState, decodeReply, registerServerActions, registerServerReference, renderToReadableStream } from "${parcel}/server.node"; import { types as flightNodeTypes } from "node:util";
+      return `import { decodeAction, decodeFormState, decodeReply, registerServerActions, registerServerReference, renderToReadableStream } from "${parcel}/server.node"; import { types as flightNodeTypes } from "node:util"; import { encodeReply as encodeNativeFlightReply } from "${parcel}/client.node";
     ${sharedParcelLoader}
 const actions = new Map();
 const registered = new WeakMap();
@@ -1461,7 +1476,7 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
   function visit(value, path, depth) {
     if (++count > 16_384 || depth > 260) throw new Error("Invalid form graph");
     if (typeof value === "string" && value.startsWith("$") && !value.startsWith("$$")) {
-      if (value === "$undefined" && (direct || (path === "$1:0" && root[0] === value))) return;
+      if (value === "$undefined" && (direct || path.includes(":"))) return;
       if (["$-0", "$NaN", "$Infinity", "$-Infinity"].includes(value)) return;
       if (/^\\$n(?:0|-?[1-9]\\d{0,299})$/.test(value)) return;
       if (/^\\$D(?:\\d{4}|[+-]\\d{6})-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$/.test(value)) {
@@ -1500,9 +1515,11 @@ async function decodeFormBound(metadata, prefix, key, id, direct = false) {
     complete.add(path);
   }
   for (const [part, model] of models) if (part !== "0") visit(model, "$" + part, 0);
-  let marker = "forge-undefined";
   const serialized = JSON.stringify([...models.values()]);
-  while (serialized.includes(marker)) marker += "_";
+  const markers = new Set(serialized.match(/forge-undefined[0-9]+;/g) ?? []);
+  let markerIndex = 0;
+  while (markers.has("forge-undefined" + markerIndex + ";")) markerIndex++;
+  const marker = "forge-undefined" + markerIndex + ";";
   function preserveUndefined(value) {
     if (value === "$undefined") return marker;
     if (Object.is(value, -0)) return "$-0";
@@ -1675,13 +1692,7 @@ export async function dispatchRegisteredNativeForm(request) {
       action = entry.action;
     } else {
       previous = await decodeFormBound(metadata, prefix, key, id, boundDirect);
-      if (boundDirect) action = entry.action;
-      else {
-        fields.set(reference, "");
-        fields.set("$ACTION_KEY", key);
-        for (const [name, value] of metadata) if (name.startsWith(prefix)) fields.set(name, value);
-        action = await decodeAction(fields);
-      }
+      action = entry.action;
     }
     if (typeof action !== "function") return fail(400);
   } catch { return fail(400); }
@@ -1691,8 +1702,8 @@ export async function dispatchRegisteredNativeForm(request) {
       await action(...previous, fields);
       return { handled: true, direct: true };
     }
-    const result = graph ? await action(previous, fields) : await action();
-    const state = graph ? [result, key, id, 0] : await decodeFormState(result, fields);
+    const result = await action(previous, fields);
+    const state = [result, key, id, 0];
     if (!state || state[2] !== id || state[3] !== 0) return fail(400);
     await validateProgressiveFlightState(state, true);
     return { handled: true, formState: state };

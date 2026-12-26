@@ -2173,6 +2173,178 @@ test("dispatches empty ordinary bound arrays on both native form paths", async (
   expect(result).toEqual({ statuses: [200, 200], calls: 2 });
 });
 
+test("round-trips large nested undefined state through both native paths", async () => {
+  const modules = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    actionEndpoint: "/action",
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  });
+  const generated = modules.source("rsc", "forge-start:flight-functions");
+  const first = await run(
+    `${generated}
+    registerFlightServerFunction("submit", async () => {
+      const nested = { missing: undefined };
+      return { text: "x".repeat(40_000), nested, alias: nested, list: [undefined],
+        map: new Map([["key", undefined]]), set: new Set([undefined]), literal: "forge-undefined0;" };
+    });
+    sealFlightServerFunctions();
+    const results = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:1", JSON.stringify(["initial"]));
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      const state = dispatched.formState ?? dispatched;
+      results.push({ status: (dispatched.response ?? dispatched).status ?? 200, graph: await encodeFlightFormState(state[0]) });
+    }
+    console.log(JSON.stringify(results));`,
+    true,
+  );
+  expect(first.map((result: { status: number }) => result.status)).toEqual([200, 200]);
+  expect(
+    first.every(
+      (result: { graph: string }) => new TextEncoder().encode(result.graph).byteLength > 32_768,
+    ),
+  ).toBe(true);
+  const decoder = modules.source("ssr", "virtual:tanstack-rsc-ssr-decode");
+  const submissions = await run(`
+    ${decoder}
+    const results = [];
+    for (const result of ${JSON.stringify(first)}) {
+      const state = decodeFlightFormState(JSON.parse(result.graph));
+      const bound = Promise.resolve([state]);
+      await bound;
+      let encoded;
+      for (;;) {
+        try { encoded = hybridFlightFormEncoder("forge:action#submit", bound); break; }
+        catch (error) { if (error instanceof Promise) await error; else throw error; }
+      }
+      results.push([[encoded.name, ""], ["$ACTION_KEY", "p"], ...encoded.data]);
+    }
+    console.log(JSON.stringify(results));
+  `);
+  expect(
+    submissions.every((entries: [string, string][]) =>
+      entries.every(([name]) => !name.endsWith(":forge-state-v1")),
+    ),
+  ).toBe(true);
+  const second = await run(
+    `${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async previous => {
+      calls.push({ length: previous.text.length, own: Object.hasOwn(previous.nested, "missing"), missing: previous.nested.missing === undefined,
+        alias: previous.nested === previous.alias, list: Object.hasOwn(previous.list, 0) && previous.list[0] === undefined,
+        map: previous.map.has("key") && previous.map.get("key") === undefined, set: previous.set.has(undefined), literal: previous.literal });
+      return previous;
+    });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const [index, entries] of ${JSON.stringify(submissions)}.entries()) {
+      const fields = new FormData();
+      for (const [name, value] of entries) fields.append(name, value);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = index === 0 ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      statuses.push((dispatched.response ?? dispatched).status ?? 200);
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(second).toEqual({
+    statuses: [200, 200],
+    calls: Array.from({ length: 2 }, () => ({
+      length: 40_000,
+      own: true,
+      missing: true,
+      alias: true,
+      list: true,
+      map: true,
+      set: true,
+      literal: "forge-undefined0;",
+    })),
+  });
+});
+
+test("rejects returned nested undefined state that cannot fit a native submission", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `${generated}
+    let calls = 0;
+    registerFlightServerFunction("submit", async () => { calls++; return { text: "x".repeat(65_536), nested: { missing: undefined } }; });
+    sealFlightServerFunctions();
+    const statuses = [];
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      fields.set("$ACTION_KEY", "p");
+      fields.set("$ACTION_forge:0", JSON.stringify({ id: "forge:action#submit", bound: "$@1" }));
+      fields.set("$ACTION_forge:1", JSON.stringify(["initial"]));
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      statuses.push((dispatched.response ?? dispatched).status ?? 200);
+    }
+    console.log(JSON.stringify({ statuses, calls }));`,
+    true,
+  );
+  expect(result).toEqual({ statuses: [500, 500], calls: 2 });
+});
+
+test("bounds undefined marker selection on adversarial native metadata", async () => {
+  const generated = createTanStackFlightModules({
+    root,
+    boundaries: [],
+    nativeForms: new Map([["/form", "forge:action#submit"]]),
+  }).source("rsc", "forge-start:flight-functions");
+  const result = await run(
+    `import { encodeReply } from "react-server-dom-parcel/client.browser";
+    ${generated}
+    const calls = [];
+    registerFlightServerFunction("submit", async value => {
+      calls.push({ length: value.literal.length, literal: value.literal.startsWith("forge-undefined"),
+        collision: value.collision, own: Object.hasOwn(value, "missing"), missing: value.missing === undefined });
+    });
+    sealFlightServerFunctions();
+    const encoded = await encodeReply({ id: "forge:action#submit", bound: Promise.resolve([{ literal: "forge-undefined" + "_".repeat(58_000), collision: ["forge-undefined0;", "forge-undefined1;", "prefix forge-undefined2; suffix"], missing: undefined }]) });
+    const statuses = [];
+    let searches = 0;
+    const includes = String.prototype.includes;
+    String.prototype.includes = function(search, ...args) {
+      if (typeof search === "string" && search.startsWith("forge-undefined") && ++searches > 2) throw new Error("Unbounded marker searches");
+      return includes.call(this, search, ...args);
+    };
+    for (const kind of ["registered", "configured"]) {
+      const fields = new FormData();
+      fields.set("$ACTION_REF_forge", "");
+      if (typeof encoded === "string") fields.set("$ACTION_forge:0", encoded);
+      else for (const [name, value] of encoded) fields.append("$ACTION_forge:" + name, value);
+      const request = new Request("https://example.test/form", { method: "POST", headers: { origin: "https://example.test" }, body: fields });
+      const dispatched = kind === "registered" ? await dispatchRegisteredNativeForm(request) : await dispatchNativeForm(request);
+      statuses.push((dispatched.response ?? dispatched).status ?? 200);
+    }
+    String.prototype.includes = includes;
+    console.log(JSON.stringify({ statuses, searches, calls }));`,
+    true,
+  );
+  expect(result.statuses).toEqual([200, 200]);
+  expect(result.searches).toBeLessThanOrEqual(2);
+  expect(result.calls).toEqual(
+    Array.from({ length: 2 }, () => ({
+      length: 58_015,
+      literal: true,
+      collision: ["forge-undefined0;", "forge-undefined1;", "prefix forge-undefined2; suffix"],
+      own: true,
+      missing: true,
+    })),
+  );
+});
+
 test("preserves own undefined properties in ordinary bound form arguments", async () => {
   const generated = createTanStackFlightModules({
     root,
@@ -4009,7 +4181,7 @@ test("interoperates between Bun and Chrome for rich hydration graphs", async () 
   }
 }, 25_000);
 
-test("accepts only explicit root undefined in native React metadata", async () => {
+test("accepts explicit undefined values but rejects malformed native React metadata", async () => {
   const generated = createTanStackFlightModules({
     root,
     boundaries: [],
@@ -4036,6 +4208,8 @@ test("accepts only explicit root undefined in native React metadata", async () =
     registerFlightServerFunction("submit", async previous => {
       calls++;
       return previous === undefined ? "undefined" : previous === "$undefined" ? "literal" : previous === null ? "null" :
+        Array.isArray(previous) && Object.hasOwn(previous, 0) && previous[0] === undefined ? "nested-array" :
+        previous && Object.hasOwn(previous, "present") && previous.present === undefined ? "nested-object" :
         previous && typeof previous === "object" && !Object.hasOwn(previous, "present") ? "absent-property" : "wrong";
     });
     sealFlightServerFunctions();
@@ -4066,15 +4240,15 @@ test("accepts only explicit root undefined in native React metadata", async () =
       "absent-property",
       400,
       400,
-      400,
-      400,
+      "nested-object",
+      "nested-array",
       400,
       400,
       400,
       400,
       413,
     ]).flat(),
-    calls: 8,
+    calls: 12,
   });
 });
 

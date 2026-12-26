@@ -16,13 +16,13 @@ test.each([
   {
     name: "parenthesized direct loader",
     loader: "(loadFlight(abortController.signal))",
-    buffered: false,
+    buffered: true,
     late: false,
   },
   {
     name: "nested parenthesized direct loader",
     loader: "(((loadFlight(abortController.signal))))",
-    buffered: false,
+    buffered: true,
     late: false,
   },
   {
@@ -50,6 +50,71 @@ test.each([
     late: true,
   },
   {
+    name: "external beforeLoad captures parent for delayed sibling loader",
+    loader: "(loadFlight(abortController.signal))",
+    buffered: true,
+    late: true,
+    externalBeforeLoad: true,
+  },
+  {
+    name: "external beforeLoad captures parent with direct loader",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    externalBeforeLoad: true,
+  },
+  {
+    name: "spread external beforeLoad captures parent with direct loader",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    externalBeforeLoad: true,
+    spreadBeforeLoad: true,
+  },
+  {
+    name: "executable path option",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routePath: '(() => "/stream")()',
+  },
+  {
+    name: "child option getter without receiver",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routeOption: "get meta() { return {}; },",
+  },
+  {
+    name: "executable router context",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "context: (() => ({}))(),",
+  },
+  {
+    name: "nested executable router context",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "context: { value: (() => 1)() },",
+  },
+  {
+    name: "external root beforeLoad",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    rootOption: "beforeLoad: captureParent,",
+    importCaptureParent: true,
+  },
+  {
+    name: "component factory",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    componentFactory: true,
+  },
+  {
     name: "captured parent getter with unparenthesized root",
     loader: "loadFlight(abortController.signal)",
     buffered: true,
@@ -64,6 +129,47 @@ test.each([
     late: true,
     capturedParent: true,
     parent: "((rootRoute))",
+  },
+  {
+    name: "super captured parent getter with unparenthesized root",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    superParent: true,
+    parent: "rootRoute",
+  },
+  {
+    name: "super captured parent getter with parenthesized root",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    capturedParent: true,
+    superParent: true,
+    parent: "((rootRoute))",
+  },
+  {
+    name: "inherited prototype getter captures parent",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    inheritedParent: true,
+  },
+  {
+    name: "quoted prototype getter captures parent",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    inheritedParent: true,
+    quotedPrototype: true,
+  },
+  {
+    name: "setPrototypeOf getter captures parent",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: true,
+    inheritedParent: true,
+    setPrototype: true,
   },
   {
     name: "captured parent getter before router import",
@@ -112,6 +218,27 @@ test.each([
     routerOption: "...{ context: {} },",
   },
   {
+    name: "prototype router option",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: "__proto__: {},",
+  },
+  {
+    name: "quoted prototype router option",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerOption: '"__proto__": {},',
+  },
+  {
+    name: "setPrototypeOf router options",
+    loader: "loadFlight(abortController.signal)",
+    buffered: true,
+    late: false,
+    routerSetPrototype: true,
+  },
+  {
     name: "eval named property",
     loader: "loadFlight(abortController.signal)",
     buffered: false,
@@ -140,9 +267,21 @@ test.each([
     const parent = "parent" in scenario ? scenario.parent : "rootRoute";
     const importLast = "importLast" in scenario && scenario.importLast;
     const opaque = "opaque" in scenario && scenario.opaque;
+    const superParent = "superParent" in scenario && scenario.superParent;
+    const inheritedParent = "inheritedParent" in scenario && scenario.inheritedParent;
+    const quotedPrototype = "quotedPrototype" in scenario && scenario.quotedPrototype;
+    const setPrototype = "setPrototype" in scenario && scenario.setPrototype;
     const routerGetter = "routerGetter" in scenario && scenario.routerGetter;
     const routerOption = "routerOption" in scenario ? scenario.routerOption : "";
+    const routerSetPrototype = "routerSetPrototype" in scenario && scenario.routerSetPrototype;
     const nestedReceiver = "nestedReceiver" in scenario && scenario.nestedReceiver;
+    const externalBeforeLoad = "externalBeforeLoad" in scenario && scenario.externalBeforeLoad;
+    const spreadBeforeLoad = "spreadBeforeLoad" in scenario && scenario.spreadBeforeLoad;
+    const routePath = "routePath" in scenario ? scenario.routePath : '"/stream"';
+    const routeOption = "routeOption" in scenario ? scenario.routeOption : "";
+    const rootOption = "rootOption" in scenario ? scenario.rootOption : "";
+    const importCaptureParent = "importCaptureParent" in scenario && scenario.importCaptureParent;
+    const componentFactory = "componentFactory" in scenario && scenario.componentFactory;
     const root = await mkdtemp(join(tmpdir(), "forge-flight-classification-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let url: string | undefined;
@@ -164,35 +303,58 @@ test.each([
       await Promise.all([
         Bun.write(
           routerPath,
-          router
-            .replace(routerImport, importLast ? "" : routerImport)
-            .replace(flightImport, importLast ? "" : flightImport)
-            .replace("import { Suspense,", "import { use, Suspense,")
-            .replace(
-              "loader: ({ abortController }) => loadFlight(abortController.signal),",
-              `loader: ({ abortController }) => ${loader},`,
-            )
-            .replace(
-              "const plainRoute = createRoute({",
-              `
+          (externalBeforeLoad || importCaptureParent
+            ? 'import { captureParent } from "./capture-parent";\n'
+            : "") +
+            router
+              .replace(routerImport, importLast ? "" : routerImport)
+              .replace(flightImport, importLast ? "" : flightImport)
+              .replace("import { Suspense,", "import { use, Suspense,")
+              .replace(
+                "const rootRoute = createRootRoute({",
+                `const rootRoute = createRootRoute({ ${rootOption}`,
+              )
+              .replace(
+                "loader: ({ abortController }) => loadFlight(abortController.signal),",
+                `loader: ({ abortController }) => ${loader},`,
+              )
+              .replace(
+                "const plainRoute = createRoute({",
+                `
             function DeferredStream({ getParent }) {
               globalThis.__flightStarted.resolve();
               use(globalThis.__flightGate.promise);
-              ${late ? `return use(globalThis.__lateFlight ??= ${routerGetter ? "globalThis.__capturedLoader" : `${capturedParent ? "getParent().children[0]" : "indexRoute"}.options.loader`}({ abortController: new AbortController() }));` : "return <p>stream resolved</p>;"}
+              ${late ? `return use(globalThis.__lateFlight ??= ${routerGetter ? "globalThis.__capturedLoader" : `${externalBeforeLoad ? "globalThis.__capturedParent().children[0]" : capturedParent || inheritedParent ? "getParent().children[0]" : "indexRoute"}.options.loader`}({ abortController: new AbortController() }));` : "return <p>stream resolved</p>;"}
             }
-            const streamRoute = createRoute({
+            ${superParent ? "const routeOptionsPrototype = { getParent() { return this.getParentRoute; } };" : ""}
+            ${inheritedParent ? "const routeOptionsPrototype = { get component() { const getParent = this.getParentRoute; return () => <Suspense fallback={<p>stream pending</p>}><DeferredStream getParent={getParent} /></Suspense>; } };" : ""}
+            const streamRoute = createRoute(${setPrototype ? "Object.setPrototypeOf({" : "{"}
+              ${(superParent || inheritedParent) && !setPrototype ? `${quotedPrototype ? '"__proto__"' : "__proto__"}: routeOptionsPrototype,` : ""}
               getParentRoute: () => ${parent},
-              path: "/stream",
+              path: ${routePath},
+              ${externalBeforeLoad ? (spreadBeforeLoad ? "...{ beforeLoad: captureParent }," : "beforeLoad: captureParent,") : ""}
+              ${routeOption}
               ${nestedReceiver ? "meta: { method() { return this.value; } }," : ""}
-              ${capturedParent ? `get component() { const getParent = ${opaque ? 'eval("this.getParentRoute")' : "this.getParentRoute"}; return () => <Suspense fallback={<p>stream pending</p>}><DeferredStream getParent={getParent} /></Suspense>; }` : "component: () => <Suspense fallback={<p>stream pending</p>}><DeferredStream /></Suspense>,"}
-            });
+              ${inheritedParent ? "" : capturedParent ? `get component() { const getParent = ${superParent ? "super.getParent()" : opaque ? 'eval("this.getParentRoute")' : "this.getParentRoute"}; return () => <Suspense fallback={<p>stream pending</p>}><DeferredStream getParent={getParent} /></Suspense>; }` : componentFactory ? "component: (() => () => <Suspense fallback={<p>stream pending</p>}><DeferredStream /></Suspense>)()," : "component: () => <Suspense fallback={<p>stream pending</p>}><DeferredStream /></Suspense>,"}
+            }${setPrototype ? ", routeOptionsPrototype)" : ""});
             const plainRoute = createRoute({`,
-            )
-            .replace("      plainRoute,", "      plainRoute,\n      streamRoute,")
-            .replace(
-              "    ]),\n  });",
-              `    ]),\n    ${routerGetter ? "get context() { globalThis.__capturedLoader = this.routeTree.children[0].options.loader; return {}; }," : routerOption}\n  });`,
-            ) + (importLast ? `\n${routerImport}${flightImport}` : ""),
+              )
+              .replace("      plainRoute,", "      plainRoute,\n      streamRoute,")
+              .replace(
+                "return createRouter({",
+                routerSetPrototype
+                  ? "return createRouter(Object.setPrototypeOf({"
+                  : "return createRouter({",
+              )
+              .replace(
+                "    ]),\n  });",
+                `    ]),\n    ${routerGetter ? "get context() { globalThis.__capturedLoader = this.routeTree.children[0].options.loader; return {}; }," : routerOption}\n  }${routerSetPrototype ? ", {})" : ""});`,
+              ) +
+            (importLast ? `\n${routerImport}${flightImport}` : ""),
+        ),
+        Bun.write(
+          join(root, "src/capture-parent.ts"),
+          "export function captureParent() { globalThis.__capturedParent = this.getParentRoute; }",
         ),
         Bun.write(
           join(root, "src/flight-provider.tsx"),

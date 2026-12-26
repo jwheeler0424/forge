@@ -214,7 +214,7 @@ function hasUnprovenFlightUse(
   type Node = {
     type: string;
     name?: string;
-    value?: string;
+    value?: string | Node;
     imported?: Node;
     local?: Node;
     source?: Node;
@@ -232,6 +232,7 @@ function hasUnprovenFlightUse(
     computed?: boolean;
     shorthand?: boolean;
     properties?: Node[];
+    arguments?: Node[];
     specifiers?: Node[];
     importKind?: string;
   };
@@ -256,7 +257,67 @@ function hasUnprovenFlightUse(
   let routerDeclarations = 0;
   let unsafe = false;
   const parentRouteOptions = new Set<Node>();
-  const thisReferences: Path[] = [];
+  const receiverReferences: Path[] = [];
+  const isStaticValue = (value: Node | string | undefined, scope: Path["scope"]): boolean => {
+    if (!value || typeof value === "string") return false;
+    if (["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral"].includes(value.type))
+      return true;
+    if (value.type === "Identifier") {
+      if (value.name === "Infinity" && !scope.getBinding("Infinity")) return true;
+      const binding = value.name && scope.getBinding(value.name);
+      return !!(
+        binding?.constant &&
+        binding.path.node.type === "VariableDeclarator" &&
+        binding.path.node.init &&
+        ["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral"].includes(
+          binding.path.node.init.type,
+        )
+      );
+    }
+    return (
+      value.type === "ObjectExpression" &&
+      !!value.properties?.every(
+        (property) =>
+          property.type === "ObjectProperty" &&
+          !property.computed &&
+          property.key?.name !== "__proto__" &&
+          property.key?.value !== "__proto__" &&
+          isStaticValue(property.value, scope),
+      )
+    );
+  };
+  const safeRouteOptions = (options: Node, scope: Path["scope"]) =>
+    options.properties?.every((property) => {
+      if (property.type === "SpreadElement") {
+        const call = property.argument;
+        const binding = call?.callee?.name && scope.getBinding(call.callee.name);
+        const handlers = call?.arguments?.[0];
+        return !!(
+          call?.type === "CallExpression" &&
+          binding?.path.node.type === "ImportSpecifier" &&
+          binding.path.node.imported?.name === "nativeFormRouteOptions" &&
+          binding.path.parentPath?.node.source?.value === "forge-start:native-forms" &&
+          call.arguments?.length === 1 &&
+          handlers?.type === "ObjectExpression" &&
+          handlers.properties?.length === 1 &&
+          handlers.properties[0].type === "ObjectProperty" &&
+          !handlers.properties[0].computed &&
+          handlers.properties[0].key?.name === "POST" &&
+          typeof handlers.properties[0].value === "object" &&
+          ["ArrowFunctionExpression", "FunctionExpression"].includes(
+            handlers.properties[0].value.type,
+          )
+        );
+      }
+      if (property.type !== "ObjectProperty" || property.computed) return false;
+      const name = property.key?.name;
+      if (name === "getParentRoute" || name === "loader" || name === "component")
+        return (
+          typeof property.value === "object" &&
+          ["ArrowFunctionExpression", "FunctionExpression"].includes(property.value.type)
+        );
+      return (name === "path" || name === "staleTime") && isStaticValue(property.value, scope);
+    });
   parse.loadScope()(ast, {
     Identifier(identifierPath) {
       const path = identifierPath as unknown as Path;
@@ -273,7 +334,10 @@ function hasUnprovenFlightUse(
         unsafe = true;
     },
     ThisExpression(thisPath) {
-      thisReferences.push(thisPath as unknown as Path);
+      receiverReferences.push(thisPath as unknown as Path);
+    },
+    Super(superPath) {
+      receiverReferences.push(superPath as unknown as Path);
     },
     ImportDeclaration(importPath) {
       const path = importPath as unknown as Path;
@@ -315,13 +379,7 @@ function hasUnprovenFlightUse(
         }
         for (const reference of binding.referencePaths) {
           const call = reference.parentPath;
-          let loaderBody = call;
-          while (
-            loaderBody?.parentPath?.node.type === "ParenthesizedExpression" &&
-            loaderBody.parentPath.node.expression === loaderBody.node
-          )
-            loaderBody = loaderBody.parentPath;
-          const loader = loaderBody?.parentPath;
+          const loader = call?.parentPath;
           const property = loader?.parentPath;
           const object = property?.parentPath;
           const route = object?.parentPath;
@@ -331,7 +389,7 @@ function hasUnprovenFlightUse(
             call?.node.type !== "CallExpression" ||
             call.node.callee !== reference.node ||
             loader?.node.type !== "ArrowFunctionExpression" ||
-            loader.node.body !== loaderBody?.node ||
+            loader.node.body !== call?.node ||
             property?.node.type !== "ObjectProperty" ||
             property.node.computed ||
             property.node.key?.name !== "loader" ||
@@ -419,6 +477,13 @@ function hasUnprovenFlightUse(
               continue;
             }
             if (!children || !rootBinding || !parent || !addChildren) continue;
+            const rootOptions = rootBinding.path.node.init?.arguments?.[0];
+            if (
+              rootOptions?.type !== "ObjectExpression" ||
+              !safeRouteOptions(rootOptions, rootBinding.path.scope)
+            )
+              unsafe = true;
+            else parentRouteOptions.add(rootOptions);
             if (routerOptions?.node.type === "ObjectExpression") {
               parentRouteOptions.add(routerOptions.node);
               if (
@@ -427,7 +492,10 @@ function hasUnprovenFlightUse(
                     property.type !== "ObjectProperty" ||
                     property.computed ||
                     property.key?.name === "__proto__" ||
-                    property.key?.value === "__proto__",
+                    property.key?.value === "__proto__" ||
+                    (property !== treeProperty?.node &&
+                      (property.key?.name === "routeTree" ||
+                        !isStaticValue(property.value, routerOptions.scope))),
                 )
               )
                 unsafe = true;
@@ -491,6 +559,7 @@ function hasUnprovenFlightUse(
                 parentProperty.node.computed ||
                 parentProperty.node.key?.name !== "getParentRoute" ||
                 routeOptions?.node.type !== "ObjectExpression" ||
+                !safeRouteOptions(routeOptions.node, routeOptions.scope) ||
                 childCall?.node.type !== "CallExpression" ||
                 childFactoryBinding?.path.node.type !== "ImportSpecifier" ||
                 childFactoryBinding.path.node.imported?.name !== "createRoute" ||
@@ -521,7 +590,7 @@ function hasUnprovenFlightUse(
       }
     },
   });
-  for (const reference of thisReferences) {
+  for (const reference of receiverReferences) {
     let current: Path | undefined = reference;
     while (current) {
       if (parentRouteOptions.has(current.node)) {
