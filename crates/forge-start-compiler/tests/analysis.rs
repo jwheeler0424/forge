@@ -3195,6 +3195,22 @@ fn shared_dynamic_providers_guard_global_object_loader_capabilities() {
 }
 
 #[test]
+fn shared_dynamic_providers_reject_aliased_create_require_imports() {
+    let source = r"
+        import { createRequire as load } from 'node:module';
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.flip ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => load(import.meta.url)('./actions.ts').first);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    assert_eq!(
+        lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts"),
+        Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+    );
+}
+
+#[test]
 fn shared_dynamic_providers_allow_safe_local_loader_names_and_types() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

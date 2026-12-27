@@ -708,6 +708,7 @@ test.each([
     "Unprovable dynamic middleware import",
     "",
   ],
+  ["numeric import", "void import(42);", "Unprovable dynamic middleware import", ""],
   [
     "opaque loader",
     'void globalThis[globalThis.__forgeRuntimeLoader]("./actions");',
@@ -729,6 +730,12 @@ test.each([
   [
     "aliased createRequire",
     'const load = globalThis.createRequire; void load(import.meta.url)("./actions");',
+    "Forge Rust compiler could not lower src/actions.ts",
+    "",
+  ],
+  [
+    "nested aliased createRequire",
+    'const load = globalThis.createRequire; const nested = () => load; void nested()(import.meta.url)("./actions");',
     "Forge Rust compiler could not lower src/actions.ts",
     "",
   ],

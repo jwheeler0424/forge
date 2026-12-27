@@ -1791,6 +1791,20 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     semantic.nodes().iter().any(|node| match node.kind() {
         AstKind::ImportExpression(_) => true,
+        AstKind::ImportDeclaration(import)
+            if !import.import_kind.is_type() && import.with_clause.is_none()
+                && matches!(import.source.value.as_str(), Some("module") | Some("node:module")) =>
+        {
+            import.specifiers.as_ref().is_some_and(|specifiers| {
+                specifiers.iter().any(|specifier| match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                        !named.import_kind.is_type()
+                            && matches!(named.imported.name().as_str(), "createRequire" | "require")
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) | ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => true,
+                })
+            })
+        }
         AstKind::CallExpression(call)
             if (matches!(call.callee.get_inner_expression(),
                 Expression::StaticMemberExpression(member)
@@ -3009,7 +3023,7 @@ fn validate_lowering_graph_module(
         .map_err(ServerFunctionLoweringError::Syntax)?;
     let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
     if has_unproven_runtime_module_load(&semantic) {
-        return Err(UnsupportedModule);
+        return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
     }
     let mut imports = HashSet::new();
     for node in semantic.nodes().iter() {

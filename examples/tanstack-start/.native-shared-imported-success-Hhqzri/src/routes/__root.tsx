@@ -1,0 +1,1 @@
+import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSharedImportedEnabled = true; globalThis.__forgeSharedImportedEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });

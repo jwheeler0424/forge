@@ -114,6 +114,26 @@ fn dev_mapped_selector_reports_runtime_import_before_isolation() {
 }
 
 #[test]
+fn aliased_create_require_shared_dynamic_lowering_exits_six() {
+    let source = r#"import { createRequire as load } from "node:module"; import { createServerFn, createMiddleware } from "@tanstack/react-start"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(globalThis.flip ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => load(import.meta.url)("./actions.ts").first); export const second = createServerFn().middleware([group]).handler(() => 2);"#;
+    let output = run(
+        &["lower-many-v1", "ts", "src/actions.ts"],
+        source.as_bytes(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("shared dynamic middleware cannot use runtime imports")
+    );
+}
+
+#[test]
 fn lower_selector_v1_uses_validated_utf8_frame_and_mapped_value() {
     for (framework, start, value) in [
         ("react", "react", "true"),

@@ -288,7 +288,12 @@ fn write_graph_lowering(input: &str, syntax: Syntax, framework: Framework) -> io
         })
         .collect();
     if let Err(error) = validate_lowering_graph(&borrowed, entry, framework) {
-        return Ok(fail(1, &format!("invalid lowering graph: {error}")));
+        return Ok(match error {
+            forge_start_compiler::ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport => {
+                lowering_failure(&error)
+            }
+            _ => fail(1, &format!("invalid lowering graph: {error}")),
+        });
     }
     let Some(root) = modules
         .iter()

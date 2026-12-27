@@ -28,8 +28,8 @@ Do not start or mark renderer work complete until every middleware completion it
 
 ## Agent execution status
 
-- [ ] Middleware host graph contract: in progress.
-- [ ] Middleware target-native linker: in progress.
+- [ ] Middleware host graph contract: in progress; native opaque barrel positive fixture passes, remaining package/reexport/negative suites fail and require work.
+- [ ] Middleware target-native linker: in progress; native projected browser entry and shared provider lowering exist for one tested barrel slice.
 - [ ] Middleware privacy and watch recovery: in progress.
 - [ ] Middleware upstream parity: pending.
 - [ ] Renderer capability contract: blocked by middleware completion.
