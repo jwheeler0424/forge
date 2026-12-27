@@ -223,10 +223,6 @@ test.each([
         serverFunctionModules: ["src/actions.ts"],
       });
       await expect(build).rejects.toThrow(diagnostic);
-      if (failure === "parse")
-        await expect(build).rejects.toThrow(
-          "(exit 6): shared dynamic middleware cannot use runtime imports",
-        );
       expect(reads).toEqual([]);
       expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
@@ -712,7 +708,7 @@ test.each([
   [
     "opaque loader",
     'void globalThis[globalThis.__forgeRuntimeLoader]("./actions");',
-    "Forge Rust compiler could not lower src/actions.ts",
+    "Unprovable dynamic middleware import",
     "",
   ],
   [
@@ -724,19 +720,19 @@ test.each([
   [
     "Function constructor",
     'void Function("return import(\\"./actions\\")")();',
-    "Forge Rust compiler could not lower src/actions.ts",
+    "Unprovable dynamic middleware import",
     "",
   ],
   [
     "aliased createRequire",
     'const load = globalThis.createRequire; void load(import.meta.url)("./actions");',
-    "Forge Rust compiler could not lower src/actions.ts",
+    "Unprovable dynamic middleware import",
     "",
   ],
   [
     "nested aliased createRequire",
     'const load = globalThis.createRequire; const nested = () => load; void nested()(import.meta.url)("./actions");',
-    "Forge Rust compiler could not lower src/actions.ts",
+    "Unprovable dynamic middleware import",
     "",
   ],
   [
@@ -1260,12 +1256,18 @@ test.each(["change", "delete", "rename"])(
       expect(clientContents).toContain("browser:");
       expect(clientContents).toMatch(/(?:const|let|var) choose\s*=\s*true\b/);
       expect(await Bun.file(result.serverEntry).text()).not.toContain("MUTATED_SERVER");
+      expect(result.workspaceWatchFiles).toContain(join(root, "package.json"));
       expect(result.workspaceWatchFiles).toContain(join(root, "src/server-value.ts"));
       expect(result.workspaceWatchFiles).toContain(join(root, "src/selector.client.ts"));
+      await Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","browser":{"./src/selector.ts":"./src/selector.next.ts"}}',
+      );
       await Bun.write(join(root, "src/selector.ts"), 'export { choose } from "./server-next";');
       await Bun.write(join(root, "src/server-value.ts"), "export const choose = true;");
       await Bun.write(join(root, "src/server-next.ts"), "export const choose = true;");
       await Bun.write(join(root, "src/selector.client.ts"), "export const choose = false;");
+      await Bun.write(join(root, "src/selector.next.ts"), "export const choose = false;");
       const rebuilt = await buildTanStackStart({
         root,
         outdir: "dist",
@@ -1281,8 +1283,11 @@ test.each(["change", "delete", "rename"])(
       expect(await Bun.file(rebuilt.clientEntry).text()).toMatch(
         /(?:const|let|var) choose\s*=\s*false\b/,
       );
+      expect(rebuilt.workspaceWatchFiles).toContain(join(root, "package.json"));
       expect(rebuilt.workspaceWatchFiles).toContain(join(root, "src/server-next.ts"));
+      expect(rebuilt.workspaceWatchFiles).toContain(join(root, "src/selector.next.ts"));
       expect(rebuilt.workspaceWatchFiles).not.toContain(join(root, "src/server-value.ts"));
+      expect(rebuilt.workspaceWatchFiles).not.toContain(join(root, "src/selector.client.ts"));
       expect(loweredCount).toBe(2);
     } finally {
       spawn.mockRestore();

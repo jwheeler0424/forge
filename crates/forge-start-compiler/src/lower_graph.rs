@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{BindingPattern, Declaration, ImportDeclarationSpecifier, Statement};
+use oxc_ast::ast::{
+    BindingPattern, Declaration, ImportDeclarationSpecifier, Statement, VariableDeclarationKind,
+};
 
 use crate::{
     Framework, LoweringGraphModule, ServerFunctionLoweringError, module_semantic, parse_module,
@@ -139,7 +141,9 @@ fn collect_declaration_export(
     bindings: &mut Bindings,
 ) -> Result<(), ServerFunctionLoweringError> {
     match declaration {
-        Declaration::VariableDeclaration(declaration) if !declaration.declare => {
+        Declaration::VariableDeclaration(declaration)
+            if !declaration.declare && declaration.kind == VariableDeclarationKind::Const =>
+        {
             for declarator in &declaration.declarations {
                 let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
                     return Err(unsupported(

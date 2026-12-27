@@ -3105,6 +3105,16 @@ pub fn plan_middleware_graph(
 ) -> Result<Vec<MiddlewareGraphProjection>, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
+    for module in modules {
+        let allocator = Allocator::default();
+        let program = parse_module(&allocator, module.source, module.syntax)
+            .map_err(ServerFunctionLoweringError::Syntax)?;
+        let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+        if has_unproven_runtime_module_load(&semantic) {
+            return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
+        }
+    }
+
     let mut indexed = HashMap::new();
     for module in modules {
         if module.id.is_empty() || indexed.insert(module.id, module).is_some() {

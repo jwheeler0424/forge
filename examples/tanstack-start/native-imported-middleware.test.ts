@@ -1617,7 +1617,7 @@ test.each([
     name: "unresolved cyclic reexports",
     layers: `export { guard as layer } from "./middleware";`,
     middleware: `export { layer as guard } from "./layers";`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: "Detected cycle while resolving",
   },
   {
     name: "mutable middleware",
@@ -1649,14 +1649,14 @@ test.each([
       import { privateValue } from "./private.server";
       export const guard = createMiddleware({ type: "function" })
         .server(({ next }) => next({ context: { value: privateValue() } }));`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: "Unsupported middleware path",
   },
   {
     name: "dynamic ambiguous opaque barrel reexports",
     layers: `export * from "./middleware"; export * from "./other";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const layer = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: 'Ambiguous import "layer"',
   },
   {
     name: "duplicate middleware references",
@@ -1664,7 +1664,7 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const guard = createMiddleware({ type: "function" }).client(({ next }) => next());`,
     actionLayers: "layer, layer",
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: 'Ambiguous import "layer"',
   },
 ])(
   "rejects imported middleware with $name",
@@ -1693,14 +1693,21 @@ test.each([
         join(root, "src/private-leaf.server.ts"),
         `export const privateValue = () => "private-server-import-graph";`,
       );
-      await expect(
-        buildTanStackStart({
+      let rejection: unknown;
+      try {
+        await buildTanStackStart({
           root,
           outdir: "dist",
           rustCompiler: compilerPath(),
           serverFunctionModules: ["src/actions.ts"],
-        }),
-      ).rejects.toThrow(error);
+        });
+      } catch (caught) {
+        rejection = caught;
+      }
+      expect(rejection).toBeInstanceOf(Error);
+      expect((rejection as Error).message).toContain(error);
+      expect((rejection as Error).message).not.toContain("private.server");
+      expect((rejection as Error).message).not.toContain("private-leaf.server");
       expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
