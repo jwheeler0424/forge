@@ -1,0 +1,1 @@
+import { tanstackStartPlugin } from "C:/Users/Jonathan/Projects/forge/src/plugins/tanstack-start.ts"; export default { plugins: [tanstackStartPlugin], server: { port: 0 }, tanstackStart: { rustCompiler: "C:\\Users\\Jonathan\\AppData\\Local\\Temp\\forge-middleware-validation-20261226-c83a7\\debug\\forge-start-compiler.exe", serverFunctionModules: ["src/actions.ts"] } };

@@ -51,164 +51,34 @@ fn collect_bindings(
     let mut implemented_functions = HashSet::new();
 
     for statement in &program.body {
-        if let Statement::FunctionDeclaration(function) = statement {
-            if let Some(identifier) = &function.id {
-                if function.body.is_none() || function.declare {
-                    bodyless_functions.insert(identifier.name.to_string());
-                } else {
-                    implemented_functions.insert(identifier.name.to_string());
-                }
+        if let Statement::FunctionDeclaration(function) = statement
+            && let Some(identifier) = &function.id
+        {
+            if function.body.is_none() || function.declare {
+                bodyless_functions.insert(identifier.name.to_string());
+            } else {
+                implemented_functions.insert(identifier.name.to_string());
             }
         }
     }
 
-    for statement in &program.body {
-        let Statement::ImportDeclaration(import) = statement else {
-            continue;
-        };
-        if import.import_kind.is_type() {
-            continue;
-        }
-        if import.phase.is_some() {
-            return Err(unsupported(module.id, "import phases are not supported"));
-        }
-        let specifier = import
-            .source
-            .value
-            .as_str()
-            .ok_or_else(|| unsupported(module.id, "non-UTF-8 import specifier"))?;
-        for item in import.specifiers.iter().flatten() {
-            let (local, name) = match item {
-                ImportDeclarationSpecifier::ImportSpecifier(item) if item.import_kind.is_type() => {
-                    continue;
-                }
-                ImportDeclarationSpecifier::ImportSpecifier(item) => (
-                    item.local.name.as_str(),
-                    Some(item.imported.name().to_string()),
-                ),
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(item) => {
-                    (item.local.name.as_str(), Some("default".to_owned()))
-                }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(item) => {
-                    (item.local.name.as_str(), None)
-                }
-            };
-            let binding = if specifier == framework.start_module() {
-                if !matches!(name.as_deref(), Some("createServerFn" | "createMiddleware")) {
-                    return Err(unsupported(
-                        module.id,
-                        format!("unrecognized framework import {name:?}"),
-                    ));
-                }
-                Binding::Local
-            } else if let Some(name) = name {
-                bindings.imports.push((specifier.to_owned(), name.clone()));
-                Binding::Remote {
-                    specifier: specifier.to_owned(),
-                    name,
-                }
-            } else {
-                Binding::Namespace
-            };
-            locals.insert(local.to_owned(), binding);
-        }
-    }
+    collect_imports(&program, module.id, framework, &mut bindings, &mut locals)?;
 
     for statement in &program.body {
         match statement {
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::VariableDeclaration(declaration) if !declaration.declare => {
-                    for declarator in &declaration.declarations {
-                        let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
-                            return Err(unsupported(
-                                module.id,
-                                "destructured export declaration is not supported",
-                            ));
-                        };
-                        add_export(
-                            &mut bindings,
-                            module.id,
-                            identifier.name.as_str(),
-                            Binding::Local,
-                        )?;
-                    }
-                }
-                Declaration::FunctionDeclaration(function)
-                    if !function.declare && function.body.is_some() =>
-                {
-                    let name = function
-                        .id
-                        .as_ref()
-                        .ok_or_else(|| unsupported(module.id, "anonymous named function export"))?;
-                    add_export(&mut bindings, module.id, name.name.as_str(), Binding::Local)?;
-                }
-                Declaration::ClassDeclaration(class) if !class.declare => {
-                    let name = class
-                        .id
-                        .as_ref()
-                        .ok_or_else(|| unsupported(module.id, "anonymous named class export"))?;
-                    add_export(&mut bindings, module.id, name.name.as_str(), Binding::Local)?;
-                }
-                Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_) => {
-                }
-                _ => {
-                    return Err(unsupported(
-                        module.id,
-                        "export declaration form is not supported",
-                    ));
-                }
-            },
+            Statement::ExportDeclaration(export) => {
+                collect_declaration_export(&export.declaration, module.id, &mut bindings)?;
+            }
             Statement::ExportDefaultDeclaration(export) => {
-                if matches!(
-                    export.declaration,
-                    oxc_ast::ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
-                ) {
-                    continue;
-                }
-                match &export.declaration {
-                    oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(function)
-                        if function.declare || function.body.is_none() =>
-                    {
-                        return Err(unsupported(
-                            module.id,
-                            "default function has no runtime implementation",
-                        ));
-                    }
-                    oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class)
-                        if class.declare =>
-                    {
-                        return Err(unsupported(
-                            module.id,
-                            "default class has no runtime implementation",
-                        ));
-                    }
-                    _ => {}
-                }
-                if let Some(oxc_ast::ast::Expression::Identifier(reference)) = export
-                    .declaration
-                    .as_expression()
-                    .map(oxc_ast::ast::Expression::get_inner_expression)
-                {
-                    let name = reference.name.as_str();
-                    let symbol =
-                        resolved_symbol(semantic.scoping(), reference).ok_or_else(|| {
-                            unsupported(module.id, format!("missing default export {name:?}"))
-                        })?;
-                    let flags = semantic.scoping().symbol_flags(symbol);
-                    if !locals.contains_key(name)
-                        && (!flags.is_value()
-                            || flags.is_ambient()
-                            || flags.is_const_enum()
-                            || (bodyless_functions.contains(name)
-                                && !implemented_functions.contains(name)))
-                    {
-                        return Err(unsupported(
-                            module.id,
-                            format!("default export {name:?} is not a proven runtime binding"),
-                        ));
-                    }
-                }
-                add_export(&mut bindings, module.id, "default", Binding::Local)?;
+                collect_default_export(
+                    export,
+                    module.id,
+                    &semantic,
+                    &locals,
+                    &bodyless_functions,
+                    &implemented_functions,
+                    &mut bindings,
+                )?;
             }
             Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
                 for item in &export.specifiers {
@@ -244,33 +114,7 @@ fn collect_bindings(
                 }
             }
             Statement::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
-                let specifier = export
-                    .source
-                    .value
-                    .as_str()
-                    .ok_or_else(|| unsupported(module.id, "non-UTF-8 re-export specifier"))?;
-                if specifier == framework.start_module() {
-                    return Err(unsupported(
-                        module.id,
-                        "framework re-exports are not supported",
-                    ));
-                }
-                for item in &export.specifiers {
-                    if item.export_kind.is_type() {
-                        continue;
-                    }
-                    let name = item.local.name().to_string();
-                    let exported = item.exported.name().to_string();
-                    add_export(
-                        &mut bindings,
-                        module.id,
-                        &exported,
-                        Binding::Remote {
-                            specifier: specifier.to_owned(),
-                            name,
-                        },
-                    )?;
-                }
+                collect_re_exports(export, module.id, framework, &mut bindings)?;
             }
             Statement::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
                 return Err(unsupported(module.id, "star export is not supported"));
@@ -287,6 +131,203 @@ fn collect_bindings(
         }
     }
     Ok(bindings)
+}
+
+fn collect_declaration_export(
+    declaration: &Declaration<'_>,
+    module: &str,
+    bindings: &mut Bindings,
+) -> Result<(), ServerFunctionLoweringError> {
+    match declaration {
+        Declaration::VariableDeclaration(declaration) if !declaration.declare => {
+            for declarator in &declaration.declarations {
+                let BindingPattern::BindingIdentifier(identifier) = &declarator.id else {
+                    return Err(unsupported(
+                        module,
+                        "destructured export declaration is not supported",
+                    ));
+                };
+                add_export(bindings, module, identifier.name.as_str(), Binding::Local)?;
+            }
+        }
+        Declaration::FunctionDeclaration(function)
+            if !function.declare && function.body.is_some() =>
+        {
+            let name = function
+                .id
+                .as_ref()
+                .ok_or_else(|| unsupported(module, "anonymous named function export"))?;
+            add_export(bindings, module, name.name.as_str(), Binding::Local)?;
+        }
+        Declaration::ClassDeclaration(class) if !class.declare => {
+            let name = class
+                .id
+                .as_ref()
+                .ok_or_else(|| unsupported(module, "anonymous named class export"))?;
+            add_export(bindings, module, name.name.as_str(), Binding::Local)?;
+        }
+        Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_) => {}
+        _ => {
+            return Err(unsupported(
+                module,
+                "export declaration form is not supported",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_default_export(
+    export: &oxc_ast::ast::ExportDefaultDeclaration<'_>,
+    module: &str,
+    semantic: &oxc_semantic::Semantic<'_>,
+    locals: &HashMap<String, Binding>,
+    bodyless_functions: &HashSet<String>,
+    implemented_functions: &HashSet<String>,
+    bindings: &mut Bindings,
+) -> Result<(), ServerFunctionLoweringError> {
+    if matches!(
+        export.declaration,
+        oxc_ast::ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+    ) {
+        return Ok(());
+    }
+    match &export.declaration {
+        oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(function)
+            if function.declare || function.body.is_none() =>
+        {
+            return Err(unsupported(
+                module,
+                "default function has no runtime implementation",
+            ));
+        }
+        oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) if class.declare => {
+            return Err(unsupported(
+                module,
+                "default class has no runtime implementation",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(oxc_ast::ast::Expression::Identifier(reference)) = export
+        .declaration
+        .as_expression()
+        .map(oxc_ast::ast::Expression::get_inner_expression)
+    {
+        let name = reference.name.as_str();
+        let symbol = resolved_symbol(semantic.scoping(), reference)
+            .ok_or_else(|| unsupported(module, format!("missing default export {name:?}")))?;
+        let flags = semantic.scoping().symbol_flags(symbol);
+        if !locals.contains_key(name)
+            && (!flags.is_value()
+                || flags.is_ambient()
+                || flags.is_const_enum()
+                || (bodyless_functions.contains(name) && !implemented_functions.contains(name)))
+        {
+            return Err(unsupported(
+                module,
+                format!("default export {name:?} is not a proven runtime binding"),
+            ));
+        }
+    }
+    add_export(bindings, module, "default", Binding::Local)
+}
+
+fn collect_re_exports(
+    export: &oxc_ast::ast::ExportFromDeclaration<'_>,
+    module: &str,
+    framework: Framework,
+    bindings: &mut Bindings,
+) -> Result<(), ServerFunctionLoweringError> {
+    let specifier = export
+        .source
+        .value
+        .as_str()
+        .ok_or_else(|| unsupported(module, "non-UTF-8 re-export specifier"))?;
+    if specifier == framework.start_module() {
+        return Err(unsupported(
+            module,
+            "framework re-exports are not supported",
+        ));
+    }
+    for item in &export.specifiers {
+        if item.export_kind.is_type() {
+            continue;
+        }
+        let name = item.local.name().to_string();
+        let exported = item.exported.name().to_string();
+        add_export(
+            bindings,
+            module,
+            &exported,
+            Binding::Remote {
+                specifier: specifier.to_owned(),
+                name,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn collect_imports(
+    program: &oxc_ast::ast::Program<'_>,
+    module: &str,
+    framework: Framework,
+    bindings: &mut Bindings,
+    locals: &mut HashMap<String, Binding>,
+) -> Result<(), ServerFunctionLoweringError> {
+    for statement in &program.body {
+        let Statement::ImportDeclaration(import) = statement else {
+            continue;
+        };
+        if import.import_kind.is_type() {
+            continue;
+        }
+        if import.phase.is_some() {
+            return Err(unsupported(module, "import phases are not supported"));
+        }
+        let specifier = import
+            .source
+            .value
+            .as_str()
+            .ok_or_else(|| unsupported(module, "non-UTF-8 import specifier"))?;
+        for item in import.specifiers.iter().flatten() {
+            let (local, name) = match item {
+                ImportDeclarationSpecifier::ImportSpecifier(item) if item.import_kind.is_type() => {
+                    continue;
+                }
+                ImportDeclarationSpecifier::ImportSpecifier(item) => (
+                    item.local.name.as_str(),
+                    Some(item.imported.name().to_string()),
+                ),
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(item) => {
+                    (item.local.name.as_str(), Some("default".to_owned()))
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(item) => {
+                    (item.local.name.as_str(), None)
+                }
+            };
+            let binding = if specifier == framework.start_module() {
+                if !matches!(name.as_deref(), Some("createServerFn" | "createMiddleware")) {
+                    return Err(unsupported(
+                        module,
+                        format!("unrecognized framework import {name:?}"),
+                    ));
+                }
+                Binding::Local
+            } else if let Some(name) = name {
+                bindings.imports.push((specifier.to_owned(), name.clone()));
+                Binding::Remote {
+                    specifier: specifier.to_owned(),
+                    name,
+                }
+            } else {
+                Binding::Namespace
+            };
+            locals.insert(local.to_owned(), binding);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_bindings(

@@ -1122,7 +1122,8 @@ function lowerInlineFlightAction(
           if (
             !helper ||
             !helper.safe ||
-            argument?.type !== "Identifier" ||
+            !argument ||
+            argument.type !== "Identifier" ||
             !argument.name ||
             statement.scope.getBinding(argument.name) !== declarationBinding
           )

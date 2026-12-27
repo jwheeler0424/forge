@@ -7,18 +7,20 @@ use std::{
 
 use forge_start_compiler::{
     EnvironmentTarget, Framework, LoweringGraphModule, LoweringGraphResolution,
-    MiddlewareGraphModule, MiddlewareGraphResolution, Syntax,
+    MiddlewareGraphModule, MiddlewareGraphResolution, Syntax, analyze_imported_middleware_selector,
     analyze_server_functions_for_framework, lower_browser_caller_for_framework,
     lower_imported_middleware_action, lower_many_imported_middleware_actions,
-    lower_many_server_functions_for_file_for_framework, lower_route_handler_for_framework,
-    lower_server_provider_for_framework, lower_ssr_caller_for_framework, plan_middleware_graph,
-    project_exported_middleware, transform_environment_functions, validate_lowering_graph,
+    lower_many_mapped_middleware_selector, lower_many_server_functions_for_file_for_framework,
+    lower_route_handler_for_framework, lower_server_provider_for_framework,
+    lower_ssr_caller_for_framework, plan_middleware_graph, project_exported_middleware,
+    transform_environment_functions, validate_lowering_graph,
 };
 
 const ABI_HEADER: &[u8] = b"FORGE_START_COMPILER 1\n";
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const USAGE: &str = "usage: forge-start-compiler --help | --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | lower-imported-v1 <ts|tsx> <filename> <projected> | lower-many-imported-v1 <ts|tsx> <filename> <projected> | lower-graph-v1 <ts|tsx> | middleware-v1 <ts|tsx> <name> | graph-v1 <ts|tsx> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
+const USAGE: &str = "usage: forge-start-compiler --help | --abi | (<ts|tsx> | lower-v1 <ts|tsx> <id> <filename> | lower-many-v1 <ts|tsx> <filename> | lower-imported-v1 <ts|tsx> <filename> <projected> | lower-many-imported-v1 <ts|tsx> <filename> <projected> | lower-selector-v1 <ts|tsx> <filename> --framework <react|vue|solid> | lower-graph-v1 <ts|tsx> | middleware-v1 <ts|tsx> <name> | graph-v1 <ts|tsx> | selector-v1 <ts|tsx> | route-v1 <ts|tsx> | env-v1 <ts|tsx> <browser|server>) [--framework react|vue|solid]";
 const GRAPH_HELP: &str = "lower-graph-v1: experimental graph validation followed by ordinary entry lowering; target assignments are not used for emission and this is not graph-aware middleware support";
+const SELECTOR_HELP: &str = "selector-v1: analysis only, emits no code; stdin is FORGE_START_SELECTOR_INPUT 1\\n<byte-length>\\n<source> (maximum 4194304 bytes total). Output is FORGE_START_SELECTOR 1\\n<specifier-length> <imported-length> <binding-length> <selector-count>\\n, followed by start/end byte-span lines for import, module, imported name, import specifier, binding, and each selector, then the three concatenated UTF-8 strings.";
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|_| fail(4, "could not write stdout"))
@@ -34,28 +36,8 @@ fn run() -> io::Result<ExitCode> {
         }
         return write_help_or_abi(first == Some("--abi"));
     }
-    let syntax_arg;
-    let syntax = match first {
-        Some(
-            "lower-v1"
-            | "lower-many-v1"
-            | "lower-imported-v1"
-            | "lower-many-imported-v1"
-            | "lower-graph-v1"
-            | "middleware-v1"
-            | "graph-v1"
-            | "route-v1"
-            | "env-v1",
-        ) => {
-            syntax_arg = args.next();
-            syntax_arg.as_deref().and_then(OsStr::to_str)
-        }
-        _ => first,
-    };
-    let syntax = match syntax {
-        Some("ts") => Syntax::Ts,
-        Some("tsx") => Syntax::Tsx,
-        _ => return Ok(fail(2, USAGE)),
+    let Some(syntax) = parse_syntax(first, &mut args) else {
+        return Ok(fail(2, USAGE));
     };
     let target = if first == Some("env-v1") {
         match args.next().as_deref().and_then(OsStr::to_str) {
@@ -77,7 +59,7 @@ fn run() -> io::Result<ExitCode> {
     } else {
         None
     };
-    let many_arguments = if first == Some("lower-many-v1") {
+    let many_arguments = if matches!(first, Some("lower-many-v1" | "lower-selector-v1")) {
         let Some(filename) = args.next() else {
             return Ok(fail(2, "lower-many-v1 requires a filename"));
         };
@@ -92,7 +74,11 @@ fn run() -> io::Result<ExitCode> {
         Ok(arguments) => arguments,
         Err(code) => return Ok(code),
     };
-    let Some(framework) = parse_framework(&mut args) else {
+    let framework_args: Vec<_> = args.collect();
+    if first == Some("lower-selector-v1") && framework_args.len() != 2 {
+        return Ok(fail(2, USAGE));
+    }
+    let Some(framework) = parse_framework(&mut framework_args.into_iter()) else {
         return Ok(fail(2, USAGE));
     };
 
@@ -102,6 +88,17 @@ fn run() -> io::Result<ExitCode> {
     };
     let source = input.as_str();
 
+    if first == Some("lower-selector-v1") {
+        return write_selector_lowering(
+            source,
+            syntax,
+            many_arguments.as_deref().unwrap_or_default(),
+            framework,
+        );
+    }
+    if first == Some("selector-v1") {
+        return write_selector(source, syntax, framework);
+    }
     if first == Some("lower-graph-v1") {
         return write_graph_lowering(source, syntax, framework);
     }
@@ -134,12 +131,43 @@ fn run() -> io::Result<ExitCode> {
     write_analysis(source, syntax, framework)
 }
 
+fn parse_syntax(
+    command: Option<&str>,
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Option<Syntax> {
+    let syntax_arg;
+    let syntax = match command {
+        Some(
+            "lower-v1"
+            | "lower-many-v1"
+            | "lower-imported-v1"
+            | "lower-many-imported-v1"
+            | "lower-graph-v1"
+            | "middleware-v1"
+            | "graph-v1"
+            | "selector-v1"
+            | "lower-selector-v1"
+            | "route-v1"
+            | "env-v1",
+        ) => {
+            syntax_arg = args.next();
+            syntax_arg.as_deref().and_then(OsStr::to_str)
+        }
+        _ => command,
+    };
+    match syntax {
+        Some("ts") => Some(Syntax::Ts),
+        Some("tsx") => Some(Syntax::Tsx),
+        _ => None,
+    }
+}
+
 fn write_help_or_abi(abi: bool) -> io::Result<ExitCode> {
     let mut stdout = io::stdout().lock();
     if abi {
         stdout.write_all(ABI_HEADER)?;
     } else {
-        writeln!(stdout, "{USAGE}\n{GRAPH_HELP}")?;
+        writeln!(stdout, "{USAGE}\n{GRAPH_HELP}\n{SELECTOR_HELP}")?;
     }
     stdout.flush()?;
     Ok(ExitCode::SUCCESS)
@@ -353,6 +381,75 @@ impl<'input> GraphFrame<'input> {
         self.remaining = self.remaining.get(length..)?;
         Some(field)
     }
+}
+
+fn write_selector_lowering(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    framework: Framework,
+) -> io::Result<ExitCode> {
+    let Some(input) = source.strip_prefix("FORGE_START_SELECTOR_LOWER_INPUT 1\n") else {
+        return Ok(fail(1, "invalid selector lowering frame"));
+    };
+    let mut frame = GraphFrame { remaining: input };
+    let Some(lengths) = frame.lengths(2) else {
+        return Ok(fail(1, "invalid selector lowering frame"));
+    };
+    let (Some(entry), Some(browser)) = (frame.field(lengths[0]), frame.field(lengths[1])) else {
+        return Ok(fail(1, "invalid selector lowering frame"));
+    };
+    if !frame.remaining.is_empty() {
+        return Ok(fail(1, "invalid selector lowering frame"));
+    }
+    write_many_result(lower_many_mapped_middleware_selector(
+        entry, browser, syntax, filename, framework,
+    ))
+}
+
+fn write_selector(input: &str, syntax: Syntax, framework: Framework) -> io::Result<ExitCode> {
+    let Some(input) = input.strip_prefix("FORGE_START_SELECTOR_INPUT 1\n") else {
+        return Ok(fail(1, "invalid selector frame"));
+    };
+    let mut frame = GraphFrame { remaining: input };
+    let Some(lengths) = frame.lengths(1) else {
+        return Ok(fail(1, "invalid selector frame"));
+    };
+    let Some(source) = frame.field(lengths[0]) else {
+        return Ok(fail(1, "invalid selector frame"));
+    };
+    if !frame.remaining.is_empty() {
+        return Ok(fail(1, "invalid selector frame"));
+    }
+    let Some(plan) = analyze_imported_middleware_selector(source, syntax, framework) else {
+        return Ok(fail(1, "unsupported imported middleware selector"));
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "FORGE_START_SELECTOR 1\n{} {} {} {}",
+        plan.import_specifier().len(),
+        plan.imported_name().len(),
+        plan.local_binding().len(),
+        plan.selector_spans().len()
+    )?;
+    for span in [
+        plan.import_span(),
+        plan.module_span(),
+        plan.imported_span(),
+        plan.import_specifier_span(),
+        plan.binding_span(),
+    ]
+    .iter()
+    .chain(plan.selector_spans())
+    {
+        writeln!(stdout, "{} {}", span.start, span.end)?;
+    }
+    stdout.write_all(plan.import_specifier().as_bytes())?;
+    stdout.write_all(plan.imported_name().as_bytes())?;
+    stdout.write_all(plan.local_binding().as_bytes())?;
+    stdout.flush()?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn write_graph(input: &str, framework: Framework) -> io::Result<ExitCode> {

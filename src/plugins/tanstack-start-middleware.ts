@@ -1,4 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { StartFramework } from "./tanstack-start-rust.ts";
@@ -60,6 +61,20 @@ const inside = (root: string, file: string) => {
 
 export const middlewareResolutionKey = (importer: string, specifier: string) =>
   `${process.platform === "win32" ? importer.toLowerCase() : importer}\0${specifier}`;
+
+type SelectorNode = {
+  type: string;
+  name?: string;
+  value?: boolean;
+  kind?: string;
+  exportKind?: string;
+  declare?: boolean;
+  typeAnnotation?: unknown;
+  id?: SelectorNode;
+  init?: SelectorNode;
+  declaration?: SelectorNode;
+  declarations?: SelectorNode[];
+};
 
 export function createMiddlewareGraphResolver({
   root,
@@ -215,6 +230,74 @@ export function createMiddlewareGraphResolver({
   };
   return {
     resolutions,
+    async validateBooleanSelector(importer: string, specifier: string, packageRoot?: string) {
+      const unsupported = {
+        status: "unsupported" as const,
+        diagnostic: "Unsupported browser middleware boolean selector",
+      };
+      let resolved: string;
+      try {
+        ({ resolved } = await this.resolve(importer, specifier, true, packageRoot));
+      } catch (resolutionError) {
+        return { ...unsupported, resolutionError };
+      }
+      try {
+        watched.add(resolved);
+        provisional?.add(resolved);
+        const app = createRequire(resolve(root, "package.json"));
+        const start = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
+        const utils = createRequire(start.resolve("@tanstack/router-utils"));
+        const { parse } = utils("@babel/parser") as {
+          parse(
+            source: string,
+            options: { sourceType: "module"; plugins: string[] },
+          ): {
+            program: { body: SelectorNode[]; directives: unknown[]; interpreter?: unknown };
+          };
+        };
+        const file = Bun.file(resolved);
+        if (file.size > 4_194_304) return unsupported;
+        const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          await file.arrayBuffer(),
+        );
+        const ast = parse(source, {
+          sourceType: "module",
+          plugins: [
+            ...(/\.tsx?$/.test(resolved) ? ["typescript"] : []),
+            ...(/\.[jt]sx$/.test(resolved) ? ["jsx"] : []),
+          ],
+        });
+        const [statement] = ast.program.body;
+        const declaration = statement?.declaration;
+        const binding = declaration?.declarations?.[0];
+        if (
+          ast.program.body.length !== 1 ||
+          ast.program.directives.length !== 0 ||
+          ast.program.interpreter ||
+          statement?.type !== "ExportNamedDeclaration" ||
+          statement.exportKind !== "value" ||
+          declaration?.type !== "VariableDeclaration" ||
+          declaration.kind !== "const" ||
+          declaration.declare ||
+          declaration.declarations?.length !== 1 ||
+          binding?.id?.type !== "Identifier" ||
+          !binding.id.name ||
+          binding.id.typeAnnotation ||
+          binding.init?.type !== "BooleanLiteral" ||
+          typeof binding.init.value !== "boolean"
+        )
+          return unsupported;
+        return {
+          status: "supported" as const,
+          identity: resolved,
+          exportName: binding.id.name,
+          value: binding.init.value,
+          source,
+        };
+      } catch {
+        return unsupported;
+      }
+    },
     async resolve(importer: string, specifier: string, browser: boolean, packageRoot?: string) {
       const localImport = /^\.\.?\//.test(specifier);
       if (
@@ -225,7 +308,7 @@ export function createMiddlewareGraphResolver({
       )
         throw new Error(`Unsupported middleware import ${specifier} in ${importer}`);
       const boundary = packageRoot ?? root;
-      if (localImport && browser) {
+      if (browser) {
         let directory = dirname(importer);
         while (inside(boundary, directory)) {
           const manifest = resolve(directory, "package.json");

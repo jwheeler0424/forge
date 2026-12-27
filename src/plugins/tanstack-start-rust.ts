@@ -9,6 +9,96 @@ export class UnsupportedRustStartLoweringError extends Error {}
 
 export type StartFramework = "react" | "vue" | "solid";
 
+export function parseRustStartSelectorFrame(file: string, source: string, output: string) {
+  const invalid = () => new Error(`Invalid Forge Rust selector frame for ${file}`);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const sourceBytes = Buffer.from(source);
+  const bytes = Buffer.from(output);
+  if (decoder.decode(sourceBytes) !== source || decoder.decode(bytes) !== output) throw invalid();
+  const prefix = Buffer.from("FORGE_START_SELECTOR 1\n");
+  if (!bytes.subarray(0, prefix.length).equals(prefix)) throw invalid();
+  let offset = prefix.length;
+  const line = (count: number) => {
+    const end = bytes.indexOf(10, offset);
+    if (end < 0 || end - offset > 100) throw invalid();
+    const text = bytes.subarray(offset, end).toString("latin1");
+    if (!new RegExp(`^\\d+(?: \\d+){${count - 1}}$`).test(text)) throw invalid();
+    const values = text.split(" ").map(Number);
+    if (values.some((value) => !Number.isSafeInteger(value))) throw invalid();
+    offset = end + 1;
+    return values;
+  };
+  const [specifierLength, importedLength, bindingLength, count] = line(4) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (!specifierLength || !importedLength || !bindingLength || !count || count > sourceBytes.length)
+    throw invalid();
+  const spans: [number, number][] = [];
+  for (let index = 0; index < count + 5; index++) {
+    const [start, end] = line(2) as [number, number];
+    if (start >= end || end > sourceBytes.length) throw invalid();
+    try {
+      decoder.decode(sourceBytes.subarray(start, end));
+    } catch {
+      throw invalid();
+    }
+    spans.push([start, end]);
+  }
+  const field = (length: number) => {
+    if (length > bytes.length - offset) throw invalid();
+    const value = decoder.decode(bytes.subarray(offset, offset + length));
+    offset += length;
+    return value;
+  };
+  const specifier = field(specifierLength);
+  const importedName = field(importedLength);
+  const binding = field(bindingLength);
+  if (offset !== bytes.length) throw invalid();
+  const [importSpan, moduleSpan, importedSpan, specifierSpan, bindingSpan, ...selectors] = spans;
+  if (!importSpan || !moduleSpan || !importedSpan || !specifierSpan || !bindingSpan)
+    throw invalid();
+  const contains = (outer: [number, number], inner: [number, number]) =>
+    outer[0] <= inner[0] && inner[1] <= outer[1];
+  const slice = (span: [number, number]) => decoder.decode(sourceBytes.subarray(...span));
+  const moduleLiteral = slice(moduleSpan);
+  if (
+    !contains(importSpan, moduleSpan) ||
+    !contains(importSpan, specifierSpan) ||
+    !contains(specifierSpan, importedSpan) ||
+    !contains(specifierSpan, bindingSpan) ||
+    slice(importedSpan) !== importedName ||
+    slice(bindingSpan) !== binding ||
+    !(moduleLiteral === `'${specifier}'` || moduleLiteral === `"${specifier}"`) ||
+    selectors.some((span) => span[0] < importSpan[1] || slice(span) !== binding)
+  )
+    throw invalid();
+  selectors.sort((left, right) => left[0] - right[0]);
+  if (selectors.some((span, index) => index > 0 && span[0] < selectors[index - 1]![1]))
+    throw invalid();
+  return { specifier, importedName, binding };
+}
+
+export async function analyzeRustStartSelector(
+  executable: string,
+  file: string,
+  source: string,
+  framework: StartFramework,
+) {
+  const input = `FORGE_START_SELECTOR_INPUT 1\n${Buffer.byteLength(source)}\n${source}`;
+  if (Buffer.byteLength(input) > 4_194_304)
+    throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
+  const { output, code } = await invokeRustStartCompiler(
+    executable,
+    ["selector-v1", file.endsWith(".tsx") ? "tsx" : "ts", "--framework", framework],
+    { input, maxStdoutBytes: 16 * 1024 * 1024 },
+  );
+  if (code !== 0) throw new Error(`Forge Rust compiler could not prove selector in ${file}`);
+  return parseRustStartSelectorFrame(file, source, output);
+}
+
 export async function lowerRustStartFunctions(
   executable: string,
   file: string,
@@ -16,24 +106,37 @@ export async function lowerRustStartFunctions(
   framework: StartFramework = "react",
   projectedImport?: string,
   projectedMode: "single" | "shared" = "single",
+  selectorSource?: string,
 ) {
-  if (Buffer.byteLength(source) > 4_194_304)
+  const input =
+    selectorSource === undefined
+      ? source
+      : `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(selectorSource)}\n${source}${selectorSource}`;
+  if (Buffer.byteLength(input) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
+  if (
+    selectorSource !== undefined &&
+    (Buffer.from(source).toString("utf8") !== source ||
+      Buffer.from(selectorSource).toString("utf8") !== selectorSource)
+  )
+    throw new Error(`Invalid UTF-8 selector input for ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
     [
-      projectedImport
-        ? projectedMode === "shared"
-          ? "lower-many-imported-v1"
-          : "lower-imported-v1"
-        : "lower-many-v1",
+      selectorSource !== undefined
+        ? "lower-selector-v1"
+        : projectedImport
+          ? projectedMode === "shared"
+            ? "lower-many-imported-v1"
+            : "lower-imported-v1"
+          : "lower-many-v1",
       file.endsWith(".tsx") ? "tsx" : "ts",
       file,
       ...(projectedImport ? [projectedImport] : []),
       "--framework",
       framework,
     ],
-    { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
+    { input, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code === 6)
     throw new SharedDynamicMiddlewareImportError(
@@ -100,6 +203,24 @@ export async function lowerRustStartFunctions(
   }
   if (offset !== bytes.length) throw invalid();
   return { browser, ssr, providers };
+}
+
+export function lowerRustStartSelector(
+  executable: string,
+  file: string,
+  source: string,
+  browserSource: string,
+  framework: StartFramework,
+) {
+  return lowerRustStartFunctions(
+    executable,
+    file,
+    source,
+    framework,
+    undefined,
+    "single",
+    browserSource,
+  );
 }
 
 export async function projectRustStartMiddleware(

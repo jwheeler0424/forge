@@ -162,10 +162,24 @@ forwarding and import/declaration order. A dev test verifies that editing the
 server leaf triggers an update and changes both action results; source-map
 accuracy for this case is not tested.
 
-This does not support arbitrary opaque graphs or re-entry into the action
-module. Mapped-target tests reject direct, transitive, and dynamic re-entry,
-as well as tested side effects, imported selectors, and unproven loader paths.
-Apart from the proven middleware leaf and supported Start import, shared dynamic
+For two or more actions sharing a dynamic graph, a named imported boolean
+selector is also supported when the compiler proves that every use of the
+binding is a middleware conditional selector. The browser-resolved module must
+consist solely of a direct `export const` with the imported name initialized to
+`true` or `false`. The browser projection uses that literal; SSR and the
+canonical provider retain the original server-resolved import and its
+safety-checked graph, which need not have the browser's literal-only shape.
+The multi-action fixture checks different browser and server choices and
+private-data exclusion. Dev rebuilds when either target changes. Host tests
+verify that bundling uses pinned browser and server source snapshots even if
+files change, disappear, or are renamed during the build; a subsequent rebuild
+picks up the new graph.
+
+This does not support arbitrary imported selectors, opaque graphs, or re-entry
+into the action module. Mapped-target tests reject direct, transitive, and
+dynamic re-entry, as well as tested browser selector side effects, unsupported
+selector shapes or uses, and unproven loader paths. Apart from the proven
+middleware leaf or boolean selector and supported Start import, shared dynamic
 providers reject unproven static runtime imports, dynamic imports, `require`,
 `createRequire`, and other unproven loader capabilities, including tested
 aliases and constructor-based paths. `SharedDynamicMiddlewareRuntimeImport`

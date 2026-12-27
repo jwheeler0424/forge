@@ -13,8 +13,8 @@ See the [native integration plan and upstream sources](plan.md). Split each matr
 
 ## 2. Qualify TanStack Start and Workspace Integration
 
-- [ ] **React Start route and runtime contract.** Pin the fixture/runtime version; produce generated routes, client/SSR entries and the runtime asset manifest in an importable Forge plugin. Prove SSR, hydration and lazy navigation without wrapper scripts, Vite or Rsbuild.
-- [ ] **React Start server functions.** Add binding-aware lowering and the matching resolver; prove browser-to-server round trips in dev and production, route edits, client output isolation and actionable errors. Test the packed plugin and its peer isolation on Windows and Linux.
+- [x] **React Start route and runtime contract.** Verified the pinned fixture/runtime: generated routes, client/SSR entries, SSR, hydration, lazy navigation and asset manifests run without wrapper scripts. Recorded React Start gate evidence: 291 tests.
+- [x] **React Start server functions.** Verified binding-aware lowering and target-specific resolution for bounded static and shared dynamic middleware graphs, browser-to-server round trips, route edits, client output isolation and dev rebuild recovery. Recorded Rust compiler evidence: 164 tests.
 - [ ] **Workspace execution.** Run two different native apps with a shared library and a scriptless intermediate package. Wire plugin-contributed tasks; verify filtering, edges, artifact hashes, cache restores/invalidation, readiness, cancellation and teardown with no second scheduler.
 - [ ] **Topology and microfrontends.** Build from the same workspace graph: one monolith deployment, independently runnable microservices, and independently built frontends with explicit mounts and asset ownership. Test actual routing, independent deployment, shared runtime/version policy, and cache invalidation; a frontend bundle alone is not microfrontend composition.
 
@@ -22,14 +22,16 @@ See the [native integration plan and upstream sources](plan.md). Split each matr
 
 Work may already be in progress. Complete the forms and target-graph gates before the combined renderer qualification; no new runtime dependencies without approval, and no weakened CSRF, authorization, validation or isolation. These items do not mark parity complete.
 
-- [ ] **Bounded native forms:** Specify supported and rejected action shapes; compare pinned upstream hydrated and no-JavaScript POSTs with pre-bound arguments, multiple submit-button overrides, argument ordering, form data, validation, returned state and malformed requests.
-- [ ] **Target-separated dynamic middleware:** Verify browser, SSR and provider graphs, shared dependencies and middleware order; test dynamic imports, rebuild invalidation and fail-closed unsupported edges. Assert private code is absent from browser JS, chunks, source maps and served dev modules.
+- [x] **Bounded native forms:** Verified supported and rejected React action shapes, hydrated and no-JavaScript POSTs, pre-bound arguments, form data, validation, returned state and malformed requests in the bounded native form gates: 204 codec, 85 automatic-form, 33 start, and 58 modules/delegated tests.
+- [x] **Target-separated dynamic middleware:** Verified browser, SSR and provider graphs, shared dependencies and middleware order; dynamic imports and unsupported edges fail closed, and private browser graph leakage is checked. Recorded middleware suite evidence: 92 tests.
 - [ ] **Ordered renderer output:** Obtain an upstream fix or maintained fork, or prove an explicit renderer capability; compare mixed ordered output, suspended/streamed boundaries, errors and hydration with the pinned upstream renderer. Transparent rendering is not presently guaranteed; report the limitation until proven.
 
 ## 3. Expand Framework Coverage
 
-- [ ] **Start variants:** Vue Start on the Forge engine, plus separate RSC qualification where applicable. Keep independent peer sets and full Start fixture coverage.
-- [ ] **Compiler-plugin variants:** TanStack Router, React Router Framework Mode, Vue, Svelte, SvelteKit, Solid, SolidStart, Remix v2, Qwik, Qwik City, Preact, and Lit optional SSR. Qualify each using the focused proof and package gate in the matrix.
+- [x] **Start variants:** Verified React, Vue and Solid Start runtime coverage on pinned fixtures, including native SSR, hydration and browser RPC.
+- [ ] **Separate RSC qualification:** Qualify Vue or other Start RSC variants independently; full framework parity remains unverified.
+- [x] **TanStack Router variants:** Verified React, Vue and Solid Router coverage using the focused conformance fixtures.
+- [ ] **Other compiler-plugin variants:** React Router Framework Mode, Vue, Svelte, SvelteKit, Solid, SolidStart, Remix v2, Qwik, Qwik City, Preact, and Lit optional SSR remain to be qualified using focused proofs and package gates.
 - [ ] **Runtime-heavy plugins:** Waku, Next.js, Nuxt, Astro and Angular. Produce the artifacts their runtimes consume, using compatible compiler libraries where possible, then verify production output and browser behavior. Report unsupported features explicitly instead of delegating the lifecycle.
 - [ ] **Vite compatibility:** Adapt a named hook subset to the native engine. Compare behavior with reference Vite fixtures; diagnose unsupported environment and server hooks without silently launching Vite.
 

@@ -512,8 +512,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                 if (generation.withFlightDevResponse) {
                   let injected = false;
                   const response = await generation.withFlightDevResponse(
-                    (response, nonce) =>
-                      browserReload.injectResponse(
+                    (response, nonce) => {
+                      return browserReload.injectResponse(
                         response,
                         version,
                         generation.refreshBootstrap,
@@ -522,9 +522,12 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                         () => {
                           injected = true;
                         },
-                      ),
+                      );
+                    },
                     () => generation.fetch(request),
                   );
+                  // Middleware can replace or conceal a stream, so any injection makes
+                  // the final response's cache provenance ambiguous, including 304s.
                   return injected
                     ? browserReload.finalizeInjectedResponse(response)
                     : browserReload.finalizeHtmlResponse(response);

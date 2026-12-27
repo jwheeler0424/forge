@@ -1,10 +1,508 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
 import { createMiddlewareGraphResolver } from "../../src/plugins/tanstack-start-middleware.ts";
+import {
+  lowerRustStartSelector,
+  parseRustStartSelectorFrame,
+} from "../../src/plugins/tanstack-start-rust.ts";
+
+test("selector lowering sends source snapshots using the byte-framed compiler contract", async () => {
+  const source = "// café\nexport const first = 1;";
+  const browser = "export const choose = true;";
+  const file = "src/actions.ts";
+  const id = Buffer.from(file).toString("base64url");
+  const originalSpawn = Bun.spawn.bind(Bun);
+  const spawn = spyOn(Bun, "spawn").mockImplementation(
+    new Proxy(originalSpawn, {
+      apply(_target, _thisArg, args) {
+        const [command, options] = args;
+        expect(command).toEqual([
+          "fake-compiler",
+          "lower-selector-v1",
+          "ts",
+          file,
+          "--framework",
+          "react",
+        ]);
+        const script = `const input = await Bun.stdin.text(); if (input !== ${JSON.stringify(`FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(browser)}\n${source}${browser}`)}) process.exit(9); const body = "browser" + "ssr"; const fields = ["first", ${JSON.stringify(id)}, "provider", "code"]; process.stdout.write("FORGE_START_LOWER_MANY 1\\n7 3 1\\n" + body + fields.map((field) => Buffer.byteLength(field)).join(" ") + "\\n" + fields.join(""));`;
+        return originalSpawn([process.execPath, "--no-env-file", "-e", script], options);
+      },
+    }),
+  );
+  try {
+    expect(await lowerRustStartSelector("fake-compiler", file, source, browser, "react")).toEqual({
+      browser: "browser",
+      ssr: "ssr",
+      providers: [{ binding: "first", id, exportName: "provider", code: "code" }],
+    });
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
+test("selector proof frame validates byte spans and exact source slices", () => {
+  const source =
+    "// café\nimport { enabled as choice } from './selector';\nconst selected = choice;";
+  const span = (text: string, start = 0) => {
+    const index = source.indexOf(text, start);
+    const first = Buffer.byteLength(source.slice(0, index));
+    return `${first} ${first + Buffer.byteLength(text)}\n`;
+  };
+  const frame = `FORGE_START_SELECTOR 1\n10 7 6 1\n${span("import { enabled as choice } from './selector';")}${span("'./selector'")}${span("enabled")}${span("enabled as choice")}${span("choice")}${span("choice", source.indexOf("const selected"))}./selectorenabledchoice`;
+  expect(parseRustStartSelectorFrame("src/actions.ts", source, frame)).toMatchObject({
+    specifier: "./selector",
+    importedName: "enabled",
+    binding: "choice",
+  });
+  for (const invalid of [
+    frame.replace("10 7 6 1", "11 7 6 1"),
+    frame.replace("./selectorenabledchoice", "./selectorenabledchoicz"),
+    frame + "x",
+    frame.replace("10 7 6 1", "10 7 6 999999999999999999"),
+    frame.replace(span("enabled"), "1 2\n"),
+    frame.replace(span("choice", source.indexOf("const selected")), span("choice")),
+  ])
+    expect(() => parseRustStartSelectorFrame("src/actions.ts", source, invalid)).toThrow();
+});
+
+function compilerPath(targetDir: string | null | undefined = process.env.CARGO_TARGET_DIR) {
+  return resolve(
+    targetDir ?? join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    "debug",
+    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+  );
+}
+
+test("imported middleware compiler selection does not bypass CARGO_TARGET_DIR", async () => {
+  const source = await Bun.file(import.meta.path).text();
+  expect(source.includes(["../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
+    false,
+  );
+  const executable = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
+  expect(compilerPath("custom-target")).toBe(
+    join(process.cwd(), "custom-target", "debug", executable),
+  );
+  const absoluteTarget = join(process.cwd(), "absolute-target");
+  expect(compilerPath(absoluteTarget)).toBe(join(absoluteTarget, "debug", executable));
+  expect(compilerPath(null)).toBe(
+    join(import.meta.dir, "../../crates/forge-start-compiler/target", "debug", executable),
+  );
+});
+
+test("browser middleware boolean selector proof accepts only a solitary literal export", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".middleware-selector-proof-"));
+  const importer = join(root, "src", "layers.ts");
+  const browser = join(root, "src", "browser.ts");
+  try {
+    await Promise.all([
+      Bun.write(
+        join(root, "package.json"),
+        '{"type":"module","browser":{"./src/selector.ts":"./src/browser.ts"}}',
+      ),
+      Bun.write(importer, "export {};"),
+      Bun.write(join(root, "src", "selector.ts"), 'export const secret = "server";'),
+    ]);
+    const graph = createMiddlewareGraphResolver({
+      root: await realpath(root),
+      runtime: "react",
+      development: true,
+      watched: new Set(),
+    });
+    for (const value of [true, false]) {
+      const source = `export const publicSelector = ${value};`;
+      await Bun.write(browser, source);
+      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+        status: "supported",
+        identity: await realpath(browser),
+        exportName: "publicSelector",
+        value,
+        source,
+      });
+    }
+    for (const source of [
+      "globalThis.sideEffect(); export const publicSelector = true;",
+      'const secret = "private"; export const publicSelector = true;',
+      'export const publicSelector = true; export const secret = "private";',
+      "const local = true; export { local as publicSelector };",
+      'import "./effect"; export const publicSelector = true;',
+      'export { publicSelector } from "./other";',
+      "export const publicSelector = Boolean(1);",
+      "export const publicSelector = true as boolean;",
+      "export const publicSelector = true, other = false;",
+      "export const publicSelector = true; export default false;",
+      "export let publicSelector = true;",
+      "export const { [sideEffect()]: publicSelector } = {};",
+      '"use client"; export const publicSelector = true;',
+      "export const publicSelector = ;",
+    ]) {
+      await Bun.write(browser, source);
+      const result = await graph.validateBooleanSelector(importer, "./selector.ts");
+      expect(result.status).toBe("unsupported");
+      expect(result).toHaveProperty("diagnostic", expect.stringContaining("Unsupported"));
+      expect(result).not.toHaveProperty("resolutionError");
+      expect(result).not.toHaveProperty("source");
+    }
+    await Bun.write(browser, new Uint8Array([0xff]));
+    expect((await graph.validateBooleanSelector(importer, "./selector.ts")).status).toBe(
+      "unsupported",
+    );
+    const missing = await graph.validateBooleanSelector(importer, "./missing.ts");
+    expect(missing.status).toBe("unsupported");
+    expect(missing).toHaveProperty("diagnostic", expect.stringContaining("Unsupported"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("browser selector proof preserves a resolution error without retrying", async () => {
+  const graph = createMiddlewareGraphResolver({
+    root: import.meta.dir,
+    runtime: "react",
+    development: false,
+    watched: new Set(),
+  });
+  const resolutionError = new Error("Unsupported middleware path /fixture/server.js");
+  const resolver = spyOn(graph, "resolve").mockRejectedValue(resolutionError);
+  try {
+    expect(await graph.validateBooleanSelector("/fixture/actions.ts", "selector-fixture")).toEqual({
+      status: "unsupported",
+      diagnostic: "Unsupported browser middleware boolean selector",
+      resolutionError,
+    });
+    expect(resolver).toHaveBeenCalledTimes(1);
+  } finally {
+    resolver.mockRestore();
+  }
+});
+
+test.each(["react", "vue", "solid"] as const)(
+  "browser selector proof uses the selected %s runtime parser",
+  async (runtime) => {
+    const root = await mkdtemp(join(tmpdir(), "forge-selector-runtime-"));
+    const importer = join(root, "src", "layers.ts");
+    const source = "export const selected = true;";
+    try {
+      const example = runtime === "react" ? "tanstack-start" : `tanstack-start-${runtime}`;
+      const exampleRequire = createRequire(join(import.meta.dir, "..", example, "package.json"));
+      const runtimeManifest = exampleRequire.resolve(`@tanstack/${runtime}-start/package.json`);
+      await Promise.all([
+        Bun.write(join(root, "package.json"), '{"type":"module"}'),
+        Bun.write(importer, "export {};"),
+        Bun.write(join(root, "src", "selector.ts"), source),
+        mkdir(join(root, "node_modules", "@tanstack"), { recursive: true }),
+      ]);
+      await symlink(
+        resolve(runtimeManifest, ".."),
+        join(root, "node_modules", "@tanstack", `${runtime}-start`),
+        "junction",
+      );
+      if (runtime !== "react") {
+        const app = createRequire(join(root, "package.json"));
+        expect(() => app.resolve("@tanstack/react-start/package.json")).toThrow();
+      }
+      const graph = createMiddlewareGraphResolver({
+        root: await realpath(root),
+        runtime,
+        development: true,
+        watched: new Set(),
+      });
+      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+        status: "supported",
+        identity: await realpath(join(root, "src", "selector.ts")),
+        exportName: "selected",
+        value: true,
+        source,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("browser selector proof watches mapped targets and recovers after invalidation", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".middleware-selector-watch-"));
+  const manifest = join(root, "package.json");
+  const importer = join(root, "src", "layers.ts");
+  const first = join(root, "src", "first.ts");
+  const second = join(root, "src", "second.ts");
+  const provisional = new Set<string>();
+  const watched = new Set<string>();
+  try {
+    await Promise.all([
+      Bun.write(manifest, '{"type":"module","browser":{"./src/selector.ts":"./src/first.ts"}}'),
+      Bun.write(importer, "export {};"),
+      Bun.write(join(root, "src", "selector.ts"), "export const selected = false;"),
+      Bun.write(first, "export const selected = ;"),
+      Bun.write(second, "export const selected = false;"),
+    ]);
+    const graph = createMiddlewareGraphResolver({
+      root: await realpath(root),
+      runtime: "react",
+      development: true,
+      provisional,
+      watched,
+    });
+    const canonicalManifest = await realpath(manifest);
+    const canonicalFirst = await realpath(first);
+    const canonicalSecond = await realpath(second);
+    expect((await graph.validateBooleanSelector(importer, "./selector.ts")).status).toBe(
+      "unsupported",
+    );
+    expect(provisional.has(canonicalManifest)).toBe(true);
+    expect(provisional.has(canonicalFirst)).toBe(true);
+    await Bun.write(first, "export const selected = true;");
+    const initial = await graph.validateBooleanSelector(importer, "./selector.ts");
+    expect(initial).toEqual({
+      status: "supported",
+      identity: canonicalFirst,
+      exportName: "selected",
+      value: true,
+      source: "export const selected = true;",
+    });
+    expect(watched.has(canonicalManifest)).toBe(true);
+    expect(watched.has(canonicalFirst)).toBe(true);
+    await Bun.write(
+      manifest,
+      '{"type":"module","browser":{"./src/selector.ts":"./src/second.ts"}}',
+    );
+    expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+      status: "supported",
+      identity: canonicalSecond,
+      exportName: "selected",
+      value: false,
+      source: "export const selected = false;",
+    });
+    expect(watched.has(canonicalSecond)).toBe(true);
+    expect(provisional.has(canonicalSecond)).toBe(true);
+    await Bun.write(first, "export const selected = false;");
+    expect(initial).toHaveProperty("source", "export const selected = true;");
+    expect((await graph.validateBooleanSelector(importer, "./missing.ts")).status).toBe(
+      "unsupported",
+    );
+    expect(provisional.has(canonicalManifest)).toBe(true);
+    expect(provisional.has(join(await realpath(root), "src", "missing.ts"))).toBe(true);
+    await Bun.write(join(root, "src", "missing.ts"), "export const selected = true;");
+    expect((await graph.validateBooleanSelector(importer, "./missing.ts")).status).toBe(
+      "supported",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bare browser selector watches its importer manifest and recovers after remapping", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".middleware-bare-selector-watch-"));
+  const manifest = join(root, "package.json");
+  const importer = join(root, "src", "layers.ts");
+  const provisional = new Set<string>();
+  const watched = new Set<string>();
+  const mapping = (target: string) =>
+    JSON.stringify({ type: "module", browser: { "selector-watch-fixture": target } });
+  try {
+    await Promise.all([
+      Bun.write(manifest, mapping("./node_modules/selector-first-fixture/index.ts")),
+      Bun.write(importer, "export {};"),
+      Bun.write(
+        join(root, "node_modules", "selector-watch-fixture", "package.json"),
+        '{"main":"./index.js"}',
+      ),
+      Bun.write(
+        join(root, "node_modules", "selector-watch-fixture", "index.js"),
+        "export const selected = false;",
+      ),
+      Bun.write(
+        join(root, "node_modules", "selector-first-fixture", "package.json"),
+        '{"main":"./index.ts"}',
+      ),
+      Bun.write(
+        join(root, "node_modules", "selector-first-fixture", "index.ts"),
+        "export const selected = true;",
+      ),
+      Bun.write(
+        join(root, "node_modules", "selector-second-fixture", "package.json"),
+        '{"main":"./index.ts"}',
+      ),
+      Bun.write(
+        join(root, "node_modules", "selector-second-fixture", "index.ts"),
+        "export const selected = false;",
+      ),
+    ]);
+    const graph = createMiddlewareGraphResolver({
+      root: await realpath(root),
+      runtime: "react",
+      development: true,
+      provisional,
+      watched,
+    });
+    const canonicalManifest = await realpath(manifest);
+    expect((await graph.resolve(importer, "selector-watch-fixture", true)).resolved).toBe(
+      await realpath(join(root, "node_modules", "selector-first-fixture", "index.ts")),
+    );
+    expect(await graph.validateBooleanSelector(importer, "selector-watch-fixture")).toMatchObject({
+      status: "supported",
+      identity: await realpath(join(root, "node_modules", "selector-first-fixture", "index.ts")),
+      value: true,
+    });
+    expect(watched.has(canonicalManifest)).toBe(true);
+    expect(provisional.has(canonicalManifest)).toBe(true);
+    await Bun.write(manifest, mapping("./node_modules/selector-missing-fixture/index.ts"));
+    const failedProvisional = new Set<string>();
+    const failed = createMiddlewareGraphResolver({
+      root: await realpath(root),
+      runtime: "react",
+      development: true,
+      provisional: failedProvisional,
+      watched: new Set(),
+    });
+    expect((await failed.validateBooleanSelector(importer, "selector-watch-fixture")).status).toBe(
+      "unsupported",
+    );
+    expect(failedProvisional.has(canonicalManifest)).toBe(true);
+    await Bun.write(manifest, mapping("./node_modules/selector-second-fixture/index.ts"));
+    expect(await graph.validateBooleanSelector(importer, "selector-watch-fixture")).toMatchObject({
+      status: "supported",
+      identity: await realpath(join(root, "node_modules", "selector-second-fixture", "index.ts")),
+      value: false,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bare browser selector manifest watches stay within the canonical boundary", async () => {
+  const workspace = await mkdtemp(join(import.meta.dir, ".middleware-bare-selector-boundary-"));
+  const root = join(workspace, "app");
+  const outside = join(workspace, "outside");
+  const provisional = new Set<string>();
+  const watched = new Set<string>();
+  try {
+    await Promise.all([
+      Bun.write(join(root, "package.json"), '{"type":"module"}'),
+      Bun.write(join(outside, "package.json"), '{"type":"module"}'),
+      Bun.write(join(outside, "layers.ts"), "export {};"),
+    ]);
+    await symlink(outside, join(root, "escape"), "junction");
+    const graph = createMiddlewareGraphResolver({
+      root: await realpath(root),
+      runtime: "react",
+      development: true,
+      provisional,
+      watched,
+    });
+    await expect(
+      graph.resolve(join(root, "escape", "layers.ts"), "missing-selector", true),
+    ).rejects.toThrow();
+    expect(provisional.has(await realpath(join(outside, "package.json")))).toBe(false);
+    expect(watched.has(await realpath(join(outside, "package.json")))).toBe(false);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("dev rebuilds bare browser selector mappings and recovers from a failed build", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".middleware-bare-selector-dev-"));
+  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const manifest = join(root, "package.json");
+  const mapping = (target: string) =>
+    JSON.stringify({
+      type: "module",
+      browser: { "selector-dev-fixture": `./node_modules/${target}/index.ts` },
+    });
+  let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
+  let socket: WebSocket | undefined;
+  try {
+    await Promise.all(
+      Object.entries({
+        [manifest]: mapping("selector-first-fixture"),
+        [join(root, "forge.config.ts")]:
+          `import { tanstackStartPlugin } from ${JSON.stringify(plugin)}; export default { plugins: [tanstackStartPlugin], server: { port: 0 }, tanstackStart: { rustCompiler: ${JSON.stringify(compilerPath())}, serverFunctionModules: ["src/actions.ts"] } };`,
+        [join(root, "src/router.ts")]:
+          'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+        [join(root, "src/routes/__root.tsx")]:
+          'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });',
+        [join(root, "src/routes/index.tsx")]:
+          'import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });',
+        [join(root, "src/actions.ts")]:
+          'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "selector-dev-fixture"; const client = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { trace: "client:" } })).server(({ context, next }) => next({ context: { trace: context.trace ?? "" } })); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => (context.trace ?? "") + "first"); export const second = createServerFn().middleware([group]).handler(({ context }) => (context.trace ?? "") + "second");',
+        [join(root, "node_modules/selector-dev-fixture/package.json")]: '{"main":"./index.ts"}',
+        [join(root, "node_modules/selector-dev-fixture/index.ts")]: "export const choose = true;",
+        [join(root, "node_modules/selector-first-fixture/package.json")]: '{"main":"./index.ts"}',
+        [join(root, "node_modules/selector-first-fixture/index.ts")]: "export const choose = true;",
+        [join(root, "node_modules/selector-second-fixture/package.json")]: '{"main":"./index.ts"}',
+        [join(root, "node_modules/selector-second-fixture/index.ts")]:
+          "export const choose = false;",
+      }).map(([file, source]) => Bun.write(file, source)),
+    );
+    child = Bun.spawn(
+      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      {
+        cwd: root,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "inherit",
+      },
+    );
+    const deadline = AbortSignal.timeout(90_000);
+    deadline.addEventListener("abort", () => child?.kill(), { once: true });
+    const reader = child.stdout.getReader();
+    let output = "";
+    let url = "";
+    try {
+      while (!url) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error(`Start dev exited before listening: ${output}`);
+        output += new TextDecoder().decode(chunk.value);
+        url = output.match(/http:\/\/\S+/)?.[0] ?? "";
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const client = async () => {
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      const path = html.match(/src="(\/_forge\/start\/client-[\w-]+\.js)"/)?.[1];
+      expect(path).toBeDefined();
+      return await (await fetch(new URL(path!, url))).text();
+    };
+    const before = await client();
+    const endpoint = new URL("/_hmr", url);
+    endpoint.protocol = "ws:";
+    const connection = (socket = new WebSocket(endpoint));
+    await new Promise<void>((resolve, reject) => {
+      connection.addEventListener("open", () => resolve(), { once: true, signal: deadline });
+      deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+    });
+    const change = async (target: string, type: "error" | "update") => {
+      const event = new Promise<MessageEvent>((resolve) =>
+        connection.addEventListener("message", resolve, { once: true, signal: deadline }),
+      );
+      await Bun.write(manifest, mapping(target));
+      const message = await Promise.race([
+        event,
+        Bun.sleep(5000).then(() => {
+          throw new Error(`Timed out waiting for selector ${type}`);
+        }),
+      ]);
+      expect(JSON.parse(message.data).type).toBe(type);
+    };
+    await change("selector-missing-fixture", "error");
+    expect(await client()).toBe(before);
+    await change("selector-second-fixture", "update");
+    expect(await client()).not.toBe(before);
+  } finally {
+    socket?.close();
+    child?.kill();
+    await child?.exited;
+    await rm(root, { recursive: true, force: true });
+  }
+}, 100_000);
 
 test("middleware graph resolution refreshes exports and records safe missing paths", async () => {
   const workspace = await mkdtemp(join(import.meta.dir, ".middleware-resolver-"));
@@ -273,15 +771,11 @@ test.each(["globalThis.__forgeUnprovenPath", "123n"])(
       export const Route = createFileRoute("/")({ loader: () => action(), component: () => <p>ok</p> });
     `,
       );
-      const suffix = process.platform === "win32" ? ".exe" : "";
       await expect(
         buildTanStackStart({
           root,
           outdir: "dist",
-          rustCompiler: join(
-            import.meta.dir,
-            `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-          ),
+          rustCompiler: compilerPath(),
           serverFunctionModules: ["src/actions.ts"],
         }),
       ).rejects.toThrow("Unprovable dynamic middleware import");
@@ -445,11 +939,7 @@ test.each([
       }
     `,
       );
-      const suffix = process.platform === "win32" ? ".exe" : "";
-      const rustCompiler = join(
-        import.meta.dir,
-        `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-      );
+      const rustCompiler = compilerPath();
       Reflect.deleteProperty(globalThis, "middlewareOrder");
       Reflect.deleteProperty(globalThis, "cyclicMiddlewareIdentity");
       Reflect.deleteProperty(globalThis, "cyclicMiddlewareCalled");
@@ -582,12 +1072,7 @@ test("dev watches only the current imported middleware graph and recovers after 
   const missing = join(member, "new-directory", "missing.ts");
   const namedHelper = join(member, "named.ts");
   const dynamicHelper = join(member, "dynamic.ts");
-  const rustCompiler = join(
-    process.env.CARGO_TARGET_DIR ??
-      join(import.meta.dir, "../../crates/forge-start-compiler/target"),
-    "debug",
-    `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-  );
+  const rustCompiler = compilerPath();
   const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const middleware = (value: string) => `
     import { createMiddleware } from "@tanstack/react-start";
@@ -932,10 +1417,7 @@ test.each(["browser traversal", "server traversal", "browser symlink", "server s
         buildTanStackStart({
           root,
           outdir: "dist",
-          rustCompiler: join(
-            import.meta.dir,
-            `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-          ),
+          rustCompiler: compilerPath(),
           serverFunctionModules: ["src/actions.ts"],
           provisionalMiddlewareFiles,
         }),
@@ -1089,10 +1571,7 @@ test.each(["solid", "vue"] as const)(
       const result = await buildTanStackStart({
         root,
         outdir: "dist",
-        rustCompiler: join(
-          import.meta.dir,
-          `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
-        ),
+        rustCompiler: compilerPath(),
         serverFunctionModules: ["src/actions.ts"],
       });
       for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public"))) {
@@ -1214,15 +1693,11 @@ test.each([
         join(root, "src/private-leaf.server.ts"),
         `export const privateValue = () => "private-server-import-graph";`,
       );
-      const suffix = process.platform === "win32" ? ".exe" : "";
       await expect(
         buildTanStackStart({
           root,
           outdir: "dist",
-          rustCompiler: join(
-            import.meta.dir,
-            `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
-          ),
+          rustCompiler: compilerPath(),
           serverFunctionModules: ["src/actions.ts"],
         }),
       ).rejects.toThrow(error);

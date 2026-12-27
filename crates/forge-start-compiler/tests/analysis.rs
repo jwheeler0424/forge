@@ -1,6 +1,7 @@
 use forge_start_compiler::{
     BrowserCallerError, Framework, ServerFunctionCall, ServerFunctionLoweringError,
-    ServerFunctionMethod, SourceSpan, Syntax, UnsupportedServerFunction, analyze_server_functions,
+    ServerFunctionMethod, SourceSpan, Syntax, UnsupportedServerFunction,
+    analyze_imported_middleware_selector, analyze_server_functions,
     analyze_server_functions_for_framework, lower_browser_caller, lower_many_server_functions,
     lower_many_server_functions_for_file, lower_many_server_functions_for_file_for_framework,
     lower_many_server_functions_for_framework, lower_server_provider, lower_ssr_caller,
@@ -2591,6 +2592,38 @@ fn shared_dynamic_ssr_retains_middleware_and_validator_without_browser_leaks() {
 }
 
 #[test]
+fn shared_dynamic_middleware_allows_literal_numeric_indices() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        const client = createMiddleware({ type: 'function' }).client((args) => typeof args.middleware[0].options.middleware[1].options.server);
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const group = createMiddleware({ type: 'function' }).middleware(globalThis.choice ? [client, server] : [server]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let string_indices = source.replace("[0]", "['0']").replace("[1]", "['1']");
+    assert!(lower_many_server_functions_for_file(&string_indices, Syntax::Ts, "action.ts").is_ok());
+    let lowered = lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").unwrap();
+    assert!(!lowered.browser.contains("private-"));
+    assert!(lowered.ssr.contains("private-middleware"));
+    assert!(!lowered.ssr.contains("private-first"));
+    assert!(!lowered.ssr.contains("private-second"));
+    for expression in [
+        "process.getBuiltinModule('module')[0]",
+        "args.middleware[globalThis.index]",
+    ] {
+        let unsafe_source = source.replace(
+            "args.middleware[0].options.middleware[1].options.server",
+            expression,
+        );
+        assert_eq!(
+            lower_many_server_functions_for_file(&unsafe_source, Syntax::Ts, "action.ts"),
+            Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport),
+        );
+    }
+}
+
+#[test]
 fn rejects_shared_dynamic_predicates_in_distinct_action_guards() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
@@ -3265,6 +3298,202 @@ fn shared_dynamic_providers_reject_runtime_imports_without_affecting_isolated_mo
     assert!(nonshared_result.is_ok(), "{nonshared_result:?}");
     let isolated = "import { createServerFn } from '@tanstack/react-start'; import { value } from './benign.server'; export const first = createServerFn().handler(() => value());";
     assert!(lower_many_server_functions_for_file(isolated, Syntax::Ts, "action.ts").is_ok());
+}
+
+fn assert_mapped_selector_preserves_shared_provider(source: &str) {
+    for value in ["true", "false"] {
+        let browser_source = format!("export const enabled = {value};");
+        let synthetic = source.replace(
+            "import { enabled as choice } from './selector';",
+            "const choice = globalThis.__forgeSelector;",
+        );
+        let baseline =
+            lower_many_server_functions_for_file(&synthetic, Syntax::Ts, "src/actions.ts").unwrap();
+        let result = forge_start_compiler::lower_many_mapped_middleware_selector(
+            source,
+            &browser_source,
+            Syntax::Ts,
+            "src/actions.ts",
+            Framework::React,
+        )
+        .unwrap();
+        assert_eq!(result.providers.len(), 2);
+        assert_eq!(
+            result
+                .providers
+                .iter()
+                .map(|provider| &provider.id)
+                .collect::<Vec<_>>(),
+            baseline
+                .providers
+                .iter()
+                .map(|provider| &provider.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(result.browser.contains(&format!("const choice = {value}")));
+        assert!(
+            result.browser.find("const choice").unwrap()
+                < result.browser.find("const client").unwrap()
+        );
+        assert!(!result.browser.contains("./selector"));
+        assert!(!result.browser.contains("private-"));
+        assert!(!result.browser.contains("__forgeSelector"));
+        assert!(!result.ssr.contains("private-"));
+        let prefix = &source[..source.find("export const first").unwrap()];
+        assert!(result.ssr.starts_with(prefix));
+        assert!(result.providers[0].provider.code.starts_with(prefix));
+        assert!(
+            result
+                .ssr
+                .contains("import { enabled as choice } from './selector';")
+        );
+        assert!(
+            result.providers[0]
+                .provider
+                .code
+                .contains("import { enabled as choice } from './selector';")
+        );
+        assert!(
+            result.providers[0]
+                .provider
+                .code
+                .find("./selector")
+                .unwrap()
+                < result.providers[0]
+                    .provider
+                    .code
+                    .find("const client")
+                    .unwrap()
+        );
+        assert!(
+            result.providers[1]
+                .provider
+                .code
+                .contains(&result.providers[0].id)
+        );
+    }
+}
+
+#[test]
+fn mapped_selector_lowering_validates_sources_and_preserves_shared_provider() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { enabled as choice } from './selector';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    assert_mapped_selector_preserves_shared_provider(source);
+    for browser in [
+        "export const other = true;",
+        "export let enabled = true;",
+        "export const enabled = true; sideEffect();",
+        "export const enabled = !false;",
+        "export const enabled = true, other = false;",
+        "const enabled = true; export { enabled };",
+        "export default true;",
+        "export const enabled = true; import './side-effect';",
+        "export const enabled = true; enabled = false;",
+    ] {
+        assert!(
+            forge_start_compiler::lower_many_mapped_middleware_selector(
+                source,
+                browser,
+                Syntax::Ts,
+                "src/actions.ts",
+                Framework::React
+            )
+            .is_err(),
+            "{browser}"
+        );
+    }
+    for escaped in [
+        source.replace("const client =", "console.log(choice); const client ="),
+        source.replace("'private-first'", "choice"),
+        source.replace("choice ? [client]", "choice.value ? [client]"),
+    ] {
+        assert!(
+            forge_start_compiler::lower_many_mapped_middleware_selector(
+                &escaped,
+                "export const enabled = true;",
+                Syntax::Ts,
+                "src/actions.ts",
+                Framework::React
+            )
+            .is_err()
+        );
+    }
+    let import_first = source.replace("import { createMiddleware, createServerFn } from '@tanstack/react-start';\n        import { enabled as choice } from './selector';", "import { enabled as choice } from './selector';\n        import { createMiddleware, createServerFn } from '@tanstack/react-start';");
+    assert!(
+        forge_start_compiler::lower_many_mapped_middleware_selector(
+            &import_first,
+            "export const enabled = false;",
+            Syntax::Ts,
+            "src/actions.ts",
+            Framework::React
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn mapped_selector_keeps_server_secrets_out_of_browser_output() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { enabled as choice } from './selector';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const server = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret: 'private-middleware' } }));
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client, server] : [server]);
+        export const first = createServerFn().middleware([group]).validator((value) => 'private-validator:' + value).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_mapped_middleware_selector(
+        source,
+        "export const enabled = false;",
+        Syntax::Ts,
+        "action.ts",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(!lowered.browser.contains("private-"));
+    assert!(lowered.ssr.contains("private-middleware"));
+    assert!(lowered.ssr.contains("private-validator"));
+    assert!(!lowered.ssr.contains("private-first"));
+    assert!(lowered.providers[0].provider.code.contains("private-first"));
+}
+
+#[test]
+fn imported_selector_proof_does_not_enable_lowering() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { enabled as choice } from './selector';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 1);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+    let plan = {
+        let owned_source = source.to_owned();
+        analyze_imported_middleware_selector(&owned_source, Syntax::Ts, Framework::React).unwrap()
+    };
+    assert_eq!(plan.import_specifier(), "./selector");
+    assert_eq!(plan.imported_name(), "enabled");
+    assert_eq!(plan.local_binding(), "choice");
+    assert_eq!(
+        slice(source, plan.import_span()),
+        "import { enabled as choice } from './selector';"
+    );
+    assert_eq!(slice(source, plan.module_span()), "'./selector'");
+    assert_eq!(slice(source, plan.imported_span()), "enabled");
+    assert_eq!(
+        slice(source, plan.import_specifier_span()),
+        "enabled as choice"
+    );
+    assert_eq!(slice(source, plan.binding_span()), "choice");
+    assert_eq!(plan.selector_spans().len(), 1);
+    assert_eq!(slice(source, plan.selector_spans()[0]), "choice");
+    assert!(lower_many_server_functions_for_file(source, Syntax::Ts, "action.ts").is_err());
 }
 
 #[test]

@@ -509,6 +509,119 @@ fn valid_middleware_import(import: &ImportDeclaration<'_>) -> bool {
         && !specifier.chars().any(char::is_control)
 }
 
+/// Lowers a proven shared imported selector using a validated browser leaf.
+///
+/// The host is responsible for target resolution and graph re-entry checks.
+///
+/// # Errors
+///
+/// Rejects invalid syntax, mismatched exports, and unsupported modules.
+pub fn lower_many_mapped_middleware_selector(
+    source: &str,
+    browser_source: &str,
+    syntax: Syntax,
+    filename: &str,
+    framework: Framework,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let proof =
+        analyze_imported_middleware_selector(source, syntax, framework).ok_or(UnsupportedModule)?;
+    let browser_allocator = Allocator::default();
+    let browser_program = parse_module(&browser_allocator, browser_source, syntax)
+        .map_err(ServerFunctionLoweringError::Syntax)?;
+    module_semantic(&browser_program).map_err(ServerFunctionLoweringError::Syntax)?;
+    if browser_program.hashbang.is_some() || !browser_program.directives.is_empty() {
+        return Err(UnsupportedModule);
+    }
+    let [Statement::ExportDeclaration(export)] = browser_program.body.as_slice() else {
+        return Err(UnsupportedModule);
+    };
+    let Declaration::VariableDeclaration(declaration) = &export.declaration else {
+        return Err(UnsupportedModule);
+    };
+    let [declarator] = declaration.declarations.as_slice() else {
+        return Err(UnsupportedModule);
+    };
+    let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+        return Err(UnsupportedModule);
+    };
+    let Some(Expression::BooleanLiteral(literal)) = &declarator.init else {
+        return Err(UnsupportedModule);
+    };
+    if declaration.kind != VariableDeclarationKind::Const
+        || declaration.declare
+        || binding.name != proof.imported_name()
+    {
+        return Err(UnsupportedModule);
+    }
+
+    let allocator = Allocator::default();
+    let program =
+        parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let _semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    let (start, _) =
+        imported_shared_imports(&program, framework.start_module()).ok_or(UnsupportedModule)?;
+    let local = proof.local_binding();
+    if source_slice(source, proof.binding_span()) != Some(local)
+        || !local.is_ascii()
+        || matches!(local, "eval" | "arguments")
+    {
+        return Err(UnsupportedModule);
+    }
+    let first_export = program
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::ExportDeclaration(export) => Some(export.span.start as usize),
+            _ => None,
+        })
+        .ok_or(UnsupportedModule)?;
+    let prefix = source.get(..first_export).ok_or(UnsupportedModule)?;
+    let import = proof.import_span();
+    let start_end = start.span.end as usize;
+    let mut transformed = source.to_owned();
+    transformed.replace_range(import.start as usize..import.end as usize, "");
+    let insertion = if (import.start as usize) < start_end {
+        start_end - (import.end - import.start) as usize
+    } else {
+        start_end
+    };
+    transformed.insert_str(
+        insertion,
+        &format!("\nconst {local} = globalThis.__forgeSelector;\n"),
+    );
+    let mut lowered = lower_many_server_functions_for_file_for_framework(
+        &transformed,
+        syntax,
+        filename,
+        framework,
+    )?;
+    validate_imported_shared_providers(&lowered)?;
+    lowered.browser = replace_synthetic_middleware(
+        &lowered.browser,
+        syntax,
+        local,
+        &format!("const {local} = {};", literal.value),
+        false,
+        framework.start_module(),
+    )?;
+    lowered.ssr = restore_imported_prefix(
+        &lowered.ssr,
+        syntax,
+        prefix,
+        &format!("{}/ssr-rpc", framework.start_module()),
+    )?;
+    lowered.providers[0].provider.code = restore_imported_prefix(
+        &lowered.providers[0].provider.code,
+        syntax,
+        prefix,
+        &format!("{}/server-rpc", framework.start_module()),
+    )?;
+    validate_imported_generated_modules(&lowered, syntax)?;
+    Ok(lowered)
+}
+
 /// Lowers shared dynamic middleware with one caller-verified imported leaf.
 ///
 /// The caller must supply the browser projection and separately prove any host graph
@@ -935,13 +1048,7 @@ pub fn lower_many_server_functions_for_framework(
         many_module_parts(&program, &semantic, ids.len(), start_module).ok_or(UnsupportedModule)?;
     if !parts.middleware.is_empty() {
         return lower_many_with_middleware(
-            source,
-            syntax,
-            ids,
-            filename,
-            start_module,
-            &semantic,
-            &parts,
+            source, syntax, ids, filename, framework, &semantic, &parts,
         );
     }
     lower_many_without_middleware(
@@ -1758,6 +1865,16 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                 _ => false,
             }
         }
+        _ => has_unproven_member_module_load(node, semantic),
+    })
+}
+
+fn has_unproven_member_module_load(
+    node: &oxc_semantic::AstNode<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let scoping = semantic.scoping();
+    match node.kind() {
         AstKind::StaticMemberExpression(member) => {
             (matches!(member.property.name.as_str(), "require" | "createRequire")
                 && !is_shadowed_runtime_root(&member.object, semantic))
@@ -1776,27 +1893,35 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                     && !matches!(semantic.nodes().ancestor_kinds(node.id())
                         .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                         Some(AstKind::CallExpression(call)) if call.callee.get_inner_expression().span() == member.span))
-                || (matches!(member.property.name.as_str(), "global" | "globalThis" | "process") && is_global_object(&member.object, scoping)
+                || (matches!(
+                    member.property.name.as_str(),
+                    "global" | "globalThis" | "process"
+                ) && is_global_object(&member.object, scoping)
                     && !matches!(semantic.nodes().ancestor_kinds(node.id())
                         .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                         Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
                     && !matches!(semantic.nodes().ancestor_kinds(node.id())
                         .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                         Some(AstKind::ComputedMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span))
-                || (member.property.name == "constructor" && !has_own_primitive_constructor(&member.object))
+                || (member.property.name == "constructor"
+                    && !has_own_primitive_constructor(&member.object))
                 || (member.property.name == "_load"
                     && is_process_module_loader_context(&member.object, scoping))
                 || (member.property.name == "mainModule"
                     && is_process_module_loader_context(&member.object, scoping))
                 || (is_global_object(&member.object, scoping)
-                    && matches!(member.property.name.as_str(), "module" | "eval" | "Function"))
+                    && matches!(
+                        member.property.name.as_str(),
+                        "module" | "eval" | "Function"
+                    ))
         }
         AstKind::ComputedMemberExpression(member) => {
             match member.expression.get_inner_expression() {
                 Expression::StringLiteral(name) => {
                     ((name.value == "require" || name.value == "createRequire")
                         && !is_shadowed_runtime_root(&member.object, semantic)
-                        || (name.value == "constructor" && !has_own_primitive_constructor(&member.object)))
+                        || (name.value == "constructor"
+                            && !has_own_primitive_constructor(&member.object)))
                         || (is_process_module_namespace(&member.object, scoping)
                             && name.value != "Module"
                             && name.value != "builtinModules")
@@ -1813,7 +1938,10 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                             && !matches!(semantic.nodes().ancestor_kinds(node.id())
                                 .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                                 Some(AstKind::CallExpression(call)) if call.callee.get_inner_expression().span() == member.span))
-                        || ((name.value == "global" || name.value == "globalThis" || name.value == "process") && is_global_object(&member.object, scoping)
+                        || ((name.value == "global"
+                            || name.value == "globalThis"
+                            || name.value == "process")
+                            && is_global_object(&member.object, scoping)
                             && !matches!(semantic.nodes().ancestor_kinds(node.id())
                                 .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                                 Some(AstKind::StaticMemberExpression(parent)) if parent.object.get_inner_expression().span() == member.span)
@@ -1829,11 +1957,14 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
                                 || name.value == "eval"
                                 || name.value == "Function"))
                 }
+                Expression::NumericLiteral(_) => {
+                    is_process_module_namespace(&member.object, scoping)
+                }
                 _ => !is_proven_computed_receiver(&member.object, semantic),
             }
         }
         _ => false,
-    })
+    }
 }
 
 fn lower_many_with_middleware(
@@ -1841,12 +1972,13 @@ fn lower_many_with_middleware(
     syntax: Syntax,
     ids: &[(&str, &str)],
     filename: &str,
-    start_module: &str,
+    framework: Framework,
     semantic: &Semantic<'_>,
     parts: &ManyModuleParts<'_, '_>,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
+    let start_module = framework.start_module();
     let scoping = semantic.scoping();
     let start_span = SourceSpan::from_oxc(parts.start_import.span);
     let middleware_factory =
@@ -1896,8 +2028,9 @@ fn lower_many_with_middleware(
             .map_err(ServerFunctionLoweringError::Syntax)?;
         let isolated_semantic =
             module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
-        let plan =
-            isolated_plan(&program, &isolated_semantic, start_module).ok_or(UnsupportedModule)?;
+        let plan = isolated_plan(&program, &isolated_semantic, start_module).ok_or_else(|| {
+            many_isolated_plan_error(source, syntax, framework, ids, parts, share_provider)
+        })?;
         validate_many_client_middleware(&plan, share_provider)?;
         progress.roots += plan.middleware_root_count;
         collect_many_client_bindings(
@@ -1938,14 +2071,29 @@ fn lower_many_with_middleware(
             provider,
         });
     }
-    finish_many_module(
-        source,
-        parts,
-        scoping,
-        (start_span, start_module, &rpc, &rpc_factory),
-        share_provider,
-        progress,
-    )
+    let runtime = (start_span, start_module, rpc.as_str(), rpc_factory.as_str());
+    finish_many_module(source, parts, scoping, runtime, share_provider, progress)
+}
+
+fn many_isolated_plan_error(
+    source: &str,
+    syntax: Syntax,
+    framework: Framework,
+    ids: &[(&str, &str)],
+    parts: &ManyModuleParts<'_, '_>,
+    share_provider: bool,
+) -> ServerFunctionLoweringError {
+    if share_provider
+        && parts.imports.iter().any(|(_, symbol)| symbol.is_some())
+        && ids
+            .iter()
+            .all(|(binding, _)| parts.exports.iter().any(|(_, name, _)| name == binding))
+        && analyze_imported_middleware_selector(source, syntax, framework).is_some()
+    {
+        ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport
+    } else {
+        ServerFunctionLoweringError::UnsupportedModule
+    }
 }
 
 fn emit_shared_ssr_action(
@@ -2827,57 +2975,7 @@ pub fn validate_lowering_graph(
         }
     }
     for module in modules {
-        let allocator = Allocator::default();
-        let program = parse_module(&allocator, module.source, module.syntax)
-            .map_err(ServerFunctionLoweringError::Syntax)?;
-        let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
-        if has_unproven_runtime_module_load(&semantic) {
-            return Err(UnsupportedModule);
-        }
-        let mut imports = HashSet::new();
-        for node in semantic.nodes().iter() {
-            let source = match node.kind() {
-                AstKind::ImportDeclaration(import) if !import.import_kind.is_type() => {
-                    if import.with_clause.is_some() {
-                        return Err(UnsupportedModule);
-                    }
-                    Some(&import.source)
-                }
-                AstKind::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
-                    if export.with_clause.is_some() {
-                        return Err(UnsupportedModule);
-                    }
-                    Some(&export.source)
-                }
-                AstKind::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
-                    if export.with_clause.is_some() {
-                        return Err(UnsupportedModule);
-                    }
-                    Some(&export.source)
-                }
-                _ => None,
-            };
-            if let Some(source) = source {
-                let specifier = source.value.as_str().ok_or(UnsupportedModule)?;
-                if specifier != framework.start_module() {
-                    imports.insert(specifier);
-                }
-            }
-        }
-        let mut seen = HashSet::new();
-        for edge in module.resolutions {
-            if edge.specifier.is_empty()
-                || !seen.insert(edge.specifier)
-                || !imports.contains(edge.specifier)
-                || !indexed.contains_key(edge.browser)
-                || !indexed.contains_key(edge.server)
-            {
-                return Err(UnsupportedModule);
-            }
-        }
-        if seen.len() != imports.len() {
-            return Err(UnsupportedModule);
-        }
+        validate_lowering_graph_module(module, &indexed, framework)?;
     }
     let mut reachable = HashSet::new();
     let mut visited = HashSet::new();
@@ -2896,6 +2994,67 @@ pub fn validate_lowering_graph(
         return Err(UnsupportedModule);
     }
     lower_graph::validate_bindings(modules, entry, framework)?;
+    Ok(())
+}
+
+fn validate_lowering_graph_module(
+    module: &LoweringGraphModule<'_>,
+    indexed: &HashMap<&str, &LoweringGraphModule<'_>>,
+    framework: Framework,
+) -> Result<(), ServerFunctionLoweringError> {
+    use ServerFunctionLoweringError::UnsupportedModule;
+
+    let allocator = Allocator::default();
+    let program = parse_module(&allocator, module.source, module.syntax)
+        .map_err(ServerFunctionLoweringError::Syntax)?;
+    let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
+    if has_unproven_runtime_module_load(&semantic) {
+        return Err(UnsupportedModule);
+    }
+    let mut imports = HashSet::new();
+    for node in semantic.nodes().iter() {
+        let source = match node.kind() {
+            AstKind::ImportDeclaration(import) if !import.import_kind.is_type() => {
+                if import.with_clause.is_some() {
+                    return Err(UnsupportedModule);
+                }
+                Some(&import.source)
+            }
+            AstKind::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
+                if export.with_clause.is_some() {
+                    return Err(UnsupportedModule);
+                }
+                Some(&export.source)
+            }
+            AstKind::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
+                if export.with_clause.is_some() {
+                    return Err(UnsupportedModule);
+                }
+                Some(&export.source)
+            }
+            _ => None,
+        };
+        if let Some(source) = source {
+            let specifier = source.value.as_str().ok_or(UnsupportedModule)?;
+            if specifier != framework.start_module() {
+                imports.insert(specifier);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for edge in module.resolutions {
+        if edge.specifier.is_empty()
+            || !seen.insert(edge.specifier)
+            || !imports.contains(edge.specifier)
+            || !indexed.contains_key(edge.browser)
+            || !indexed.contains_key(edge.server)
+        {
+            return Err(UnsupportedModule);
+        }
+    }
+    if seen.len() != imports.len() {
+        return Err(UnsupportedModule);
+    }
     Ok(())
 }
 
@@ -4619,5 +4778,359 @@ fn syntax_error(diagnostics: Diagnostics) -> AnalysisError {
                     .collect(),
             })
             .collect(),
+    }
+}
+
+/// Owned proof of direct imported selector uses, without generated code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedMiddlewareSelectorPlan {
+    import_specifier: String,
+    imported_name: String,
+    local_binding: String,
+    import_span: SourceSpan,
+    module_span: SourceSpan,
+    imported_span: SourceSpan,
+    import_specifier_span: SourceSpan,
+    binding_span: SourceSpan,
+    selector_spans: Vec<SourceSpan>,
+}
+
+impl ImportedMiddlewareSelectorPlan {
+    /// The imported module specifier.
+    #[must_use]
+    pub fn import_specifier(&self) -> &str {
+        &self.import_specifier
+    }
+    /// The imported name.
+    #[must_use]
+    pub fn imported_name(&self) -> &str {
+        &self.imported_name
+    }
+    /// The local binding name.
+    #[must_use]
+    pub fn local_binding(&self) -> &str {
+        &self.local_binding
+    }
+    /// The entire import declaration.
+    #[must_use]
+    pub fn import_span(&self) -> SourceSpan {
+        self.import_span
+    }
+    /// The module string literal, including quotes.
+    #[must_use]
+    pub fn module_span(&self) -> SourceSpan {
+        self.module_span
+    }
+    /// The imported name in the declaration.
+    #[must_use]
+    pub fn imported_span(&self) -> SourceSpan {
+        self.imported_span
+    }
+    /// The named import specifier, including its alias if present.
+    #[must_use]
+    pub fn import_specifier_span(&self) -> SourceSpan {
+        self.import_specifier_span
+    }
+    /// The local binding in the declaration.
+    #[must_use]
+    pub fn binding_span(&self) -> SourceSpan {
+        self.binding_span
+    }
+    /// The direct selector references in source order.
+    #[must_use]
+    pub fn selector_spans(&self) -> &[SourceSpan] {
+        &self.selector_spans
+    }
+}
+
+/// Prove supported direct imported selector uses without lowering the module.
+///
+/// Returns `None` for invalid syntax or any unsupported or unproven case.
+#[must_use]
+pub fn analyze_imported_middleware_selector(
+    source: &str,
+    syntax: Syntax,
+    framework: Framework,
+) -> Option<ImportedMiddlewareSelectorPlan> {
+    let allocator = Allocator::default();
+    let program = parse_module(&allocator, source, syntax).ok()?;
+    let semantic = module_semantic(&program).ok()?;
+    let scoping = semantic.scoping();
+    if scoping.root_scope_flags().contains_direct_eval()
+        || has_unproven_runtime_module_load(&semantic)
+    {
+        return None;
+    }
+    let export_count = program
+        .body
+        .iter()
+        .filter(|statement| matches!(statement, Statement::ExportDeclaration(_)))
+        .count();
+    let parts = many_module_parts(&program, &semantic, export_count, framework.start_module())?;
+    if !parts.predicates.is_empty() || !parts.shares_provider(&semantic).ok()? {
+        return None;
+    }
+    let mut imports = program.body.iter().filter_map(|statement| match statement {
+        Statement::ImportDeclaration(import) if import.source.value != framework.start_module() => {
+            Some(&**import)
+        }
+        _ => None,
+    });
+    let import = imports.next()?;
+    if imports.next().is_some() || !valid_middleware_import(import) {
+        return None;
+    }
+    let [ImportDeclarationSpecifier::ImportSpecifier(named)] =
+        import.specifiers.as_ref()?.as_slice()
+    else {
+        return None;
+    };
+    if named.import_kind.is_type() || import.source.value.as_str()?.starts_with("@tanstack/") {
+        return None;
+    }
+    let symbol = named.local.symbol_id.get()?;
+    let mut roots = 0;
+    let scope = PredicateScope {
+        scoping,
+        aliases: &parts.predicates,
+    };
+    let analysis = analyze_module(&semantic, framework.start_module());
+    for statement in &program.body {
+        let Statement::ExportDeclaration(export) = statement else {
+            continue;
+        };
+        let (handler, _) = exported_handler(&export.declaration)?;
+        let (factory, array) = isolated_handler_factory(handler, None, &parts.middleware, scope)?;
+        if !analysis
+            .calls
+            .iter()
+            .any(|call| call.call_span == SourceSpan::from_oxc(factory.span))
+        {
+            return None;
+        }
+        let factory_node = semantic.nodes().iter().find(|node| matches!(node.kind(), AstKind::CallExpression(call) if call.node_id.get() == factory.node_id.get()))?;
+        inspect_factory(
+            factory,
+            semantic.nodes().ancestor_kinds(factory_node.id()),
+            true,
+        )
+        .ok()?;
+        roots += array?.symbols.len();
+    }
+    if !parts.middleware_references_are_only_edges(scoping, roots) {
+        return None;
+    }
+    let opaque: Vec<_> = parts
+        .middleware
+        .iter()
+        .filter_map(|binding| binding.nested.as_ref())
+        .flat_map(|array| array.opaque_selectors.iter().copied())
+        .collect();
+    let selector_spans = imported_selector_spans(&semantic, &opaque, symbol)?;
+    Some(ImportedMiddlewareSelectorPlan {
+        import_specifier: import.source.value.as_str()?.to_owned(),
+        imported_name: named.imported.name().to_string(),
+        local_binding: named.local.name.to_string(),
+        import_span: SourceSpan::from_oxc(import.span),
+        module_span: SourceSpan::from_oxc(import.source.span),
+        imported_span: SourceSpan::from_oxc(named.imported.span()),
+        import_specifier_span: SourceSpan::from_oxc(named.span),
+        binding_span: SourceSpan::from_oxc(named.local.span),
+        selector_spans,
+    })
+}
+
+fn imported_selector_spans(
+    semantic: &Semantic<'_>,
+    opaque: &[SourceSpan],
+    symbol: SymbolId,
+) -> Option<Vec<SourceSpan>> {
+    let scoping = semantic.scoping();
+    let mut selector_spans = Vec::new();
+    for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::ComputedMemberExpression(_)
+            | AstKind::ImportExpression(_)
+            | AstKind::Class(_) => {
+                return None;
+            }
+            AstKind::ObjectProperty(property)
+                if !matches!(
+                    property.key,
+                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                ) =>
+            {
+                return None;
+            }
+            AstKind::ObjectPattern(pattern)
+                if pattern.properties.iter().any(|property| {
+                    !matches!(
+                        property.key,
+                        PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                    )
+                }) =>
+            {
+                return None;
+            }
+            AstKind::AssignmentTargetPropertyProperty(property)
+                if !matches!(
+                    property.name,
+                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                ) =>
+            {
+                return None;
+            }
+            AstKind::IdentifierReference(reference) => {
+                let info = scoping.get_reference(reference.reference_id.get()?);
+                if info.is_value() && info.symbol_id().is_none() {
+                    return None;
+                }
+            }
+            AstKind::ConditionalExpression(branch) => {
+                let span = SourceSpan::from_oxc(branch.test.span());
+                if opaque.contains(&span) {
+                    let Expression::Identifier(reference) = branch.test.without_parentheses()
+                    else {
+                        return None;
+                    };
+                    if resolved_symbol(scoping, reference) != Some(symbol) {
+                        return None;
+                    }
+                    selector_spans.push(SourceSpan::from_oxc(reference.span));
+                }
+            }
+            _ => {}
+        }
+    }
+    if selector_spans.is_empty() || selector_spans.len() != opaque.len() {
+        return None;
+    }
+    let references: Vec<_> = scoping.get_resolved_references(symbol).collect();
+    if references.len() != selector_spans.len()
+        || references.iter().any(|reference| {
+            reference.is_write()
+                || !reference.is_value()
+                || !selector_spans.contains(&SourceSpan::from_oxc(
+                    semantic.nodes().get_node(reference.node_id()).span(),
+                ))
+        })
+    {
+        return None;
+    }
+    Some(selector_spans)
+}
+
+#[cfg(test)]
+mod imported_selector_tests {
+    use super::*;
+
+    const SOURCE: &str = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { enabled as choice } from './selector';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 1);
+        export const second = createServerFn().middleware([group]).handler(() => 2);
+    ";
+
+    fn analyze(source: &str) -> Option<ImportedMiddlewareSelectorPlan> {
+        analyze_imported_middleware_selector(source, Syntax::Ts, Framework::React)
+    }
+
+    #[test]
+    fn imported_selector_proves_direct_use_and_owned_spans() {
+        let plan = analyze(SOURCE).expect("direct shared selector");
+        assert_eq!(plan.import_specifier, "./selector");
+        assert_eq!(plan.imported_name, "enabled");
+        assert_eq!(plan.local_binding, "choice");
+        assert_eq!(
+            &SOURCE[plan.import_span.start as usize..plan.import_span.end as usize],
+            "import { enabled as choice } from './selector';"
+        );
+        assert_eq!(
+            &SOURCE[plan.module_span.start as usize..plan.module_span.end as usize],
+            "'./selector'"
+        );
+        assert_eq!(
+            &SOURCE[plan.imported_span.start as usize..plan.imported_span.end as usize],
+            "enabled"
+        );
+        assert_eq!(
+            &SOURCE[plan.import_specifier_span.start as usize
+                ..plan.import_specifier_span.end as usize],
+            "enabled as choice"
+        );
+        assert_eq!(
+            &SOURCE[plan.binding_span.start as usize..plan.binding_span.end as usize],
+            "choice"
+        );
+        assert_eq!(plan.selector_spans.len(), 1);
+        let span = plan.selector_spans[0];
+        assert_eq!(&SOURCE[span.start as usize..span.end as usize], "choice");
+        assert!(analyze(&SOURCE.replace("middleware(choice ?", "middleware((choice) ?")).is_some());
+        assert!(
+            analyze(&SOURCE.replace("handler(() => 1)", "handler((choice) => choice)")).is_some()
+        );
+        let repeated = SOURCE.replace(
+            "choice ? [client] : []",
+            "choice ? [choice ? client : client] : []",
+        );
+        assert_eq!(
+            analyze(&repeated)
+                .expect("repeated selector")
+                .selector_spans
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn imported_selector_rejects_unproven_uses_and_modules() {
+        let invalid = [
+            SOURCE.replace("choice ?", "true ?"),
+            SOURCE.replace("choice ?", "select(choice) ?"),
+            SOURCE.replace("choice ?", "choice.value ?"),
+            SOURCE.replace("choice ?", "choice['value'] ?"),
+            SOURCE.replace("choice ?", "!choice ?"),
+            SOURCE.replace("choice ?", "globalThis.choice ?"),
+            SOURCE
+                .replace("choice ?", "alias ?")
+                .replace("const client =", "let alias = choice; const client ="),
+            SOURCE.replace("const client =", "choice = false; const client ="),
+            SOURCE.replace("const client =", "export { choice }; const client ="),
+            SOURCE.replace("const client =", "eval('choice = false'); const client ="),
+            SOURCE.replace("const client =", "require('./other'); const client ="),
+            SOURCE.replace("next())", "next({ [choice]: true }))"),
+            SOURCE.replace("next())", "next({ ['fixed']: true }))"),
+            SOURCE.replace("({ next })", "({ ['next']: next })"),
+            SOURCE.replace(
+                "handler(() => 1)",
+                "handler(() => { class Local { ['method']() {} } return 1; })",
+            ),
+            SOURCE.replace(
+                "const client =",
+                "import { other } from './other'; const client =",
+            ),
+            SOURCE.replace(
+                "const client =",
+                "import { other } from './selector'; const client =",
+            ),
+            SOURCE.replace("enabled as choice", "enabled as choice, other"),
+            SOURCE.replace("'./selector'", "'@tanstack/react-start'"),
+            SOURCE.replace("handler(() => 1)", "handler(() => choice)"),
+            SOURCE.replace(
+                "handler(() => 1)",
+                "inputValidator(() => choice).handler(() => 1)",
+            ),
+            SOURCE.replace("next())", "next({ context: choice }))"),
+            SOURCE
+                .replace("choice ? [client] : []", "true ? [client] : []")
+                .replace("handler(() => 1)", "handler((choice) => choice ? 1 : 0)"),
+            SOURCE.replace("middleware([group]).handler(() => 2)", "handler(() => 2)"),
+            SOURCE.replace("handler(() => 2)", "unknown(() => 2)"),
+        ];
+        for source in invalid {
+            assert!(analyze(&source).is_none(), "accepted: {source}");
+        }
     }
 }

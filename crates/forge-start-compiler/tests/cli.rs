@@ -28,6 +28,375 @@ fn run(args: &[&str], source: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn selector_frame(source: &str) -> String {
+    format!("FORGE_START_SELECTOR_INPUT 1\n{}\n{source}", source.len())
+}
+
+fn selector_lower_frame(entry: &str, browser: &str) -> String {
+    format!(
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n{} {}\n{entry}{browser}",
+        entry.len(),
+        browser.len()
+    )
+}
+
+const SELECTOR_SOURCE: &str = "// café\nimport { createMiddleware, createServerFn } from '@tanstack/react-start';\nimport { enabled as choice } from './sélector';\nconst client = createMiddleware({ type: 'function' }).client(({ next }) => next());\nconst group = createMiddleware({ type: 'function' }).middleware(choice ? [client] : []);\nexport const first = createServerFn().middleware([group]).handler(() => 'private-first');\nexport const second = createServerFn().middleware([group]).handler(() => 'private-second');";
+
+#[test]
+fn dev_mapped_selector_reports_runtime_import_before_isolation() {
+    let source = r#"import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: "private-selector-before:" } })); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => (context.value ?? "") + "private-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => (context.value ?? "") + "private-second");"#;
+    let proof = run(&["selector-v1", "ts"], selector_frame(source).as_bytes());
+    assert_eq!(
+        proof.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&proof.stderr)
+    );
+    assert!(proof.stdout.starts_with(b"FORGE_START_SELECTOR 1\n"));
+    let mapped = run(
+        &[
+            "lower-selector-v1",
+            "ts",
+            "src/actions.ts",
+            "--framework",
+            "react",
+        ],
+        selector_lower_frame(source, "export const choose = true;").as_bytes(),
+    );
+    assert_eq!(
+        mapped.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&mapped.stderr)
+    );
+    assert!(mapped.stdout.starts_with(b"FORGE_START_LOWER_MANY 1\n"));
+    assert_eq!(
+        forge_start_compiler::lower_many_server_functions_for_file(
+            source,
+            Syntax::Ts,
+            "src/actions.ts"
+        ),
+        Err(
+            forge_start_compiler::ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport
+        ),
+    );
+    let ordinary = run(
+        &["lower-many-v1", "ts", "src/actions.ts"],
+        source.as_bytes(),
+    );
+    assert_eq!(
+        ordinary.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&ordinary.stderr)
+    );
+    assert_eq!(ordinary.stdout, b"");
+    assert_eq!(
+        lower_many_server_functions(
+            source,
+            Syntax::Ts,
+            &[("first", "first_id"), ("other", "second_id")],
+            "src/actions.ts",
+        ),
+        Err(forge_start_compiler::ServerFunctionLoweringError::UnsupportedModule),
+    );
+    for unsupported in [
+        source.replace("const client =", "sideEffect(); const client ="),
+        source.replace("choose ? [client]", "choose.value ? [client]"),
+    ] {
+        let output = run(
+            &["lower-many-v1", "ts", "src/actions.ts"],
+            unsupported.as_bytes(),
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+    }
+}
+
+#[test]
+fn lower_selector_v1_uses_validated_utf8_frame_and_mapped_value() {
+    for (framework, start, value) in [
+        ("react", "react", "true"),
+        ("vue", "vue", "false"),
+        ("solid", "solid", "true"),
+    ] {
+        let entry =
+            SELECTOR_SOURCE.replace("@tanstack/react-start", &format!("@tanstack/{start}-start"));
+        let browser = format!("// café\nexport const enabled = {value};");
+        let output = run(
+            &[
+                "lower-selector-v1",
+                "tsx",
+                "src/actions.ts",
+                "--framework",
+                framework,
+            ],
+            selector_lower_frame(&entry, &browser).as_bytes(),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let selected = match framework {
+            "react" => forge_start_compiler::Framework::React,
+            "vue" => forge_start_compiler::Framework::Vue,
+            _ => forge_start_compiler::Framework::Solid,
+        };
+        let lowered = forge_start_compiler::lower_many_mapped_middleware_selector(
+            &entry,
+            &browser,
+            Syntax::Tsx,
+            "src/actions.ts",
+            selected,
+        )
+        .unwrap();
+        let mut expected = format!(
+            "FORGE_START_LOWER_MANY 1\n{} {} {}\n{}{}",
+            lowered.browser.len(),
+            lowered.ssr.len(),
+            lowered.providers.len(),
+            lowered.browser,
+            lowered.ssr
+        );
+        for provider in lowered.providers {
+            write!(
+                expected,
+                "{} {} {} {}\n{}{}{}{}",
+                provider.binding.len(),
+                provider.id.len(),
+                provider.provider.export_name.len(),
+                provider.provider.code.len(),
+                provider.binding,
+                provider.id,
+                provider.provider.export_name,
+                provider.provider.code
+            )
+            .unwrap();
+        }
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn lower_selector_v1_rejects_bad_frames_and_browser_modules() {
+    for frame in [
+        "FORGE_START_SELECTOR_LOWER_INPUT 2\n0 0\n".to_owned(),
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n1 0\né".to_owned(),
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n0 0\nx".to_owned(),
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n999999999999999999999999 0\n".to_owned(),
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n0 1\né".to_owned(),
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n 0 0\n".to_owned(),
+        selector_lower_frame(SELECTOR_SOURCE, "export const different = true;"),
+        selector_lower_frame(
+            SELECTOR_SOURCE,
+            "export const enabled = true; console.log('secret');",
+        ),
+    ] {
+        let output = run(
+            &[
+                "lower-selector-v1",
+                "ts",
+                "src/actions.ts",
+                "--framework",
+                "react",
+            ],
+            frame.as_bytes(),
+        );
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"");
+    }
+    let oversized = vec![b'x'; MAX_SOURCE_BYTES + 1];
+    for input in [oversized.as_slice(), &[0xff][..]] {
+        let output = run(
+            &[
+                "lower-selector-v1",
+                "ts",
+                "src/actions.ts",
+                "--framework",
+                "react",
+            ],
+            input,
+        );
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"");
+    }
+    for args in [
+        vec!["lower-selector-v1", "ts", "src/actions.ts"],
+        vec![
+            "lower-selector-v1",
+            "ts",
+            "src/actions.ts",
+            "--framework",
+            "unknown",
+        ],
+        vec![
+            "lower-selector-v1",
+            "ts",
+            "src/actions.ts",
+            "--framework",
+            "react",
+            "extra",
+        ],
+    ] {
+        let output = run(
+            &args,
+            selector_lower_frame(SELECTOR_SOURCE, "export const enabled = true;").as_bytes(),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, b"");
+    }
+}
+
+#[test]
+fn lower_selector_v1_accepts_the_maximum_framed_input() {
+    let header = "FORGE_START_SELECTOR_LOWER_INPUT 1\n";
+    let browser_len = MAX_SOURCE_BYTES
+        - header.len()
+        - SELECTOR_SOURCE.len().to_string().len()
+        - 1
+        - 7
+        - 1
+        - SELECTOR_SOURCE.len();
+    let mut browser = "export const enabled = true;".to_owned();
+    browser.push_str(&" ".repeat(browser_len - browser.len()));
+    let frame = selector_lower_frame(SELECTOR_SOURCE, &browser);
+    assert_eq!(frame.len(), MAX_SOURCE_BYTES);
+    let output = run(
+        &[
+            "lower-selector-v1",
+            "ts",
+            "src/actions.ts",
+            "--framework",
+            "react",
+        ],
+        frame.as_bytes(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.starts_with(b"FORGE_START_LOWER_MANY 1\n"));
+}
+
+#[test]
+fn selector_v1_returns_versioned_owned_proof_with_byte_spans() {
+    let output = run(
+        &["selector-v1", "ts"],
+        selector_frame(SELECTOR_SOURCE).as_bytes(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let span = |text: &str| {
+        let start = SELECTOR_SOURCE.find(text).unwrap();
+        format!("{start} {}\n", start + text.len())
+    };
+    let expected = format!(
+        "FORGE_START_SELECTOR 1\n{} {} {} 1\n{}{}{}{}{}{}{}{}{}",
+        "./sélector".len(),
+        "enabled".len(),
+        "choice".len(),
+        span("import { enabled as choice } from './sélector';"),
+        span("'./sélector'"),
+        span("enabled"),
+        span("enabled as choice"),
+        span("choice"),
+        {
+            let start = SELECTOR_SOURCE.find("middleware(choice ?").unwrap() + "middleware(".len();
+            format!("{start} {}\n", start + "choice".len())
+        },
+        "./sélector",
+        "enabled",
+        "choice"
+    );
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+}
+
+#[test]
+fn selector_v1_rejects_unsafe_sources_without_private_diagnostics() {
+    for source in [
+        SELECTOR_SOURCE.replace("choice ?", "choice.value ?"),
+        SELECTOR_SOURCE.replace("const client =", "choice = false; const client ="),
+        SELECTOR_SOURCE.replace("const client =", "eval('private-secret'); const client ="),
+        format!("{SELECTOR_SOURCE}\nconst broken = 'private-secret"),
+    ] {
+        let output = run(&["selector-v1", "ts"], selector_frame(&source).as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        assert_eq!(output.stderr, b"unsupported imported middleware selector\n");
+    }
+}
+
+#[test]
+fn selector_v1_supports_frameworks_and_repeated_selectors() {
+    let source = SELECTOR_SOURCE
+        .replace("@tanstack/react-start", "@tanstack/vue-start")
+        .replace(
+            "choice ? [client] : []",
+            "choice ? [choice ? client : client] : []",
+        );
+    let frame = selector_frame(&source);
+    let output = run(
+        &["selector-v1", "tsx", "--framework", "vue"],
+        frame.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("FORGE_START_SELECTOR 1\n11 7 6 2\n")
+    );
+    let output = run(&["selector-v1", "tsx"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let output = run(&["selector-v1", "ts", "extra"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn selector_v1_rejects_invalid_frames_and_oversized_input() {
+    for frame in [
+        "FORGE_START_SELECTOR_INPUT 2\n0\n".to_owned(),
+        "FORGE_START_SELECTOR_INPUT 1\n2\néx".to_owned(),
+        "FORGE_START_SELECTOR_INPUT 1\n1\né".to_owned(),
+        "FORGE_START_SELECTOR_INPUT 1\n999999999999999999999999999\n".to_owned(),
+        "FORGE_START_SELECTOR_INPUT 1\n 0\n".to_owned(),
+        "FORGE_START_SELECTOR_INPUT 1\n0 0\n".to_owned(),
+        format!("FORGE_START_SELECTOR_INPUT 1\n{}\n", "0".repeat(101)),
+    ] {
+        let output = run(&["selector-v1", "ts"], frame.as_bytes());
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+    }
+    let output = run(&["selector-v1", "ts"], &vec![b'x'; MAX_SOURCE_BYTES + 1]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"");
+    let output = run(&["selector-v1", "ts"], b"\xff");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn selector_v1_accepts_the_maximum_framed_input() {
+    let source_len = MAX_SOURCE_BYTES - "FORGE_START_SELECTOR_INPUT 1\n".len() - 8;
+    let mut source = SELECTOR_SOURCE.to_owned();
+    source.push_str(&" ".repeat(source_len - source.len()));
+    let frame = selector_frame(&source);
+    assert_eq!(frame.len(), MAX_SOURCE_BYTES);
+    let output = run(&["selector-v1", "ts"], frame.as_bytes());
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.starts_with(b"FORGE_START_SELECTOR 1\n"));
+}
+
 #[test]
 fn lower_many_imported_middleware_uses_many_frame() {
     let source = r"
@@ -98,7 +467,7 @@ fn lower_many_imported_middleware_uses_many_frame() {
     ] {
         let output = run(&args, source.as_bytes());
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
     let invalid = source.replace("[client, external]", "[external, external]");
     let output = run(
@@ -111,7 +480,7 @@ fn lower_many_imported_middleware_uses_many_frame() {
         invalid.as_bytes(),
     );
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
 }
 
 #[test]
@@ -134,7 +503,7 @@ fn lowering_graph_unrelated_import_does_not_report_shared_dynamic_middleware() {
     );
     let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("Unsupported isolated server function module"));
     assert!(!diagnostic.contains("shared dynamic"), "{diagnostic}");
@@ -152,7 +521,7 @@ fn lowering_graph_invalid_binding_fails_without_output() {
     );
     let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate export"));
 }
 
@@ -222,11 +591,11 @@ fn lowering_graph_reports_unsupported_imports_with_entry() {
         }
     }
     let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.status.code(), Some(6));
+    assert_eq!(output.stdout, b"");
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains(entry));
-    assert!(diagnostic.contains("Unsupported isolated server function module"));
+    assert!(diagnostic.contains("shared dynamic middleware cannot use runtime imports"));
     assert!(diagnostic.contains("experimental graph validation succeeded"));
     assert!(diagnostic.contains("ordinary entry lowering failed"));
     assert!(diagnostic.contains("target assignments are not used for emission"));
@@ -271,14 +640,14 @@ fn shared_dynamic_lowering_graph_remains_fail_closed() {
     let output = run(&["lower-graph-v1", "ts"], frame.as_bytes());
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(6),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("Unsupported isolated server function module")
+            .contains("shared dynamic middleware cannot use runtime imports")
     );
     for invalid in [
         frame.replacen("INPUT 1", "INPUT 2", 1),
@@ -287,7 +656,7 @@ fn shared_dynamic_lowering_graph_remains_fail_closed() {
     ] {
         let output = run(&["lower-graph-v1", "ts"], invalid.as_bytes());
         assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
 }
 
@@ -322,11 +691,11 @@ fn lowering_graph_frame_matches_existing_lowering_for_an_isolated_action() {
     ] {
         let output = run(&["lower-graph-v1", "ts"], invalid.as_bytes());
         assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
     let wrong_syntax = run(&["lower-graph-v1", "tsx"], frame.as_bytes());
     assert_eq!(wrong_syntax.status.code(), Some(1));
-    assert!(wrong_syntax.stdout.is_empty());
+    assert_eq!(wrong_syntax.stdout, b"");
 }
 
 #[test]
