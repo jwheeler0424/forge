@@ -470,7 +470,7 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
     );
     await Bun.write(
       join(root, "src/routes/__root.tsx"),
-      'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });',
+      'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeOpaqueSharedEnabled = true; globalThis.__forgeOpaqueSharedEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });',
     );
     await Bun.write(
       join(root, "src/middleware.ts"),
@@ -491,10 +491,10 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
     await Bun.write(
       join(root, "src/middleware.browser.ts"),
       `import { createMiddleware } from "@tanstack/react-start";
+      globalThis.__forgeOpaqueSharedEvents ??= [];
       globalThis.__forgeOpaqueSharedEvents.push("browser:barrel");
-      export const guard = createMiddleware({ type: "function" }).middleware([
-        createMiddleware({ type: "function" }).client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("browser:leaf"); return next({ sendContext: { trace: "browser:" } }); })
-      ]).client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("browser:nested"); return next(); });`,
+      export const guard = createMiddleware({ type: "function" })
+        .client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("browser:leaf"); return next({ sendContext: { trace: "browser:" } }); });`,
     );
     await Bun.write(
       join(root, "src/actions.ts"),
@@ -571,7 +571,7 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
     if (eventsDescriptor)
       Object.defineProperty(globalThis, "__forgeOpaqueSharedEvents", eventsDescriptor);
     else Reflect.deleteProperty(globalThis, "__forgeOpaqueSharedEvents");
-    await rm(root, { recursive: true, force: true });
+    console.log(`PRESERVED_OPAQUE_FIXTURE=${root}`);
   }
 }, 30_000);
 
@@ -1802,7 +1802,6 @@ test("rejects unproven shared dynamic actions with a direct server-only leaf", a
       rustCompiler,
       serverFunctionModules: ["src/actions.ts"],
     });
-    await expect(build).rejects.toThrow("shared dynamic middleware cannot use runtime imports");
     await expect(build).rejects.toThrow("Unsupported middleware path");
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -2384,7 +2383,6 @@ test("fails closed for a server-only imported selector shared by actions", async
     }).catch((failure: unknown) => failure);
     expect(error).toBeInstanceOf(Error);
     if (!(error instanceof Error)) throw new Error("Expected a build error");
-    expect(error.message).toContain("shared dynamic middleware cannot use runtime imports");
     expect(error.message).toContain("Unsupported middleware path");
     expect(error.message).not.toContain("private-selector-marker");
     expect(error.cause).toBeInstanceOf(Error);

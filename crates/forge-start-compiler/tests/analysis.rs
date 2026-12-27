@@ -1131,8 +1131,9 @@ fn shared_dynamic_imported_middleware_accepts_opaque_external_graph() {
     let bounded = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';
         import { guard as external } from './opaque-layers';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
         const choice = globalThis.choice;
-        const group = createMiddleware({ type: 'function' }).middleware(choice ? [external] : [external]);
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [external, client] : [client]);
         export const first = createServerFn().middleware([group]).handler(() => 'private-first');
         export const second = createServerFn().middleware([group]).handler(() => 'private-second');
     ";
@@ -1159,7 +1160,9 @@ fn shared_dynamic_imported_middleware_accepts_opaque_external_graph() {
         "src/actions.ts",
         Framework::React,
     );
-    fallback.unwrap();
+    let fallback = fallback.unwrap();
+    assert!(fallback.browser.contains("forge-start:middleware:opaque"));
+    assert!(fallback.ssr.contains("'./opaque-layers'"));
 }
 
 #[test]

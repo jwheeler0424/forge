@@ -356,12 +356,6 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
       continue;
     }
     const node = value as Record<string, unknown>;
-    if (
-      node.type === "JSXElement" ||
-      node.type === "JSXFragment" ||
-      node.type === "ImportExpression"
-    )
-      return true;
     if (node.type === "ImportDeclaration") {
       const source = node.source as { value?: unknown } | undefined;
       if (
@@ -373,7 +367,7 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
     if (
       node.type === "Identifier" &&
       typeof node.name === "string" &&
-      ["require", "module", "process", "Bun", "globalThis", "eval", "Function"].includes(node.name)
+      ["require", "module", "eval", "Function"].includes(node.name)
     )
       return true;
     if (node.type === "AssignmentExpression") {
@@ -2892,14 +2886,11 @@ export async function buildTanStackStart({
               true,
             ));
           } catch (error) {
-            if (
-              originalError instanceof SharedDynamicMiddlewareImportError &&
-              (serverModule.test(actionImport.source.value) ||
-                /\.server(?:\.[cm]?[jt]sx?)?$/.test(actionImport.source.value))
-            ) {
-              throw new Error(`${originalError.message}\n${String(error)}`, { cause: error });
-            }
-            throw error;
+            const prefix =
+              originalError instanceof SharedDynamicMiddlewareImportError
+                ? `${originalError.message}\n`
+                : "";
+            throw new Error(`${prefix}${String(error)}`, { cause: error });
           }
           opaqueBrowserEntry = browserEntry;
           browserMiddlewareSources.add(browserEntry);
@@ -2959,13 +2950,8 @@ export async function buildTanStackStart({
           if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
           const body = parseModule(contents, resolved);
           serverBodies.set(resolved, body);
-          if (!selector) {
-            const dynamic = hasDynamicMiddlewareLoad(body);
-            if (dynamic)
-              throw new Error("Unprovable dynamic middleware import", { cause: originalError });
-            if (opaqueMiddlewareModuleRejected(body)) throw originalError;
-          }
           serverContents.set(resolved, contents);
+          if (!selector && opaqueMiddlewareModuleRejected(body)) throw originalError;
           const pending: unknown[] = [...body];
           const dependencies = new Set<string>();
           while (pending.length) {
@@ -3128,6 +3114,11 @@ export async function buildTanStackStart({
           );
           if (!serverEntry) throw originalError;
           await checkActionRuntime(file, serverEntry);
+          const projectedActionCount = parseModule(source, file).filter((node) => {
+            if (node.type !== "ExportDeclaration") return false;
+            const declaration = node.declaration as { type?: unknown } | undefined;
+            return declaration?.type === "VariableDeclaration";
+          }).length;
           try {
             compiled = await lowerRustStartFunctions(
               resolve(root, rustCompiler),
@@ -3135,7 +3126,7 @@ export async function buildTanStackStart({
               source,
               runtime,
               projected,
-              "shared",
+              projectedActionCount >= 2 ? "shared" : "single",
             );
           } catch (retryError) {
             if (

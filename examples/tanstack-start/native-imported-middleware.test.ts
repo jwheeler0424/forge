@@ -1617,7 +1617,7 @@ test.each([
     name: "unresolved cyclic reexports",
     layers: `export { guard as layer } from "./middleware";`,
     middleware: `export { layer as guard } from "./layers";`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
     name: "mutable middleware",
@@ -1625,7 +1625,7 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export let guard = createMiddleware({ type: "function" }).client(({ next }) => next());
       guard = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
     name: "opaque middleware factory",
@@ -1656,7 +1656,7 @@ test.each([
     layers: `export * from "./middleware"; export * from "./other";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const layer = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
     name: "duplicate middleware references",
