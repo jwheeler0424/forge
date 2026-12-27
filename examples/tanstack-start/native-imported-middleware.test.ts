@@ -1633,26 +1633,26 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       const makeGuard = () => createMiddleware({ type: "function" }).client(({ next }) => next());
       export const guard = makeGuard();`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
-    name: "cyclic middleware graph",
+    name: "reentrant opaque middleware graph",
     layers: `export { guard as layer } from "./middleware";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const guard = createMiddleware({ type: "function" }).middleware([guard]).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
-    name: "private server import graph",
+    name: "server-only opaque private import graph without browser mapping",
     layers: `export { guard as layer } from "./middleware";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       import { privateValue } from "./private.server";
       export const guard = createMiddleware({ type: "function" })
         .server(({ next }) => next({ context: { value: privateValue() } }));`,
-    error: "Forge Rust compiler could not project middleware layer",
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
-    name: "ambiguous star reexports",
+    name: "dynamic ambiguous opaque barrel reexports",
     layers: `export * from "./middleware"; export * from "./other";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const layer = createMiddleware({ type: "function" }).client(({ next }) => next());`,

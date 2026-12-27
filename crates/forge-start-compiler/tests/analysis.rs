@@ -1107,6 +1107,62 @@ fn shared_dynamic_imported_middleware_uses_projected_browser_and_shared_provider
 }
 
 #[test]
+fn shared_dynamic_imported_middleware_accepts_opaque_external_graph() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as external } from './opaque-layers';
+        const choices = [[external], [{ get guard() { return external; } }]];
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(
+            choice ? choices[0] : choices[1]
+        );
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    );
+    assert_eq!(lowered, Err(ServerFunctionLoweringError::UnsupportedModule));
+
+    let bounded = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as external } from './opaque-layers';
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [external] : [external]);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let lowered = forge_start_compiler::lower_many_imported_middleware_actions(
+        bounded,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(!lowered.browser.contains("'./opaque-layers'"));
+    assert!(lowered.ssr.contains("'./opaque-layers'"));
+    assert!(lowered.providers[0].provider.code.contains("'./opaque-layers'"));
+
+    let fallback = forge_start_compiler::lower_many_server_functions_for_framework(
+        bounded,
+        Syntax::Ts,
+        &[
+            ("first", "c3JjL2FjdGlvbnMudHMAZmlyc3Q"),
+            ("second", "c3JjL2FjdGlvbnMudHMAc2Vjb25k"),
+        ],
+        "src/actions.ts",
+        Framework::React,
+    );
+    fallback.unwrap();
+}
+
+#[test]
 fn shared_dynamic_imported_middleware_preserves_import_and_declaration_order() {
     let source = r"
         import { guard as external } from './layers';

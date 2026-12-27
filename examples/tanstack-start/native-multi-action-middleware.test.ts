@@ -298,7 +298,8 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
     })) {
       expect(asset).not.toMatch(/\.map$/i);
       const contents = await Bun.file(join(root, "dist/public", asset)).text();
-      expect(contents).not.toMatch(/private-(middleware|client-server|first|second)/);
+      const privateLeak = contents.match(/private-(middleware|client-server|first|second)/)?.[0];
+      if (privateLeak) throw new Error(`Private browser source leaked in ${asset}: ${privateLeak}`);
       if (asset.endsWith(".js")) {
         clientScripts.push(asset);
       }
@@ -352,6 +353,224 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
     if (eventsDescriptor)
       Object.defineProperty(globalThis, "__forgeSharedImportedEvents", eventsDescriptor);
     else Reflect.deleteProperty(globalThis, "__forgeSharedImportedEvents");
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("uses native shared imported lowering without middleware AST projection", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-opaque-"));
+  const originalSpawn = Bun.spawn.bind(Bun);
+  const calls: string[] = [];
+  const source =
+    'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { guard } from "./opaque"; const choice = globalThis.__forgeOpaqueChoice; const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + "-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + "-second");';
+  const browser =
+    'export const first = async () => "browser-first"; export const second = async () => "browser-second";';
+  const ssr =
+    'export const first = async () => "server-first"; export const second = async () => "server-second";';
+  const providerRows = ["first", "second"]
+    .map((binding) => {
+      const fields = [
+        binding,
+        Buffer.from(`src/actions.ts\0${binding}`).toString("base64url"),
+        "provide",
+        'export const provide = () => ({ value: "server" });',
+      ];
+      return `${fields.map((field) => Buffer.byteLength(field)).join(" ")}\n${fields.join("")}`;
+    })
+    .join("");
+  const lowered = `FORGE_START_LOWER_MANY 1\n${Buffer.byteLength(browser)} ${Buffer.byteLength(ssr)} 2\n${browser}${ssr}${providerRows}`;
+  const spawn = spyOn(Bun, "spawn").mockImplementation(
+    new Proxy(originalSpawn, {
+      apply(target, thisArg, args) {
+        const [command, options] = args;
+        if (!Array.isArray(command)) return Reflect.apply(target, thisArg, args);
+        calls.push(command[1] ?? "unknown");
+        if (command[1] === "lower-many-v1")
+          return originalSpawn(
+            [process.execPath, "--no-env-file", "-e", "process.exit(6);"],
+            options,
+          );
+        if (command[1] === "lower-many-imported-v1")
+          return originalSpawn(
+            [
+              process.execPath,
+              "--no-env-file",
+              "-e",
+              `process.stdout.write(${JSON.stringify(lowered)});`,
+            ],
+            options,
+          );
+        if (command[1] === "graph-v1" || command[1] === "middleware-v1")
+          return originalSpawn(
+            [process.execPath, "--no-env-file", "-e", "process.exit(99);"],
+            options,
+          );
+        return Reflect.apply(target, thisArg, args);
+      },
+    }),
+  );
+  try {
+    await Promise.all(
+      Object.entries({
+        "package.json": '{"type":"module","browser":{"./src/opaque.ts":"./src/opaque.client.ts"}}',
+        "src/router.ts":
+          'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+        "src/routes/__root.tsx":
+          'import { createRootRoute, Outlet } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <Outlet/> });',
+        "src/routes/index.tsx":
+          'import { createFileRoute } from "@tanstack/react-router"; export const Route = createFileRoute("/")({ component: () => null });',
+        "src/actions.ts": source,
+        "src/opaque.ts": 'export { guard } from "./opaque.impl";',
+        "src/opaque.impl.ts":
+          'import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { value: "opaque-private" } }));',
+        "src/opaque.client.ts":
+          'import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next());',
+      }).map(([file, contents]) => Bun.write(join(root, file), contents)),
+    );
+    const result = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      rustCompiler,
+      serverFunctionModules: ["src/actions.ts"],
+    });
+    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(true);
+    expect(calls).toContain("lower-many-imported-v1");
+    expect(calls).not.toContain("graph-v1");
+    expect(calls).not.toContain("middleware-v1");
+    expect(result.serverEntry).toBe(join(root, "dist/server.mjs"));
+  } finally {
+    spawn.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("runs a native opaque shared middleware barrel across SSR, browser RPC, and providers", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".native-opaque-shared-barrel-"));
+  const enabledDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "__forgeOpaqueSharedEnabled",
+  );
+  const eventsDescriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeOpaqueSharedEvents");
+  try {
+    Object.defineProperty(globalThis, "__forgeOpaqueSharedEnabled", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(globalThis, "__forgeOpaqueSharedEvents", {
+      configurable: true,
+      value: [],
+    });
+    await Bun.write(
+      join(root, "package.json"),
+      '{"type":"module","browser":{"./src/middleware.ts":"./src/middleware.browser.ts"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+    );
+    await Bun.write(
+      join(root, "src/routes/__root.tsx"),
+      'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; export const Route = createRootRoute({ component: () => <html><head/><body><Outlet/><Scripts/></body></html> });',
+    );
+    await Bun.write(
+      join(root, "src/middleware.ts"),
+      'export { guard } from "./middleware.server";',
+    );
+    await Bun.write(
+      join(root, "src/middleware.server.ts"),
+      `import { createMiddleware } from "@tanstack/react-start";
+      globalThis.__forgeOpaqueSharedEvents.push("server:barrel");
+      export let privateOpaqueMutable = "private-opaque-mut-before";
+      privateOpaqueMutable = "private-opaque-mut-after";
+      const leaf = createMiddleware({ type: "function" })
+        .client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("server:leaf-client"); return next({ sendContext: { trace: "ssr:" } }); })
+        .server(({ context, next }) => { globalThis.__forgeOpaqueSharedEvents.push("server:leaf-server"); return next({ context: { trace: context.trace + "private-opaque-leaf:" } }); });
+      export const guard = createMiddleware({ type: "function" }).middleware([leaf])
+        .server(({ context, next }) => { globalThis.__forgeOpaqueSharedEvents.push("server:nested"); return next({ context: { trace: context.trace + "private-opaque-nested:" } }); });`,
+    );
+    await Bun.write(
+      join(root, "src/middleware.browser.ts"),
+      `import { createMiddleware } from "@tanstack/react-start";
+      globalThis.__forgeOpaqueSharedEvents.push("browser:barrel");
+      export const guard = createMiddleware({ type: "function" }).middleware([
+        createMiddleware({ type: "function" }).client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("browser:leaf"); return next({ sendContext: { trace: "browser:" } }); })
+      ]).client(({ next }) => { globalThis.__forgeOpaqueSharedEvents.push("browser:nested"); return next(); });`,
+    );
+    await Bun.write(
+      join(root, "src/actions.ts"),
+      `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+      import { guard } from "./middleware";
+      const choice = globalThis.__forgeOpaqueSharedEnabled;
+      const group = createMiddleware({ type: "function" }).middleware(choice ? [guard] : []);
+      export const first = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-opaque-first");
+      export const second = createServerFn().middleware([group]).handler(({ context }) => context.trace + "private-opaque-second");`,
+    );
+    await Bun.write(
+      join(root, "src/routes/index.tsx"),
+      `import { useEffect, useState } from "react";
+      import { createFileRoute } from "@tanstack/react-router";
+      import { first, second } from "../actions";
+      export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: Page });
+      function Page() { const values = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second()].join("|"))}>Run</button><output>{result}</output></>; }`,
+    );
+
+    const result = await buildTanStackStart({
+      root,
+      outdir: "dist",
+      rustCompiler,
+      serverFunctionModules: ["src/actions.ts"],
+    });
+
+    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(true);
+    for await (const asset of new Bun.Glob("**/*").scan({
+      cwd: join(root, "dist/public"),
+      onlyFiles: true,
+    })) {
+      if (/\.map$/i.test(asset)) continue;
+      const source = await Bun.file(join(root, "dist/public", asset)).text();
+      expect(source).not.toMatch(/private-opaque-(mut|leaf|nested|first|second)/);
+    }
+
+    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+    const response = await handler.fetch(new Request("http://localhost/"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(
+      "ssr:private-opaque-leaf:private-opaque-nested:private-opaque-first|ssr:private-opaque-leaf:private-opaque-nested:private-opaque-second",
+    );
+    expect(Reflect.get(globalThis, "__forgeOpaqueSharedEvents")).toEqual([
+      "server:barrel",
+      "server:leaf-client",
+      "server:leaf-server",
+      "server:nested",
+      "server:leaf-client",
+      "server:leaf-server",
+      "server:nested",
+    ]);
+
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
+    try {
+      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await browser.navigate(server.url.href);
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
+      );
+      await browser.click("#run");
+      await browser.evaluate(
+        `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent !== "waiting") return resolve(true); if (performance.now() > deadline) return reject(new Error("Opaque actions did not finish")); requestAnimationFrame(check); } check(); })`,
+      );
+      expect(await browser.evaluate("document.querySelector('output').textContent")).toBe(
+        "browser:private-opaque-leaf:private-opaque-nested:private-opaque-first|browser:private-opaque-leaf:private-opaque-nested:private-opaque-second",
+      );
+    } finally {
+      await server.stop(true);
+    }
+  } finally {
+    if (enabledDescriptor)
+      Object.defineProperty(globalThis, "__forgeOpaqueSharedEnabled", enabledDescriptor);
+    else Reflect.deleteProperty(globalThis, "__forgeOpaqueSharedEnabled");
+    if (eventsDescriptor)
+      Object.defineProperty(globalThis, "__forgeOpaqueSharedEvents", eventsDescriptor);
+    else Reflect.deleteProperty(globalThis, "__forgeOpaqueSharedEvents");
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);

@@ -314,6 +314,99 @@ function safeSharedMiddlewareLeaf(body: MiddlewareSyntax[], runtime: StartFramew
   );
 }
 
+function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
+  const pending: unknown[] = [...body];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      pending.push(...value);
+      continue;
+    }
+    const node = value as Record<string, unknown>;
+    if (node.type === "ImportExpression") return true;
+    const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
+    if (
+      node.type === "CallExpression" &&
+      ((callee?.type === "Identifier" &&
+        ["require", "eval", "Function"].includes(String(callee.name))) ||
+        (callee?.type === "MemberExpression" &&
+          (callee.object as { type?: unknown; name?: unknown } | undefined)?.type ===
+            "Identifier" &&
+          ["globalThis", "process", "Bun"].includes(
+            String((callee.object as { name?: unknown }).name),
+          )))
+    )
+      return true;
+    for (const [key, child] of Object.entries(node)) {
+      if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+        pending.push(child);
+    }
+  }
+  return false;
+}
+
+function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
+  const pending: unknown[] = [...body];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      pending.push(...value);
+      continue;
+    }
+    const node = value as Record<string, unknown>;
+    if (
+      node.type === "JSXElement" ||
+      node.type === "JSXFragment" ||
+      node.type === "ImportExpression"
+    )
+      return true;
+    if (node.type === "ImportDeclaration") {
+      const source = node.source as { value?: unknown } | undefined;
+      if (
+        typeof source?.value === "string" &&
+        (/^(?:node:|bun:)/.test(source.value) || builtinModules.includes(source.value))
+      )
+        return true;
+    }
+    if (
+      node.type === "Identifier" &&
+      typeof node.name === "string" &&
+      ["require", "module", "process", "Bun", "globalThis", "eval", "Function"].includes(node.name)
+    )
+      return true;
+    if (node.type === "AssignmentExpression") {
+      const left = node.left as Record<string, unknown> | undefined;
+      if (
+        left?.type === "MemberExpression" &&
+        (left.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
+        ((left.object as Record<string, unknown>).name === "globalThis" ||
+          (left.object as Record<string, unknown>).name === "process")
+      )
+        return true;
+    }
+    const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
+    if (
+      node.type === "CallExpression" &&
+      ((callee?.type === "Identifier" &&
+        ["require", "eval", "Function"].includes(String(callee.name))) ||
+        (callee?.type === "MemberExpression" &&
+          (callee.object as { type?: unknown; name?: unknown } | undefined)?.type ===
+            "Identifier" &&
+          ["globalThis", "process", "Bun"].includes(
+            String((callee.object as { name?: unknown }).name),
+          )))
+    )
+      return true;
+    for (const [key, child] of Object.entries(node)) {
+      if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+        pending.push(child);
+    }
+  }
+  return false;
+}
+
 const namespace = "forge-start";
 const clientEntryId = "forge-start:client";
 const serverEntryId = "forge-start:server";
@@ -2782,68 +2875,8 @@ export async function buildTanStackStart({
             selector = candidate;
           }
         }
-        const graph = new Map<
-          string,
-          {
-            id: string;
-            source: string;
-            resolutions: { specifier: string; target: string; literals: string[] }[];
-          }
-        >();
-        let graphBytes = 0;
-        const discoverMiddleware = async (
-          importer: string,
-          specifier: string,
-          packageRoot?: string,
-        ): Promise<string> => {
-          const resolvedDependency = await middlewareResolver.resolve(
-            importer,
-            specifier,
-            true,
-            packageRoot,
-          );
-          const { resolved } = resolvedDependency;
-          packageRoot = resolvedDependency.packageRoot;
-          if (graph.has(resolved)) return resolved;
-          if (graph.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
-          browserMiddlewareSources.add(resolved);
-          provisionalMiddlewareFiles?.add(resolved);
-          const contents = await Bun.file(resolved).text();
-          graphBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
-          if (graphBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
-          const body = parseModule(contents, resolved);
-          const module = {
-            id: resolved,
-            source: contents,
-            resolutions: [] as { specifier: string; target: string; literals: string[] }[],
-          };
-          graph.set(resolved, module);
-          for (const node of body) {
-            if (
-              (node.type !== "ImportDeclaration" ||
-                (node.specifiers?.length ?? 0) !== 0 ||
-                node.importKind === "type") &&
-              (node.type !== "ExportNamedDeclaration" || node.exportKind === "type")
-            )
-              continue;
-            const dependency = node.source?.value;
-            if (typeof dependency !== "string" || typeof node.source?.extra?.raw !== "string")
-              continue;
-            const existing = module.resolutions.find((edge) => edge.specifier === dependency);
-            if (existing) {
-              existing.literals.push(node.source.extra.raw);
-              continue;
-            }
-            const target = await discoverMiddleware(resolved, dependency, packageRoot);
-            module.resolutions.push({
-              specifier: dependency,
-              target,
-              literals: [node.source.extra.raw],
-            });
-          }
-          return resolved;
-        };
         let projected = "";
+        let opaqueBrowserEntry: string | undefined;
         if (selector?.status === "supported") {
           browserMiddlewareSources.add(selector.identity);
           const previous = middlewareFiles.get(selector.identity);
@@ -2853,7 +2886,11 @@ export async function buildTanStackStart({
         } else {
           let browserEntry: string;
           try {
-            browserEntry = await discoverMiddleware(path, actionImport.source.value);
+            ({ resolved: browserEntry } = await middlewareResolver.resolve(
+              path,
+              actionImport.source.value,
+              true,
+            ));
           } catch (error) {
             if (
               originalError instanceof SharedDynamicMiddlewareImportError &&
@@ -2864,28 +2901,11 @@ export async function buildTanStackStart({
             }
             throw error;
           }
-          const graphProjection = await planRustStartMiddlewareGraph(
-            resolve(root, rustCompiler),
-            [...graph.values()],
-            browserEntry,
-            importedName,
-            runtime,
-          );
-          for (const [module, contents] of graphProjection) {
-            const previous = middlewareFiles.get(module);
-            if (previous !== undefined && previous !== contents)
-              throw new Error(`Conflicting middleware projections for ${module}`);
-            const projectedTarget = await resolveMiddlewareGraphImport(
-              resolve(root, "forge-start-middleware-resolution.js"),
-              module,
-              runtime,
-              true,
-              !!refresh,
-            );
-            if (projectedTarget !== module)
-              throw new Error(`Middleware browser resolution differs for ${module} in ${root}`);
-            middlewareFiles.set(module, contents);
-          }
+          opaqueBrowserEntry = browserEntry;
+          browserMiddlewareSources.add(browserEntry);
+          provisionalMiddlewareFiles?.add(browserEntry);
+          const browserSource = await Bun.file(browserEntry).text();
+          const browserBody = parseModule(browserSource, browserEntry);
           projected = `forge-start:middleware:${createHash("sha256").update(`${browserEntry}\0${importedName}`).digest("hex")}`;
           projectedMiddleware.set(
             projected,
@@ -2939,6 +2959,12 @@ export async function buildTanStackStart({
           if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
           const body = parseModule(contents, resolved);
           serverBodies.set(resolved, body);
+          if (!selector) {
+            const dynamic = hasDynamicMiddlewareLoad(body);
+            if (dynamic)
+              throw new Error("Unprovable dynamic middleware import", { cause: originalError });
+            if (opaqueMiddlewareModuleRejected(body)) throw originalError;
+          }
           serverContents.set(resolved, contents);
           const pending: unknown[] = [...body];
           const dependencies = new Set<string>();
@@ -3058,6 +3084,50 @@ export async function buildTanStackStart({
               serverEntry,
             );
         } else {
+          const [serverPath] = serverSeen;
+          const serverBody = serverPath && serverBodies.get(serverPath);
+          const browserBody = opaqueBrowserEntry
+            ? parseModule(await Bun.file(opaqueBrowserEntry).text(), opaqueBrowserEntry)
+            : undefined;
+          if (
+            serverSeen.size === 1 &&
+            serverPath &&
+            serverBody &&
+            browserBody &&
+            safeSharedMiddlewareLeaf(serverBody, runtime, importedName)
+          ) {
+            const browserSource = await Bun.file(opaqueBrowserEntry!).text();
+            const graphProjection = await planRustStartMiddlewareGraph(
+              resolve(root, rustCompiler),
+              [{ id: opaqueBrowserEntry!, source: browserSource, resolutions: [] }],
+              opaqueBrowserEntry!,
+              importedName,
+              runtime,
+            );
+            for (const [module, contents] of graphProjection) {
+              const previous = middlewareFiles.get(module);
+              if (previous !== undefined && previous !== contents)
+                throw new Error(`Conflicting middleware projections for ${module}`);
+              middlewareFiles.set(module, contents);
+            }
+          } else if (opaqueBrowserEntry) {
+            const browserSource = await Bun.file(opaqueBrowserEntry).text();
+            const previous = middlewareFiles.get(opaqueBrowserEntry);
+            if (previous !== undefined && previous !== browserSource)
+              throw new Error(`Conflicting middleware sources for ${opaqueBrowserEntry}`);
+            middlewareFiles.set(opaqueBrowserEntry, browserSource);
+          }
+          for (const [serverPath, serverSource] of serverContents) {
+            const previous = verifiedServerMiddleware.get(serverPath);
+            if (previous !== undefined && previous !== serverSource)
+              throw new Error(`Conflicting middleware sources for ${serverPath}`);
+            verifiedServerMiddleware.set(serverPath, serverSource);
+          }
+          const serverEntry = middlewareResolver.resolutions.server.get(
+            middlewareResolutionKey(path, actionImport.source.value),
+          );
+          if (!serverEntry) throw originalError;
+          await checkActionRuntime(file, serverEntry);
           try {
             compiled = await lowerRustStartFunctions(
               resolve(root, rustCompiler),
@@ -3065,45 +3135,24 @@ export async function buildTanStackStart({
               source,
               runtime,
               projected,
+              "shared",
             );
-          } catch (error) {
-            if (!(error instanceof UnsupportedRustStartLoweringError)) throw error;
-            const [serverPath] = serverSeen;
-            const serverBody = serverPath && serverBodies.get(serverPath);
-            const serverSource = serverPath && serverContents.get(serverPath);
+          } catch (retryError) {
             if (
-              serverSeen.size !== 1 ||
-              !serverPath ||
-              !serverBody ||
-              serverSource === undefined ||
-              !safeSharedMiddlewareLeaf(serverBody, runtime, importedName)
+              retryError instanceof UnsupportedRustStartLoweringError &&
+              originalError instanceof SharedDynamicMiddlewareImportError
             )
-              throw originalError instanceof SharedDynamicMiddlewareImportError
-                ? originalError
-                : error;
-            await checkActionRuntime(file, serverPath);
-            const previous = verifiedServerMiddleware.get(serverPath);
-            if (previous !== undefined && previous !== serverSource)
-              throw new Error(`Conflicting middleware sources for ${serverPath}`);
-            verifiedServerMiddleware.set(serverPath, serverSource);
-            try {
-              compiled = await lowerRustStartFunctions(
-                resolve(root, rustCompiler),
-                file,
-                source,
-                runtime,
-                projected,
-                "shared",
-              );
-            } catch (retryError) {
-              if (
-                retryError instanceof UnsupportedRustStartLoweringError &&
-                originalError instanceof SharedDynamicMiddlewareImportError
-              )
-                throw originalError;
-              throw retryError;
-            }
+              throw originalError;
+            throw retryError;
           }
+          for (const provider of compiled.providers)
+            middlewareResolver.resolutions.server.set(
+              middlewareResolutionKey(
+                `forge-start:provider:${provider.id}`,
+                actionImport.source.value,
+              ),
+              serverEntry,
+            );
         }
       }
       registerAction(file, path, compiled);
