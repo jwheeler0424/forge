@@ -1639,7 +1639,10 @@ function nativePlugin(
           const relativeResolved = relative(root, resolvedCanonical).replaceAll("\\", "/");
           if (
             browser ||
-            (!verifiedServerMiddleware?.has(resolvedPath) &&
+            (!middlewareSources?.has(resolvedPath) &&
+              !middlewareSources?.has(resolvedCanonical) &&
+              !middlewareSources?.has(relativeResolved) &&
+              !verifiedServerMiddleware?.has(resolvedPath) &&
               !verifiedServerMiddleware?.has(resolvedCanonical) &&
               !verifiedServerMiddleware?.has(relativeResolved))
           )
@@ -3076,6 +3079,11 @@ export async function buildTanStackStart({
               seen.add(current);
               if (!scriptFile.test(current)) continue;
               const currentSource = await Bun.file(current).text();
+              if (resolution === serverResolution) {
+                serverMiddlewareSources.add(current);
+                serverMiddlewareSources.add(relative(root, current).replaceAll("\\", "/"));
+                verifiedServerMiddleware.set(current, currentSource);
+              }
               for (const edge of currentSource.matchAll(
                 /\b(?:export\s*(?:\{[^}]*\}|\*)|import(?:\s*\{|\s+[A-Za-z_$]))\s*from\s*["']([^"']+)["']/g,
               )) {
@@ -3490,6 +3498,11 @@ export async function buildTanStackStart({
             if (previous !== undefined && previous !== serverSource)
               throw new Error(`Conflicting middleware sources for ${serverPath}`);
             verifiedServerMiddleware.set(serverPath, serverSource);
+            const canonical = await realpath(serverPath).catch(() => serverPath);
+            serverMiddlewareSources.add(serverPath);
+            serverMiddlewareSources.add(canonical);
+            serverMiddlewareSources.add(relative(root, canonical).replaceAll("\\", "/"));
+            verifiedServerMiddleware.set(canonical, serverSource);
           }
         } catch (graphError) {
           if (
