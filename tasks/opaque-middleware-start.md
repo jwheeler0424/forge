@@ -2,6 +2,16 @@
 
 Status: active, before renderer work.
 
+## Implementation status
+
+- [x] M1 Baseline restoration — recorded 53/96 passing baseline and retained existing host behavior as the rollback point.
+- [ ] M2 One graph resolver — active: package/reexport/conditional/browser and server resolution.
+- [ ] M3 Native virtual middleware entries — active: reexport/package watch and target-native lowering.
+- [ ] M4 Provider identity — not started.
+- [ ] M5 Privacy and watch graph — not started.
+- [ ] M6 Arbitrary opaque graph coverage — not started.
+- [ ] M7 Release gates — not started.
+
 ## Slice 1: Real target graphs
 
 - [ ] Build browser and server target graphs with canonical IDs, source snapshots, resolutions, package manifests, and peer versions.

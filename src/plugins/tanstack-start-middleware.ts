@@ -90,6 +90,17 @@ export function createMiddlewareGraphResolver({
   watched: Set<string>;
 }) {
   const resolutions = { browser: new Map<string, string>(), server: new Map<string, string>() };
+  const resolutionPackageRoots = {
+    browser: new Map<string, string | undefined>(),
+    server: new Map<string, string | undefined>(),
+  };
+  const resolutionSnapshots = new Map<
+    string,
+    Promise<{
+      browser: { resolved: string; packageRoot?: string };
+      server: { resolved: string; packageRoot?: string };
+    }>
+  >();
   const recordCandidate = async (candidate: string, boundary: string) => {
     if (!provisional || !inside(boundary, candidate)) return;
     let existing = candidate;
@@ -230,6 +241,22 @@ export function createMiddlewareGraphResolver({
   };
   return {
     resolutions,
+    resolutionPackageRoots,
+    resolutionSnapshot(importer: string, specifier: string, packageRoot?: string) {
+      const key = `${middlewareResolutionKey(importer, specifier)}\0${packageRoot ?? ""}`;
+      let snapshot = resolutionSnapshots.get(key);
+      if (!snapshot) {
+        snapshot = Promise.all([
+          this.resolve(importer, specifier, true, packageRoot),
+          this.resolve(importer, specifier, false, packageRoot),
+        ]).then(([browser, server]) => ({ browser, server })) as Promise<{
+          browser: { resolved: string; packageRoot?: string };
+          server: { resolved: string; packageRoot?: string };
+        }>;
+        resolutionSnapshots.set(key, snapshot);
+      }
+      return snapshot;
+    },
     async validateBooleanSelector(importer: string, specifier: string, packageRoot?: string) {
       const unsupported = {
         status: "unsupported" as const,
@@ -388,10 +415,10 @@ export function createMiddlewareGraphResolver({
         watched.add(manifest);
         provisional?.add(manifest);
       }
-      (browser ? resolutions.browser : resolutions.server).set(
-        middlewareResolutionKey(importer, specifier),
-        resolved,
-      );
+      const target = browser ? "browser" : "server";
+      const key = middlewareResolutionKey(importer, specifier);
+      resolutions[target].set(key, resolved);
+      resolutionPackageRoots[target].set(key, packageRoot);
       return { resolved, packageRoot };
     },
   };

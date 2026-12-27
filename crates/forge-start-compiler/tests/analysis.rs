@@ -1410,6 +1410,69 @@ fn shared_dynamic_imported_middleware_preserves_target_specific_behavior() {
 }
 
 #[test]
+fn static_imported_middleware_reexport_lowers_single_and_many_frames() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as layer } from './layers';
+        const group = createMiddleware({ type: 'function' }).middleware([layer]);
+        export const action = createServerFn({ method: 'POST' })
+            .middleware([group])
+            .handler(({ context }) => context.trace + 'private-action');
+    ";
+
+    let single = forge_start_compiler::lower_imported_middleware_action(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert_eq!(single.providers.len(), 1);
+    assert!(single.browser.contains("forge-start:middleware:guard"));
+    assert!(!single.browser.contains("./layers"));
+    assert!(single.ssr.contains("./layers"));
+
+    let shared = forge_start_compiler::lower_many_imported_middleware_actions(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+    assert_eq!(shared.providers.len(), 1);
+}
+
+#[test]
+fn shared_dynamic_imported_middleware_preserves_reexport_alias_targets() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { guard as layer } from 'middleware-condition-fixture/guard';
+        const choice = globalThis.choice;
+        const group = createMiddleware({ type: 'function' }).middleware(choice ? [layer] : []);
+        export const action = createServerFn({ method: 'POST' })
+            .middleware([group])
+            .handler(({ context }) => context.trace + 'private-action');
+    ";
+    let lowered = forge_start_compiler::lower_imported_middleware_action(
+        source,
+        Syntax::Ts,
+        "src/actions.ts",
+        "forge-start:middleware:guard",
+        Framework::React,
+    )
+    .unwrap();
+
+    assert!(lowered.browser.contains("forge-start:middleware:guard"));
+    assert!(lowered.browser.contains("guard as layer"));
+    assert!(!lowered.browser.contains("middleware-condition-fixture/guard"));
+    assert!(lowered.ssr.contains("middleware-condition-fixture/guard"));
+    assert!(lowered.providers[0].provider.code.contains("middleware-condition-fixture/guard"));
+    assert!(!lowered.providers[0].provider.code.contains("forge-start:middleware:guard"));
+}
+
+#[test]
 fn shared_dynamic_imported_middleware_rejects_unbounded_uses() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

@@ -164,17 +164,104 @@ Opaque middleware parity is complete only when arbitrary graphs are exercised by
 
 ## Execution assignment
 
-- Agent A: Host graph capture and generation snapshots in `src/plugins/tanstack-start-build.ts` and `src/plugins/tanstack-start-middleware.ts`.
-- Agent B: Graph protocol and target-native lowering in `crates/forge-start-compiler/` and `src/plugins/tanstack-start-rust.ts`.
-- Agent C: Privacy, HMR, rebuild, and upstream identity fixtures in `examples/tanstack-start/native-multi-action-middleware.test.ts` and `native-imported-middleware.test.ts`.
-- Agent D: Independent review of graph framing, source leaks, ESM identity, and fail-closed diagnostics.
+- Agent A: Restore baseline and own the target graph snapshot model in `src/plugins/tanstack-start-build.ts` and `src/plugins/tanstack-start-middleware.ts`.
+- Agent B: Own target-native Rust lowering and remove opaque graph reconstruction from `crates/forge-start-compiler/` and `src/plugins/tanstack-start-rust.ts`.
+- Agent C: Add upstream identity, privacy, rebuild, and final Bun suite gates in `examples/tanstack-start/native-multi-action-middleware.test.ts` and `native-imported-middleware.test.ts`.
+- Agent D: Independently review graph framing, source leaks, ESM identity, and diagnostics after every two slices.
 
 ## Execution checkpoints
 
-1. Target graph descriptor and snapshot tests pass.
-2. Browser/SSR/provider linker entries pass isolated build tests.
-3. Arbitrary ESM comparison fixture passes against pinned upstream.
-4. Privacy artifact and source-map scan passes.
-5. Dev change/delete/rename/failed-build recovery passes.
-6. Production and packed Linux/Windows gates pass.
-7. Documentation removes arbitrary opaque graphs from unsupported status.
+1. Restore the known pre-regression middleware fallback and prove the baseline suite has no new uncommitted host logic.
+2. Target graph descriptor and snapshot tests pass.
+3. Browser/SSR/provider linker entries pass isolated build tests.
+4. Arbitrary ESM comparison fixture passes against pinned upstream.
+5. Privacy artifact and source-map scan passes.
+6. Dev change/delete/rename/failed-build recovery passes.
+7. Production and packed Linux/Windows gates pass.
+8. The complete 96-test middleware pair passes or a genuinely unsupported edge is removed from the arbitrary-parity definition.
+9. Documentation removes arbitrary opaque graphs from unsupported status.
+
+## Baseline and rollback
+
+- Before implementation, record `git diff`, changed host lines, and the passing 53/96 result in a session note.
+- Restore only speculative middleware fallback additions; preserve existing tests and user changes.
+- Never use source text scans as a substitute for target resolution or graph proofs.
+- Roll back to the baseline when a change increases or changes failures across both middleware suites.
+
+## Build protocol
+
+Use a dedicated graph artifact for each build generation:
+
+```text
+browserTargetGraph:
+  root, importer, specifier, resolvedFile, exportName,
+  canonicalSourceSnapshot, sourceMap, resolvedDependencies, watchInputs
+
+serverTargetGraph:
+  root, importer, specifier, resolvedFile, exportName,
+  canonicalSourceSnapshot, sourceMap, resolvedDependencies, watchInputs
+
+providerGraph:
+  actionModule, serverGraph, providerExport, actionIds
+```
+
+## Implementation algorithm
+
+1. Resolve browser and server middleware imports independently with Bun target conditions.
+2. Snapshot both resolved graphs before any lowering or bundle publication.
+3. For browser and SSR/provider targets, emit a real virtual module entry that reexports the resolved middleware object; do not copy or flatten middleware callbacks.
+4. Let Rust emit action callers/providers only. Rust receives target-resolved leaf IDs, not opaque source text.
+5. Link browser and server graphs independently with Bun native ESM.
+6. Register canonical provider identity after target graph snapshots are stable.
+7. Publish only after browser, SSR, and provider artifacts prove their graph snapshots and privacy scans.
+
+## Execution tasks
+
+### Task M1: Baseline restoration
+
+Acceptance:
+- No placeholder, synthetic, or speculative imported-middleware lowering remains.
+- Existing ordinary, imported, selector, and shared dynamic tests execute unchanged.
+- Baseline suite result is recorded before the next edit.
+
+### Task M2: One graph resolver
+
+Acceptance:
+- One resolution API returns browser/server target graphs.
+- One graph snapshot is used for resolution, watch, bundle, and server map.
+- Package browser exports and app-local external sources use the same protocol.
+
+### Task M3: Native virtual middleware entries
+
+Acceptance:
+- Browser virtual entry reexports browser middleware object only.
+- SSR/provider entries retain server middleware object and server callbacks.
+- No AST callback stripping or source concatenation remains.
+
+### Task M4: Provider identity
+
+Acceptance:
+- Shared/nonshared provider decisions match pinned upstream fixtures.
+- Action IDs and provider reexports remain stable across rebuilds.
+- Cross-target identity differences are not flattened.
+
+### Task M5: Privacy and watch graph
+
+Acceptance:
+- Browser assets/maps/dev modules contain no server sentinels.
+- Server files/manifests/exports are watched and invalidate stale generations.
+- Failed builds retain last good; delete/rename/recreate recover predictably.
+
+### Task M6: Arbitrary opaque graph coverage
+
+Acceptance:
+- Reexports, cycles, mutable live bindings, nested arrays, duplicate refs, package conditions, dynamic literal imports, and side-effect graphs pass upstream comparison.
+- Opaque loader, reentry, outside-boundary, and missing browser target graphs reject before execution.
+
+### Task M7: Release gates
+
+Acceptance:
+- 164 Rust tests pass.
+- 96 Bun middleware tests pass.
+- Packed Linux/Windows and peer isolation gates pass.
+- Docs remove arbitrary opaque middleware from unsupported status.

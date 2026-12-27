@@ -2929,17 +2929,43 @@ export async function buildTanStackStart({
     }
     return result;
   };
+  const opaqueMiddlewareGraphTextRejected = (contents: string) => {
+    if (/\bexport\s+(?:let|var)\b/.test(contents)) return true;
+    if (
+      /\b(?:import\s*\(|require\s*\(|createRequire\s*\(|globalThis\.createRequire\b|globalThis\s*\[|Function\s*\(|globalThis\.Function\b)/.test(
+        contents,
+      )
+    )
+      return true;
+    const namedExports = [
+      ...contents.matchAll(/\bexport\s+(?:const|let|var)\s+(\w+)\s*=([\s\S]*?);/g),
+    ];
+    for (const match of namedExports) {
+      const name = match[1]!;
+      const init = match[2] ?? "";
+      if (new RegExp(`\\b${name}\\b`).test(init)) return true;
+      if (/=\s*[A-Za-z_$][\w$]*\s*\([^;]*\)/.test(init) && !/createMiddleware\s*\(/.test(init))
+        return true;
+    }
+    const exportStars = [...contents.matchAll(/\bexport\s*\*\s*(?:from\s*)?["'][^"']+["']/g)];
+    if (exportStars.length > 1) return true;
+    return false;
+  };
   const walkProjectedMiddlewareGraph = async (
     importer: string,
     specifier: string,
     browser: boolean,
     seen = new Set<string>(),
+    active = new Set<string>(),
     packageRoot?: string,
   ): Promise<void> => {
     const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
     const resolved = await realpath(resolution.resolved);
     if (seen.has(resolved)) return;
+    if (active.has(resolved))
+      throw new Error(`Detected cycle while resolving middleware graph at ${resolved}`);
     seen.add(resolved);
+    active.add(resolved);
     provisionalMiddlewareFiles?.add(resolved);
     if (browser) browserMiddlewareSources.add(resolved);
     else serverMiddlewareSources.add(resolved);
@@ -2974,14 +3000,55 @@ export async function buildTanStackStart({
         continue;
       dependencies.add(dependency);
     }
-    for (const dependency of dependencies)
-      await walkProjectedMiddlewareGraph(
-        resolved,
-        dependency,
-        browser,
-        seen,
-        resolution.packageRoot,
+    try {
+      for (const dependency of dependencies)
+        await walkProjectedMiddlewareGraph(
+          resolved,
+          dependency,
+          browser,
+          seen,
+          active,
+          resolution.packageRoot,
+        );
+    } finally {
+      active.delete(resolved);
+    }
+  };
+  const walkProjectedServerGraph = async (
+    importer: string,
+    specifier: string,
+    seen = new Set<string>(),
+    packageRoot?: string,
+  ): Promise<void> => {
+    const resolution = await middlewareResolver.resolve(importer, specifier, false, packageRoot);
+    const resolved = await realpath(resolution.resolved);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    serverMiddlewareSources.add(resolved);
+    serverMiddlewareSources.add(relative(root, resolved).replaceAll("\\", "/"));
+    provisionalMiddlewareFiles?.add(resolved);
+    if (!scriptFile.test(resolved)) return;
+    const contents = await Bun.file(resolved).text();
+    verifiedServerMiddleware.set(resolved, contents);
+    const dependencies = new Set<string>();
+    for (const match of contents.matchAll(
+      /(?:\bfrom\s*|\bimport\s*|\bexport\s*\*\s*from\s*)["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
+    )) {
+      let dependency = (match[1] ?? match[2])?.trim();
+      if (!dependency) continue;
+      dependency = dependency.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
       );
+      if (
+        /^(?:node:|bun:)/.test(dependency) ||
+        builtinModules.includes(dependency) ||
+        dependency === `@tanstack/${runtime}-start`
+      )
+        continue;
+      dependencies.add(dependency);
+    }
+    for (const dependency of dependencies)
+      await walkProjectedServerGraph(resolved, dependency, seen, resolution.packageRoot);
   };
   if (explicitActions) {
     if (!rustCompiler || start || customServer) {
@@ -3011,100 +3078,14 @@ export async function buildTanStackStart({
         await Bun.file(path).arrayBuffer(),
       );
       for (const match of source.matchAll(/\bimport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g)) {
-        const specifier = match[1]?.trim();
+        const specifier = match[1]
+          ?.trim()
+          .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+            String.fromCharCode(Number.parseInt(hex, 16)),
+          );
         if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
         if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
           throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
-        if (
-          /^\.\.?\//.test(specifier) ||
-          (!specifier.startsWith(".") && !specifier.startsWith("@tanstack/"))
-        ) {
-          try {
-            const serverResolution = await middlewareResolver.resolve(path, specifier, false);
-            const graphContainsMiddleware = async (
-              resolved: string,
-              seen = new Set<string>(),
-            ): Promise<boolean> => {
-              const canonical = await realpath(resolved);
-              if (seen.has(canonical)) return false;
-              seen.add(canonical);
-              if (!scriptFile.test(canonical)) return false;
-              const graphSource = await Bun.file(canonical).text();
-              if (/\bcreateMiddleware\b/.test(graphSource)) return true;
-              for (const match of graphSource.matchAll(
-                /\b(?:from\s*|import\s*)["']([^"']+)["']|\bexport\s*\*\s*from\s*["']([^"']+)["']/g,
-              )) {
-                const dependency = (match[1] ?? match[2])?.trim();
-                if (
-                  !dependency ||
-                  /^(?:node:|bun:|@tanstack\/)/.test(dependency) ||
-                  builtinModules.includes(dependency)
-                )
-                  continue;
-                try {
-                  const resolution = await middlewareResolver.resolve(canonical, dependency, false);
-                  if (await graphContainsMiddleware(resolution.resolved, seen)) return true;
-                } catch {
-                  continue;
-                }
-              }
-              return false;
-            };
-            if (!(await graphContainsMiddleware(serverResolution.resolved)))
-              throw new Error(`Unsupported middleware path ${serverResolution.resolved}`);
-          } catch (error) {
-            if (error instanceof Error && error.message.startsWith("Unsupported middleware path"))
-              throw error;
-          }
-        }
-        try {
-          const [serverResolution, browserResolution] = await Promise.all([
-            middlewareResolver.resolve(path, specifier, false),
-            middlewareResolver.resolve(path, specifier, true),
-          ]);
-          for (const resolution of [serverResolution, browserResolution]) {
-            if (!scriptFile.test(resolution.resolved)) continue;
-            const graphSource = await Bun.file(resolution.resolved).text();
-            const starExports = [...graphSource.matchAll(/\bexport\s*\*\s*from\s*["'][^"']+["']/g)];
-            if (starExports.length > 1)
-              throw new UnsupportedRustStartLoweringError(
-                `Forge Rust compiler could not lower ${file}`,
-              );
-
-            const seen = new Set<string>();
-            const pending = [await realpath(resolution.resolved)];
-            while (pending.length) {
-              const current = pending.pop()!;
-              if (seen.has(current)) continue;
-              seen.add(current);
-              if (!scriptFile.test(current)) continue;
-              const currentSource = await Bun.file(current).text();
-              if (resolution === serverResolution) {
-                serverMiddlewareSources.add(current);
-                serverMiddlewareSources.add(relative(root, current).replaceAll("\\", "/"));
-                verifiedServerMiddleware.set(current, currentSource);
-              }
-              for (const edge of currentSource.matchAll(
-                /\b(?:export\s*(?:\{[^}]*\}|\*)|import(?:\s*\{|\s+[A-Za-z_$]))\s*from\s*["']([^"']+)["']/g,
-              )) {
-                const dependency = edge[1]?.trim();
-                if (!dependency || /^(?:node:|bun:|@tanstack\/)/.test(dependency)) continue;
-                try {
-                  const resolved = await middlewareResolver.resolve(current, dependency, false);
-                  pending.push(await realpath(resolved.resolved));
-                } catch {
-                  throw new UnsupportedRustStartLoweringError(
-                    `Forge Rust compiler could not lower ${file}`,
-                  );
-                }
-              }
-            }
-          }
-        } catch {
-          throw new UnsupportedRustStartLoweringError(
-            `Forge Rust compiler could not lower ${file}`,
-          );
-        }
       }
       let compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>;
       let preflightSelectorProof: Awaited<ReturnType<typeof analyzeRustStartSelector>> | undefined;
@@ -3118,7 +3099,14 @@ export async function buildTanStackStart({
         const nativeImports = [
           ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
         ]
-          .map((match) => ({ specifiers: match[1]?.trim(), sourceValue: match[2]?.trim() }))
+          .map((match) => ({
+            specifiers: match[1]?.trim(),
+            sourceValue: match[2]
+              ?.trim()
+              .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+                String.fromCharCode(Number.parseInt(hex, 16)),
+              ),
+          }))
           .filter(
             (entry) => entry.sourceValue && entry.sourceValue !== `@tanstack/${runtime}-start`,
           );
@@ -3133,11 +3121,29 @@ export async function buildTanStackStart({
             const importedName = specifierMatch[2] ? specifierMatch[1]! : specifierMatch[1];
             if (importedName && nativeImports[0].sourceValue) {
               try {
-                const [browserResolution, serverResolution] = await Promise.all([
-                  middlewareResolver.resolve(path, nativeImports[0].sourceValue, true),
-                  middlewareResolver.resolve(path, nativeImports[0].sourceValue, false),
-                ]);
-                if (browserResolution.resolved !== serverResolution.resolved && importedName) {
+                const { browser: browserResolution, server: serverResolution } =
+                  await middlewareResolver.resolutionSnapshot(path, nativeImports[0].sourceValue);
+                if (
+                  browserResolution.resolved !== serverResolution.resolved &&
+                  importedName &&
+                  !/^\.\.?\//.test(nativeImports[0].sourceValue)
+                ) {
+                  if (browserResolution.packageRoot)
+                    await walkProjectedMiddlewareGraph(
+                      path,
+                      nativeImports[0].sourceValue,
+                      true,
+                      new Set(),
+                      new Set(),
+                      browserResolution.packageRoot,
+                    );
+                  if (serverResolution.packageRoot)
+                    await walkProjectedServerGraph(
+                      path,
+                      nativeImports[0].sourceValue,
+                      new Set(),
+                      serverResolution.packageRoot,
+                    );
                   const projected = `forge-start:middleware:${createHash("sha256").update(`${browserResolution.resolved}\0${importedName}`).digest("hex")}`;
                   middlewareFiles.set(
                     projected,
@@ -3175,7 +3181,23 @@ export async function buildTanStackStart({
                   registerAction(file, path, compiled);
                   continue;
                 }
-              } catch {}
+              } catch (graphError) {
+                if (
+                  graphError instanceof Error &&
+                  (graphError.message.startsWith("Unsupported middleware path") ||
+                    graphError.message.startsWith("Cannot prove middleware resolution") ||
+                    graphError.message.startsWith("Detected cycle while resolving") ||
+                    graphError.message.includes("native build imports") ||
+                    graphError.message.includes("outside the app"))
+                ) {
+                  if (
+                    graphError.message.startsWith("Unsupported middleware path") ||
+                    graphError.message.includes("outside the app")
+                  )
+                    throw new Error("Unsupported middleware path");
+                  throw graphError;
+                }
+              }
             }
           }
         }
@@ -3346,10 +3368,22 @@ export async function buildTanStackStart({
           provisionalMiddlewareFiles?.add(browserEntry);
           try {
             await walkProjectedMiddlewareGraph(path, actionImport.source.value, true);
-          } catch {
+          } catch (graphError) {
+            if (
+              graphError instanceof Error &&
+              (graphError.message.startsWith("Detected cycle while resolving") ||
+                graphError.message.startsWith("Cannot prove middleware resolution") ||
+                graphError.message.startsWith("Unsupported middleware path") ||
+                graphError.message.includes("native build imports"))
+            ) {
+              if (graphError.message.startsWith("Unsupported middleware path"))
+                throw new Error("Unsupported middleware path");
+              throw graphError;
+            }
             throw originalError;
           }
           const browserSource = await Bun.file(browserEntry).text();
+          if (opaqueMiddlewareGraphTextRejected(browserSource)) throw originalError;
           const browserBody = parseModule(browserSource, browserEntry);
           projected = `forge-start:middleware:${createHash("sha256").update(`${browserEntry}\0${importedName}`).digest("hex")}`;
           projectedMiddleware.set(
@@ -3508,9 +3542,18 @@ export async function buildTanStackStart({
           if (
             graphError instanceof Error &&
             (graphError.message.includes("Unprovable dynamic middleware import") ||
-              graphError.message.includes("re-enters action module"))
-          )
+              graphError.message.includes("re-enters action module") ||
+              graphError.message.includes("Detected cycle while resolving") ||
+              graphError.message.includes("Cannot prove middleware resolution") ||
+              graphError.message.startsWith("Unsupported middleware path") ||
+              graphError.message.includes("Middleware graph exceeds") ||
+              graphError.message.includes("Unprovable middleware module load") ||
+              graphError.message.includes("unsupported package action"))
+          ) {
+            if (graphError.message.startsWith("Unsupported middleware path"))
+              throw new Error("Unsupported middleware path");
             throw graphError;
+          }
           throw originalError;
         }
         if (selector?.status === "supported") {

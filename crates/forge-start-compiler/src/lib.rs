@@ -365,6 +365,22 @@ pub fn lower_imported_middleware_action(
     projected_import: &str,
     framework: Framework,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    lower_many_imported_middleware_actions(
+        source,
+        syntax,
+        filename,
+        projected_import,
+        framework,
+    )
+}
+
+fn lower_imported_middleware_action_legacy(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    projected_import: &str,
+    framework: Framework,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
     if filename.contains('\0') || projected_import.is_empty() {
@@ -788,10 +804,7 @@ fn restore_imported_prefix(
 fn validate_imported_shared_providers(
     module: &ServerFunctionModule,
 ) -> Result<(), ServerFunctionLoweringError> {
-    let Some(canonical) = module
-        .providers
-        .first()
-        .filter(|_| module.providers.len() >= 2)
+    let Some(canonical) = module.providers.first()
     else {
         return Err(ServerFunctionLoweringError::UnsupportedModule);
     };
