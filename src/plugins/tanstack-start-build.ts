@@ -143,6 +143,58 @@ function middlewareName(node: MiddlewareSyntax | undefined): string | undefined 
   return node?.type === "Identifier" ? node.name : undefined;
 }
 
+function countRustStartActions(body: MiddlewareSyntax[]) {
+  return body.filter((node) => {
+    if (node.type !== "ExportNamedDeclaration") return false;
+    const declaration = node.declaration as
+      | { type?: string; declarations?: { init?: MiddlewareSyntax }[] }
+      | undefined;
+    if (declaration?.type !== "VariableDeclaration") return false;
+    return (declaration.declarations ?? []).some((item) => {
+      const init = item.init as MiddlewareSyntax | undefined;
+      return !!init && JSON.stringify(init).includes("createServerFn");
+    });
+  }).length;
+}
+
+async function resolveImportedMiddlewareLeaf(
+  resolver: ReturnType<typeof createMiddlewareGraphResolver>,
+  importer: string,
+  specifier: string,
+  exportName: string,
+  browser: boolean,
+  seen = new Set<string>(),
+  packageRoot?: string,
+): Promise<{ resolved: string; exportName: string } | undefined> {
+  const resolution = await resolver.resolve(importer, specifier, browser, packageRoot);
+  const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
+  if (seen.has(resolved)) return undefined;
+  seen.add(resolved);
+  const contents = await Bun.file(resolved).text();
+  if (new RegExp(`\\bexport\\s+(?:const|let|var)\\s+${exportName}\\b`).test(contents))
+    return { resolved, exportName };
+  for (const match of contents.matchAll(/\bexport\s*\{([^}]+)\}\s*from\s*["']([^"']+)['"]/g)) {
+    for (const entry of match[1]!.split(",")) {
+      const names = entry.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+      if (!names) continue;
+      const actual = names[1]!;
+      const local = names[2] ?? actual;
+      if (local !== exportName) continue;
+      const leaf = await resolveImportedMiddlewareLeaf(
+        resolver,
+        resolved,
+        match[2]!,
+        actual,
+        browser,
+        seen,
+        resolution.packageRoot,
+      );
+      if (leaf) return leaf;
+    }
+  }
+  return undefined;
+}
+
 type SharedMiddlewareNode = {
   type: string;
   name?: string;
@@ -3025,7 +3077,6 @@ export async function buildTanStackStart({
     if (seen.has(resolved)) return;
     seen.add(resolved);
     serverMiddlewareSources.add(resolved);
-    serverMiddlewareSources.add(relative(root, resolved).replaceAll("\\", "/"));
     provisionalMiddlewareFiles?.add(resolved);
     if (!scriptFile.test(resolved)) return;
     const contents = await Bun.file(resolved).text();
@@ -3123,45 +3174,59 @@ export async function buildTanStackStart({
               try {
                 const { browser: browserResolution, server: serverResolution } =
                   await middlewareResolver.resolutionSnapshot(path, nativeImports[0].sourceValue);
-                if (
-                  browserResolution.resolved !== serverResolution.resolved &&
-                  importedName &&
-                  !/^\.\.?\//.test(nativeImports[0].sourceValue)
-                ) {
-                  if (browserResolution.packageRoot)
-                    await walkProjectedMiddlewareGraph(
-                      path,
-                      nativeImports[0].sourceValue,
-                      true,
-                      new Set(),
-                      new Set(),
-                      browserResolution.packageRoot,
+                const browserLeaf = await resolveImportedMiddlewareLeaf(
+                  middlewareResolver,
+                  path,
+                  nativeImports[0].sourceValue,
+                  importedName,
+                  true,
+                  new Set(),
+                  browserResolution.packageRoot,
+                );
+                const serverLeaf = await resolveImportedMiddlewareLeaf(
+                  middlewareResolver,
+                  path,
+                  nativeImports[0].sourceValue,
+                  importedName,
+                  false,
+                  new Set(),
+                  serverResolution.packageRoot,
+                );
+                if (browserLeaf && serverLeaf && browserLeaf.resolved !== serverLeaf.resolved) {
+                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserLeaf.resolved}\0${importedName}`).digest("hex")}`;
+                  const browserProjection =
+                    browserLeaf.exportName === importedName
+                      ? `export { ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`
+                      : `export { ${browserLeaf.exportName} as ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`;
+                  middlewareFiles.set(projected, browserProjection);
+                  browserMiddleware.set(projected, browserProjection);
+                  if (browserLeaf.exportName !== importedName) {
+                    const browserLeafSource = stripOpaqueServerCallbacks(
+                      await Bun.file(browserLeaf.resolved).text(),
                     );
-                  if (serverResolution.packageRoot)
-                    await walkProjectedServerGraph(
-                      path,
-                      nativeImports[0].sourceValue,
-                      new Set(),
-                      serverResolution.packageRoot,
+                    middlewareFiles.set(
+                      browserLeaf.resolved,
+                      `${browserLeafSource}\nexport { ${browserLeaf.exportName} as ${importedName} };`,
                     );
-                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserResolution.resolved}\0${importedName}`).digest("hex")}`;
-                  middlewareFiles.set(
-                    projected,
-                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
+                    browserMiddlewareSources.add(browserLeaf.resolved);
+                  }
+                  projectedMiddleware.set(projected, browserProjection);
+                  const app = createRequire(resolve(root, "package.json"));
+                  const startPackage = createRequire(
+                    app.resolve(`@tanstack/${runtime}-start/package.json`),
                   );
-                  browserMiddleware.set(
-                    projected,
-                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
-                  );
-                  projectedMiddleware.set(
-                    projected,
-                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
-                  );
-                  const actionCount = (
-                    source.match(
-                      /\bexport\s+(?:const|let|var|function|async\s+function|class)\b/g,
-                    ) ?? []
-                  ).length;
+                  const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
+                  const { parse } = routerUtils("@babel/parser") as {
+                    parse: ReturnType<typeof loadFlightParser>;
+                  };
+                  const parsed = parse(source, {
+                    sourceType: "module",
+                    sourceFilename: file,
+                    plugins: /\.[jt]sx$/.test(file) ? ["typescript", "jsx"] : ["typescript"],
+                    createParenthesizedExpressions: true,
+                    tokens: true,
+                  }).program.body as unknown as MiddlewareSyntax[];
+                  const actionCount = countRustStartActions(parsed);
                   compiled = await lowerRustStartFunctions(
                     resolve(root, rustCompiler),
                     file,
@@ -3176,7 +3241,7 @@ export async function buildTanStackStart({
                         `forge-start:provider:${provider.id}`,
                         nativeImports[0].sourceValue,
                       ),
-                      serverResolution.resolved,
+                      serverLeaf.resolved,
                     );
                   registerAction(file, path, compiled);
                   continue;
@@ -3345,6 +3410,12 @@ export async function buildTanStackStart({
         }
         let projected = "";
         let opaqueBrowserEntry: string | undefined;
+        let importedTargetSnapshot:
+          | {
+              browser: { resolved: string; packageRoot?: string };
+              server: { resolved: string; packageRoot?: string };
+            }
+          | undefined;
         if (selector?.status === "supported") {
           browserMiddlewareSources.add(selector.identity);
           const previous = middlewareFiles.get(selector.identity);
@@ -3354,11 +3425,11 @@ export async function buildTanStackStart({
         } else {
           let browserEntry: string;
           try {
-            ({ resolved: browserEntry } = await middlewareResolver.resolve(
+            importedTargetSnapshot = await middlewareResolver.resolutionSnapshot(
               path,
               actionImport.source.value,
-              true,
-            ));
+            );
+            browserEntry = importedTargetSnapshot.browser.resolved;
           } catch (error) {
             if (originalError instanceof SharedDynamicMiddlewareImportError) throw originalError;
             throw originalError;
@@ -3400,6 +3471,7 @@ export async function buildTanStackStart({
         const serverBodies = new Map<string, MiddlewareSyntax[]>();
         const serverContents = new Map<string, string>();
         let serverBytes = 0;
+        const serverActive = new Set<string>();
         const followServer = async (
           importer: string,
           specifier: string,
@@ -3415,9 +3487,12 @@ export async function buildTanStackStart({
           packageRoot = resolvedDependency.packageRoot;
           if (resolved === actionModule || resolved === canonicalRoot)
             throw new Error(`Middleware graph re-enters action module ${file}`);
+          if (serverActive.has(resolved))
+            throw new Error(`Detected cycle while resolving middleware graph at ${resolved}`);
           if (serverSeen.has(resolved)) return;
           if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
           serverSeen.add(resolved);
+          serverActive.add(resolved);
           serverMiddlewareSources.add(resolved);
           provisionalMiddlewareFiles?.add(resolved);
           if (!scriptFile.test(resolved)) {
@@ -3508,21 +3583,25 @@ export async function buildTanStackStart({
                 pending.push(child);
             }
           }
-          for (const dependency of dependencies) {
-            if (
-              selector &&
-              (/^(?:node:|bun:)/.test(dependency) ||
+          try {
+            for (const dependency of dependencies) {
+              if (
+                selector &&
+                (/^(?:node:|bun:)/.test(dependency) ||
+                  builtinModules.includes(dependency) ||
+                  dependency === `@tanstack/${runtime}-start`)
+              )
+                throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
+              if (
+                /^(?:node:|bun:)/.test(dependency) ||
                 builtinModules.includes(dependency) ||
-                dependency === `@tanstack/${runtime}-start`)
-            )
-              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-            if (
-              /^(?:node:|bun:)/.test(dependency) ||
-              builtinModules.includes(dependency) ||
-              dependency === `@tanstack/${runtime}-start`
-            )
-              continue;
-            await followServer(resolved, dependency, packageRoot);
+                dependency === `@tanstack/${runtime}-start`
+              )
+                continue;
+              await followServer(resolved, dependency, packageRoot);
+            }
+          } finally {
+            serverActive.delete(resolved);
           }
         };
         try {
@@ -3535,7 +3614,6 @@ export async function buildTanStackStart({
             const canonical = await realpath(serverPath).catch(() => serverPath);
             serverMiddlewareSources.add(serverPath);
             serverMiddlewareSources.add(canonical);
-            serverMiddlewareSources.add(relative(root, canonical).replaceAll("\\", "/"));
             verifiedServerMiddleware.set(canonical, serverSource);
           }
         } catch (graphError) {
@@ -3615,16 +3693,14 @@ export async function buildTanStackStart({
               serverSource,
             );
           }
-          const serverEntry = middlewareResolver.resolutions.server.get(
-            middlewareResolutionKey(path, actionImport.source.value),
-          );
+          const serverEntry =
+            importedTargetSnapshot?.server.resolved ??
+            middlewareResolver.resolutions.server.get(
+              middlewareResolutionKey(path, actionImport.source.value),
+            );
           if (!serverEntry) throw originalError;
           await checkActionRuntime(file, serverEntry);
-          const projectedActionCount = parseModule(source, file).filter((node) => {
-            if (node.type !== "ExportNamedDeclaration") return false;
-            const declaration = node.declaration as { type?: unknown } | undefined;
-            return declaration?.type === "VariableDeclaration";
-          }).length;
+          const projectedActionCount = countRustStartActions(parseModule(source, file));
           try {
             compiled = await lowerRustStartFunctions(
               resolve(root, rustCompiler),

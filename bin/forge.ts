@@ -237,7 +237,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           const scratch = await mkdtemp(resolve(tmpdir(), "forge-start-dev-"));
           const srcRoot = resolve(projectRoot, "src");
           const workspaceWatchers = new Map<string, FSWatcher>();
-          const workspaceChanges = new Set<string>();
+          const workspaceChanges = new Map<string, Set<string>>();
           const watchKey = (file: string) =>
             process.platform === "win32" ? file.toLowerCase() : file;
           let workspaceFiles = new Map<string, Set<string>>();
@@ -436,18 +436,17 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
                   const watcher = watch(parent, (_event, filename) => {
                     if (!filename) return;
                     const key = watchKey(resolve(parent, filename));
-                    if (!workspaceFiles.has(key)) return;
-                    workspaceChanges.add(key);
+                    const targets = workspaceFiles.get(key);
+                    if (!targets) return;
+                    const snapshot = workspaceChanges.get(key) ?? new Set<string>();
+                    for (const target of targets) snapshot.add(target);
+                    workspaceChanges.set(key, snapshot);
                     clearTimeout(workspaceTimer);
                     workspaceTimer = setTimeout(() => {
-                      const changes = [...workspaceChanges];
+                      const changes = [...workspaceChanges.values()];
                       workspaceChanges.clear();
                       void enqueue(async () => {
-                        const paths = [
-                          ...new Set(
-                            changes.flatMap((file) => [...(workspaceFiles.get(file) ?? [])]),
-                          ),
-                        ];
+                        const paths = [...new Set(changes.flatMap((targets) => [...targets]))];
                         if (!paths.length) return;
                         const payload = await rebuild(paths);
                         browserReload.record(payload);
