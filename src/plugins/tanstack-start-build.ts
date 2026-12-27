@@ -1534,6 +1534,7 @@ function nativePlugin(
         if (dependency && !(admitSource && actionPackagePath.test(local))) return undefined;
         if ((admitSource && !admitted) || isAbsolute(local) || /^\.\.(?:\/|$)/.test(local)) {
           if (middlewareSources?.has(await realpath(resolvedPath))) return undefined;
+          if (middlewareSources) throw new Error("Unsupported middleware path");
           throw new Error(
             `Forge TanStack Start: native build imports a source file outside the app: ${path}`,
           );
@@ -3192,7 +3193,21 @@ export async function buildTanStackStart({
                   new Set(),
                   serverResolution.packageRoot,
                 );
-                if (browserLeaf && serverLeaf && browserLeaf.resolved !== serverLeaf.resolved) {
+                if (browserLeaf && serverLeaf) {
+                  await walkProjectedMiddlewareGraph(
+                    path,
+                    nativeImports[0].sourceValue,
+                    true,
+                    new Set(),
+                    new Set(),
+                    browserResolution.packageRoot,
+                  );
+                  await walkProjectedServerGraph(
+                    path,
+                    nativeImports[0].sourceValue,
+                    new Set(),
+                    serverResolution.packageRoot,
+                  );
                   const projected = `forge-start:middleware:${createHash("sha256").update(`${browserLeaf.resolved}\0${importedName}`).digest("hex")}`;
                   const browserProjection =
                     browserLeaf.exportName === importedName
@@ -3209,6 +3224,16 @@ export async function buildTanStackStart({
                       `${browserLeafSource}\nexport { ${browserLeaf.exportName} as ${importedName} };`,
                     );
                     browserMiddlewareSources.add(browserLeaf.resolved);
+                  }
+                  if (serverLeaf.exportName !== importedName) {
+                    const serverLeafSource = await Bun.file(serverLeaf.resolved).text();
+                    const serverProjection = `${serverLeafSource}\nexport { ${serverLeaf.exportName} as ${importedName} };`;
+                    verifiedServerMiddleware.set(serverLeaf.resolved, serverProjection);
+                    verifiedServerMiddleware.set(
+                      await realpath(serverLeaf.resolved).catch(() => serverLeaf.resolved),
+                      serverProjection,
+                    );
+                    serverMiddlewareSources.add(serverLeaf.resolved);
                   }
                   projectedMiddleware.set(projected, browserProjection);
                   const app = createRequire(resolve(root, "package.json"));

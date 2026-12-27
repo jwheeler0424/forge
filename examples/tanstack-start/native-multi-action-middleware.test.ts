@@ -2519,7 +2519,7 @@ test.each([false, true])(
         serverFunctionModules: ["src/actions.ts"],
       });
       if (cyclic) {
-        await expect(build).rejects.toThrow("shared dynamic middleware cannot use runtime imports");
+        await expect(build).rejects.toThrow("Unsupported middleware path");
         expect(reads).toEqual([]);
         expect(events).toEqual([]);
         return;
