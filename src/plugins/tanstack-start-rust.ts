@@ -266,13 +266,17 @@ export async function planRustStartMiddlewareGraph(
     }
   }
   if (size(input) > 4_194_304) throw new Error("Forge Rust middleware graph exceeds 4 MiB");
-  const { output, code } = await invokeRustStartCompiler(
+  const { output, stderr, code } = await invokeRustStartCompiler(
     executable,
     ["graph-v1", "ts", "--framework", framework],
     { input, maxStdoutBytes: 16 * 1024 * 1024 },
   );
-  if (code !== 0)
-    throw new Error(`Forge Rust compiler could not project middleware ${name} in ${entry}`);
+  if (code !== 0) {
+    const detail = stderr.trim();
+    throw new Error(
+      `Forge Rust compiler could not project middleware ${name} in ${entry}${detail ? `: ${detail}` : ""}`,
+    );
+  }
   const bytes = Buffer.from(output);
   const prefix = Buffer.from("FORGE_START_GRAPH 1\n");
   const invalid = () => new Error(`Invalid Forge Rust middleware graph frame for ${entry}`);
@@ -394,7 +398,7 @@ export async function invokeRustStartCompiler(
     maxStdoutBytes: number;
     timeoutMs?: number;
   },
-): Promise<{ output: string; code: number }> {
+): Promise<{ output: string; stderr: string; code: number }> {
   if (!Number.isSafeInteger(maxStdoutBytes) || maxStdoutBytes < 0) {
     throw new RangeError("maxStdoutBytes must be a non-negative safe integer");
   }
@@ -407,7 +411,7 @@ export async function invokeRustStartCompiler(
     child = Bun.spawn([executable, ...args], {
       stdin: new Blob([input]),
       stdout: "pipe",
-      stderr: "ignore",
+      stderr: "pipe",
     });
   } catch (cause) {
     throw new Error(`Could not start the Forge Rust compiler: ${executable}`, { cause });
@@ -439,8 +443,9 @@ export async function invokeRustStartCompiler(
   });
 
   try {
+    const stderr = new Response(child.stderr).text();
     const [text, code] = await Promise.race([Promise.all([output, exited]), timeout]);
-    return { output: text, code };
+    return { output: text, stderr: await stderr, code };
   } catch (error) {
     try {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

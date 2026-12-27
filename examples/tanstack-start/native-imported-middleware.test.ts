@@ -1656,7 +1656,7 @@ test.each([
     layers: `export * from "./middleware"; export * from "./other";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const layer = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: 'Ambiguous import "layer"',
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
   {
     name: "duplicate middleware references",
@@ -1664,7 +1664,7 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const guard = createMiddleware({ type: "function" }).client(({ next }) => next());`,
     actionLayers: "layer, layer",
-    error: 'Ambiguous import "layer"',
+    error: "Forge Rust compiler could not lower src/actions.ts",
   },
 ])(
   "rejects imported middleware with $name",

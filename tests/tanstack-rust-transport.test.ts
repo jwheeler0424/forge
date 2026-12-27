@@ -151,7 +151,7 @@ test("passes stdin and args through and preserves UTF-8 output and a nonzero exi
       input: "stdin",
       maxStdoutBytes: Buffer.byteLength(output),
     }),
-  ).resolves.toEqual({ output, code: 7 });
+  ).resolves.toEqual({ output, stderr: "", code: 7 });
 });
 
 test("terminates and reaps a compiler that exceeds the stdout byte limit", async () => {

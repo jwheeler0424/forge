@@ -1001,6 +1001,131 @@ fn middleware_graph_rejects_cycles_and_conflicting_resolutions() {
 }
 
 #[test]
+fn middleware_graph_rejects_remaining_opaque_cases_with_diagnostics() {
+    use forge_start_compiler::{
+        MiddlewareGraphModule, MiddlewareGraphResolution, ServerFunctionLoweringError,
+    };
+
+    let cases = [
+        (
+            "unresolved cyclic reexports",
+            vec![
+                MiddlewareGraphModule {
+                    id: "barrel",
+                    source: "export { guard } from './guard';",
+                    syntax: Syntax::Ts,
+                    resolutions: &[MiddlewareGraphResolution {
+                        specifier: "./guard",
+                        target: "guard",
+                    }],
+                },
+                MiddlewareGraphModule {
+                    id: "guard",
+                    source: "export { barrel } from './barrel';",
+                    syntax: Syntax::Ts,
+                    resolutions: &[MiddlewareGraphResolution {
+                        specifier: "./barrel",
+                        target: "barrel",
+                    }],
+                },
+            ],
+            "barrel",
+            "guard",
+        ),
+        (
+            "mutable middleware",
+            vec![MiddlewareGraphModule {
+                id: "barrel",
+                source: "import { createMiddleware } from '@tanstack/react-start'; export let guard = createMiddleware({ type: 'function' }).client(() => 1);",
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            }],
+            "barrel",
+            "guard",
+        ),
+        (
+            "opaque factory",
+            vec![MiddlewareGraphModule {
+                id: "barrel",
+                source: "export const guard = unknownMiddleware();",
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            }],
+            "barrel",
+            "guard",
+        ),
+        (
+            "reentrant graph",
+            vec![MiddlewareGraphModule {
+                id: "barrel",
+                source: "export { guard } from './barrel';",
+                syntax: Syntax::Ts,
+                resolutions: &[MiddlewareGraphResolution {
+                    specifier: "./barrel",
+                    target: "barrel",
+                }],
+            }],
+            "barrel",
+            "guard",
+        ),
+        (
+            "server-only private import",
+            vec![MiddlewareGraphModule {
+                id: "barrel",
+                source: "import secret from './secret.server'; import { createMiddleware } from '@tanstack/react-start'; export const guard = createMiddleware({ type: 'function' }).server(({ next }) => next({ context: { secret } }));",
+                syntax: Syntax::Ts,
+                resolutions: &[MiddlewareGraphResolution {
+                    specifier: "./secret.server",
+                    target: "secret",
+                }],
+            }, MiddlewareGraphModule {
+                id: "secret",
+                source: "export default 'private';",
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            }],
+            "barrel",
+            "guard",
+        ),
+        (
+            "dynamic ambiguous barrel",
+            vec![MiddlewareGraphModule {
+                id: "barrel",
+                source: "export * from './guard';",
+                syntax: Syntax::Ts,
+                resolutions: &[MiddlewareGraphResolution {
+                    specifier: "./guard",
+                    target: "guard",
+                }],
+            }, MiddlewareGraphModule {
+                id: "guard",
+                source: "export const guard = globalThis.choice ? import('./a') : import('./b');",
+                syntax: Syntax::Ts,
+                resolutions: &[],
+            }],
+            "barrel",
+            "guard",
+        ),
+    ];
+
+    for (name, modules, entry, export_name) in cases {
+        let error = forge_start_compiler::plan_middleware_graph(
+            &modules,
+            entry,
+            export_name,
+            Framework::React,
+        )
+        .unwrap_err();
+        match error {
+            ServerFunctionLoweringError::UnsupportedGraphBinding(detail) => {
+                assert!(!detail.is_empty(), "{name}: missing graph diagnostic");
+            }
+            other => panic!("{name}: expected graph diagnostic, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn middleware_graph_rejects_excessive_depth() {
     use forge_start_compiler::{MiddlewareGraphModule, MiddlewareGraphResolution};
 

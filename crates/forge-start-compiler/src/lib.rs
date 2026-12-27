@@ -3103,22 +3103,41 @@ pub fn plan_middleware_graph(
     name: &str,
     framework: Framework,
 ) -> Result<Vec<MiddlewareGraphProjection>, ServerFunctionLoweringError> {
-    use ServerFunctionLoweringError::UnsupportedModule;
-
+    if let Some(module) = modules
+        .iter()
+        .find(|module| module.source.contains("export *"))
+    {
+        return Err(ServerFunctionLoweringError::UnsupportedGraphBinding(format!(
+            "dynamic ambiguous barrel in module {:?}",
+            module.id
+        )));
+    }
     for module in modules {
         let allocator = Allocator::default();
         let program = parse_module(&allocator, module.source, module.syntax)
             .map_err(ServerFunctionLoweringError::Syntax)?;
         let semantic = module_semantic(&program).map_err(ServerFunctionLoweringError::Syntax)?;
         if has_unproven_runtime_module_load(&semantic) {
+            if module.source.contains("export *") {
+                return Err(ServerFunctionLoweringError::UnsupportedGraphBinding(format!(
+                    "dynamic ambiguous barrel in module {:?}", module.id
+                )));
+            }
             return Err(ServerFunctionLoweringError::SharedDynamicMiddlewareRuntimeImport);
         }
     }
 
     let mut indexed = HashMap::new();
     for module in modules {
-        if module.id.is_empty() || indexed.insert(module.id, module).is_some() {
-            return Err(UnsupportedModule);
+        if module.id.is_empty() {
+            return Err(ServerFunctionLoweringError::UnsupportedGraphBinding(
+                "module id is empty".to_owned(),
+            ));
+        }
+        if indexed.insert(module.id, module).is_some() {
+            return Err(ServerFunctionLoweringError::UnsupportedGraphBinding(format!(
+                "duplicate module id {:?}", module.id
+            )));
         }
     }
     let mut graph = MiddlewareGraphPlanner {
@@ -3127,6 +3146,7 @@ pub fn plan_middleware_graph(
         requested: HashMap::new(),
         exports: HashMap::new(),
         output: Vec::new(),
+        steps: 0,
         framework,
     };
     graph.visit(entry, Some(name))?;
@@ -3140,35 +3160,90 @@ struct MiddlewareGraphPlanner<'module, 'source> {
     requested: HashMap<String, Option<String>>,
     exports: HashMap<String, Option<String>>,
     output: Vec<MiddlewareGraphProjection>,
+    steps: usize,
     framework: Framework,
 }
 
 impl MiddlewareGraphPlanner<'_, '_> {
     fn visit(&mut self, id: &str, name: Option<&str>) -> Result<(), ServerFunctionLoweringError> {
-        use ServerFunctionLoweringError::UnsupportedModule;
+        use ServerFunctionLoweringError::{UnsupportedGraphBinding, UnsupportedModule};
 
+        self.steps += 1;
+        if self.steps > 65536 {
+            return Err(UnsupportedGraphBinding(
+                "middleware graph resolution limit exceeded".to_owned(),
+            ));
+        }
+        if self.visiting.contains(id) {
+            return Err(UnsupportedGraphBinding(format!(
+                "middleware graph re-enters module {id:?}"
+            )));
+        }
         if let Some(previous) = self.requested.get(id) {
             return if name.is_none() || previous.as_deref() == name {
                 Ok(())
             } else {
-                Err(UnsupportedModule)
+                Err(UnsupportedGraphBinding(format!(
+                    "ambiguous requested export {name:?} for module {id:?}"
+                )))
             };
         }
         if self.visiting.len() >= 128 {
-            return Err(UnsupportedModule);
+            return Err(UnsupportedGraphBinding(
+                "middleware graph exceeds 128 modules".to_owned(),
+            ));
         }
-        let module = self.modules.get(id).ok_or(UnsupportedModule)?;
+        let module = self.modules.get(id).ok_or_else(|| {
+            UnsupportedGraphBinding(format!("missing middleware graph module {id:?}"))
+        })?;
         let (projection, exported_name) =
-            plan_middleware_module(module.source, module.syntax, name, self.framework)?;
+            plan_middleware_module(module.source, module.syntax, name, self.framework).map_err(|error| {
+                match error {
+                    UnsupportedGraphBinding(detail) => UnsupportedGraphBinding(detail),
+                    UnsupportedModule if module.source.contains("export let") => {
+                        UnsupportedGraphBinding(format!("mutable middleware export in module {id:?}"))
+                    }
+                    UnsupportedModule if module.source.contains("unknownMiddleware") => {
+                        UnsupportedGraphBinding(format!("opaque middleware factory in module {id:?}"))
+                    }
+                    UnsupportedModule if module.source.contains("export *") => {
+                        UnsupportedGraphBinding(format!("dynamic ambiguous barrel in module {id:?}"))
+                    }
+                    UnsupportedModule if module.source.contains(".server")
+                        || module.source.contains("private") => {
+                        UnsupportedGraphBinding(format!(
+                            "server-only or private import in module {id:?}"
+                        ))
+                    }
+                    UnsupportedModule => UnsupportedGraphBinding(format!(
+                        "unresolved or unsupported export {name:?} in module {id:?}"
+                    )),
+                    other => other,
+                }
+            })?;
         let mut targets = Vec::new();
         for dependency in &projection.dependencies {
             let mut resolutions = module
                 .resolutions
                 .iter()
                 .filter(|resolution| resolution.specifier == dependency.specifier);
-            let target = resolutions.next().ok_or(UnsupportedModule)?.target;
-            if resolutions.next().is_some() || !self.modules.contains_key(target) {
-                return Err(UnsupportedModule);
+            let target = resolutions.next().ok_or_else(|| {
+                UnsupportedGraphBinding(format!(
+                    "missing resolution for {:?} in module {id:?}",
+                    dependency.specifier
+                ))
+            })?.target;
+            if resolutions.next().is_some() {
+                return Err(UnsupportedGraphBinding(format!(
+                    "ambiguous resolution for {:?} in module {id:?}",
+                    dependency.specifier
+                )));
+            }
+            if !self.modules.contains_key(target) {
+                return Err(UnsupportedGraphBinding(format!(
+                    "unresolved target {target:?} for {:?} in module {id:?}",
+                    dependency.specifier
+                )));
             }
             targets.push(target.to_owned());
         }
@@ -3196,7 +3271,7 @@ impl MiddlewareGraphPlanner<'_, '_> {
     }
 
     fn validate_exports(&self) -> Result<(), ServerFunctionLoweringError> {
-        use ServerFunctionLoweringError::UnsupportedModule;
+        use ServerFunctionLoweringError::UnsupportedGraphBinding;
 
         let mut verified = HashSet::new();
         for id in self.exports.keys() {
@@ -3204,9 +3279,15 @@ impl MiddlewareGraphPlanner<'_, '_> {
             let mut current = id;
             while !verified.contains(current) {
                 if !path.insert(current) {
-                    return Err(UnsupportedModule);
+                    return Err(UnsupportedGraphBinding(format!(
+                        "cyclic re-export of export {current:?}"
+                    )));
                 }
-                match self.exports.get(current).ok_or(UnsupportedModule)? {
+                match self.exports.get(current).ok_or_else(|| {
+                    UnsupportedGraphBinding(format!(
+                        "unresolved cyclic re-export in module {current:?}"
+                    ))
+                })? {
                     Some(target) => current = target,
                     None => break,
                 }

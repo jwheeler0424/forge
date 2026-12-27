@@ -473,8 +473,9 @@ fn write_graph(input: &str, framework: Framework) -> io::Result<ExitCode> {
             resolutions: &module.resolutions,
         })
         .collect();
-    let Ok(projections) = plan_middleware_graph(&borrowed, entry, name, framework) else {
-        return Ok(fail(1, "unsupported middleware graph"));
+    let projections = match plan_middleware_graph(&borrowed, entry, name, framework) {
+        Ok(projections) => projections,
+        Err(error) => return Ok(fail(1, &error.to_string())),
     };
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "FORGE_START_GRAPH 1\n{}", projections.len())?;

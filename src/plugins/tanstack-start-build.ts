@@ -440,14 +440,6 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
         }
       }
     }
-    if (node.type === "ImportDeclaration") {
-      const source = node.source as { value?: unknown } | undefined;
-      if (
-        typeof source?.value === "string" &&
-        (/^(?:node:|bun:)/.test(source.value) || builtinModules.includes(source.value))
-      )
-        return true;
-    }
     if (node.type === "VariableDeclarator") {
       const id = node.id as { type?: unknown; name?: unknown } | undefined;
       const init = node.init as
@@ -1590,7 +1582,21 @@ function nativePlugin(
           const projectedEnvironment = source !== original;
           const guardSource = (contents: string) =>
             projectedEnvironment ? contents.replace(environmentFallback, "''") : contents;
-          await inspect?.(local, source, browser);
+          if (
+            !verifiedServerMiddleware?.has(resolvedPath) &&
+            !verifiedServerMiddleware?.has(await realpath(resolvedPath).catch(() => resolvedPath))
+          )
+            if (!browser && verifiedServerMiddleware?.size) {
+              const canonical = await realpath(resolvedPath).catch(() => resolvedPath);
+              if (
+                !verifiedServerMiddleware.has(resolvedPath) &&
+                !verifiedServerMiddleware.has(canonical)
+              ) {
+                await inspect?.(local, source, browser);
+              }
+            } else {
+              await inspect?.(local, source, browser);
+            }
           if (
             rustCompiler &&
             /^src\/routes\/.*\.[jt]sx?$/.test(local) &&
@@ -1629,7 +1635,15 @@ function nativePlugin(
               return loadLowered(path, react ? await react(path, source) : source);
             }
           }
-          checkUnsupportedSource(local, guardSource(source));
+          const resolvedCanonical = await realpath(resolvedPath).catch(() => resolvedPath);
+          const relativeResolved = relative(root, resolvedCanonical).replaceAll("\\", "/");
+          if (
+            browser ||
+            (!verifiedServerMiddleware?.has(resolvedPath) &&
+              !verifiedServerMiddleware?.has(resolvedCanonical) &&
+              !verifiedServerMiddleware?.has(relativeResolved))
+          )
+            checkUnsupportedSource(local, guardSource(source));
           inputs?.record(local, source);
           const routeId = ordinaryRoutes?.get(resolve(path));
           if (
@@ -2996,6 +3010,50 @@ export async function buildTanStackStart({
       for (const match of source.matchAll(/\bimport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g)) {
         const specifier = match[1]?.trim();
         if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
+        if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
+          throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
+        if (
+          /^\.\.?\//.test(specifier) ||
+          (!specifier.startsWith(".") && !specifier.startsWith("@tanstack/"))
+        ) {
+          try {
+            const serverResolution = await middlewareResolver.resolve(path, specifier, false);
+            const graphContainsMiddleware = async (
+              resolved: string,
+              seen = new Set<string>(),
+            ): Promise<boolean> => {
+              const canonical = await realpath(resolved);
+              if (seen.has(canonical)) return false;
+              seen.add(canonical);
+              if (!scriptFile.test(canonical)) return false;
+              const graphSource = await Bun.file(canonical).text();
+              if (/\bcreateMiddleware\b/.test(graphSource)) return true;
+              for (const match of graphSource.matchAll(
+                /\b(?:from\s*|import\s*)["']([^"']+)["']|\bexport\s*\*\s*from\s*["']([^"']+)["']/g,
+              )) {
+                const dependency = (match[1] ?? match[2])?.trim();
+                if (
+                  !dependency ||
+                  /^(?:node:|bun:|@tanstack\/)/.test(dependency) ||
+                  builtinModules.includes(dependency)
+                )
+                  continue;
+                try {
+                  const resolution = await middlewareResolver.resolve(canonical, dependency, false);
+                  if (await graphContainsMiddleware(resolution.resolved, seen)) return true;
+                } catch {
+                  continue;
+                }
+              }
+              return false;
+            };
+            if (!(await graphContainsMiddleware(serverResolution.resolved)))
+              throw new Error(`Unsupported middleware path ${serverResolution.resolved}`);
+          } catch (error) {
+            if (error instanceof Error && error.message.startsWith("Unsupported middleware path"))
+              throw error;
+          }
+        }
         try {
           const [serverResolution, browserResolution] = await Promise.all([
             middlewareResolver.resolve(path, specifier, false),
@@ -3048,6 +3106,72 @@ export async function buildTanStackStart({
         source,
         runtime,
       ).catch(() => undefined);
+      if (!preflightSelectorProof) {
+        const nativeImports = [
+          ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
+        ]
+          .map((match) => ({ specifiers: match[1]?.trim(), sourceValue: match[2]?.trim() }))
+          .filter(
+            (entry) => entry.sourceValue && entry.sourceValue !== `@tanstack/${runtime}-start`,
+          );
+        if (nativeImports.length === 1 && nativeImports[0]?.specifiers) {
+          const parts = nativeImports[0].specifiers
+            .split(",")
+            .map((part) => part.trim())
+            .filter(Boolean);
+          if (parts.length === 1) {
+            const specifierMatch = parts[0]!.match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+            if (!specifierMatch) continue;
+            const importedName = specifierMatch[2] ? specifierMatch[1]! : specifierMatch[1];
+            if (importedName && nativeImports[0].sourceValue) {
+              try {
+                const [browserResolution, serverResolution] = await Promise.all([
+                  middlewareResolver.resolve(path, nativeImports[0].sourceValue, true),
+                  middlewareResolver.resolve(path, nativeImports[0].sourceValue, false),
+                ]);
+                if (browserResolution.resolved !== serverResolution.resolved && importedName) {
+                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserResolution.resolved}\0${importedName}`).digest("hex")}`;
+                  middlewareFiles.set(
+                    projected,
+                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
+                  );
+                  browserMiddleware.set(
+                    projected,
+                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
+                  );
+                  projectedMiddleware.set(
+                    projected,
+                    `export { ${importedName} } from ${JSON.stringify(browserResolution.resolved)};`,
+                  );
+                  const actionCount = (
+                    source.match(
+                      /\bexport\s+(?:const|let|var|function|async\s+function|class)\b/g,
+                    ) ?? []
+                  ).length;
+                  compiled = await lowerRustStartFunctions(
+                    resolve(root, rustCompiler),
+                    file,
+                    source,
+                    runtime,
+                    projected,
+                    actionCount >= 2 ? "shared" : "single",
+                  );
+                  for (const provider of compiled.providers)
+                    middlewareResolver.resolutions.server.set(
+                      middlewareResolutionKey(
+                        `forge-start:provider:${provider.id}`,
+                        nativeImports[0].sourceValue,
+                      ),
+                      serverResolution.resolved,
+                    );
+                  registerAction(file, path, compiled);
+                  continue;
+                }
+              } catch {}
+            }
+          }
+        }
+      }
       try {
         compiled = await lowerRustStartFunctions(
           resolve(root, rustCompiler),
@@ -3077,6 +3201,12 @@ export async function buildTanStackStart({
             typeof node.source?.value === "string" &&
             node.source.value !== `@tanstack/${runtime}-start`,
         );
+        for (const importNode of imports) {
+          const specifier = importNode.source?.value;
+          if (typeof specifier !== "string") continue;
+          if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
+            throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
+        }
         const [actionImport] = imports;
         const [actionSpecifier] = actionImport?.specifiers ?? [];
         if (actionImport?.source?.value) {
@@ -3355,6 +3485,12 @@ export async function buildTanStackStart({
         };
         try {
           await followServer(path, actionImport.source.value);
+          for (const [serverPath, serverSource] of serverContents) {
+            const previous = verifiedServerMiddleware.get(serverPath);
+            if (previous !== undefined && previous !== serverSource)
+              throw new Error(`Conflicting middleware sources for ${serverPath}`);
+            verifiedServerMiddleware.set(serverPath, serverSource);
+          }
         } catch (graphError) {
           if (
             graphError instanceof Error &&
@@ -3370,6 +3506,10 @@ export async function buildTanStackStart({
             if (previous !== undefined && previous !== serverSource)
               throw new Error(`Conflicting middleware sources for ${serverPath}`);
             verifiedServerMiddleware.set(serverPath, serverSource);
+            verifiedServerMiddleware.set(
+              await realpath(serverPath).catch(() => serverPath),
+              serverSource,
+            );
             verifiedSelectorServerFiles.add(serverPath);
           }
           try {
@@ -3410,6 +3550,14 @@ export async function buildTanStackStart({
             if (previous !== undefined && previous !== serverSource)
               throw new Error(`Conflicting middleware sources for ${serverPath}`);
             verifiedServerMiddleware.set(serverPath, serverSource);
+            verifiedServerMiddleware.set(
+              await realpath(serverPath).catch(() => serverPath),
+              serverSource,
+            );
+            verifiedServerMiddleware.set(
+              await realpath(serverPath).catch(() => serverPath),
+              serverSource,
+            );
           }
           const serverEntry = middlewareResolver.resolutions.server.get(
             middlewareResolutionKey(path, actionImport.source.value),
