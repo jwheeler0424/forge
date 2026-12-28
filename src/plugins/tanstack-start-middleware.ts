@@ -314,12 +314,66 @@ export function createMiddlewareGraphResolver({
           typeof binding.init.value !== "boolean"
         )
           return unsupported;
+        let serverResolved: string;
+        try {
+          ({ resolved: serverResolved } = await this.resolve(
+            importer,
+            specifier,
+            false,
+            packageRoot,
+          ));
+        } catch {
+          return unsupported;
+        }
+        watched.add(serverResolved);
+        provisional?.add(serverResolved);
+        const serverFile = Bun.file(serverResolved);
+        if (serverFile.size > 4_194_304) return unsupported;
+        const serverSource = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          await serverFile.arrayBuffer(),
+        );
+        const serverAst = parse(serverSource, {
+          sourceType: "module",
+          plugins: [
+            ...(/\.tsx?$/.test(serverResolved) ? ["typescript"] : []),
+            ...(/\.[jt]sx$/.test(serverResolved) ? ["jsx"] : []),
+          ],
+        });
+        if (serverAst.program.directives.length !== 0 || serverAst.program.interpreter)
+          return unsupported;
+        const serverBinding = serverAst.program.body
+          .map((statement) => {
+            if (
+              statement.type !== "ExportNamedDeclaration" ||
+              statement.exportKind !== "value" ||
+              statement.declaration?.type !== "VariableDeclaration" ||
+              statement.declaration.kind !== "const" ||
+              statement.declaration.declare
+            )
+              return undefined;
+            return statement.declaration.declarations.find(
+              (declaration) =>
+                declaration.id?.type === "Identifier" && declaration.id.name === binding.id.name,
+            );
+          })
+          .find((declaration) => declaration?.init?.type === "BooleanLiteral");
+        if (
+          !serverBinding ||
+          serverBinding.id?.type !== "Identifier" ||
+          serverBinding.id.typeAnnotation ||
+          serverBinding.init?.type !== "BooleanLiteral" ||
+          typeof serverBinding.init.value !== "boolean"
+        )
+          return unsupported;
         return {
           status: "supported" as const,
           identity: resolved,
           exportName: binding.id.name,
           value: binding.init.value,
           source,
+          serverIdentity: serverResolved,
+          serverValue: serverBinding.init.value,
+          serverSource,
         };
       } catch {
         return unsupported;

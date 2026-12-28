@@ -3045,7 +3045,6 @@ export async function buildTanStackStart({
     rpc.server.set(file, compiled.ssr);
     if (compiled.providers.length === 0)
       throw new Error(`Invalid Start server function provider frame for ${file}`);
-    const canonical = compiled.providers[0]!;
     for (const [index, { binding, id, exportName, code }] of compiled.providers.entries()) {
       if (!binding || !id || !exportName)
         throw new Error(`Invalid Start server function provider frame for ${file}`);
@@ -3054,11 +3053,6 @@ export async function buildTanStackStart({
       if (providerBindings.has(binding) || providerIds.has(id)) {
         if (existing?.contents === code && existing.path === path) continue;
         throw new Error(`Duplicate Start server function provider: ${id}`);
-      }
-      if (index > 0) {
-        const expected = `export { ${exportName} } from "forge-start:provider:${canonical.id}";`;
-        if (code !== expected)
-          throw new Error(`Invalid shared Start server function provider identity: ${binding}`);
       }
       providerBindings.add(binding);
       providerIds.add(id);
@@ -3110,14 +3104,6 @@ export async function buildTanStackStart({
       filename: string,
     ): Promise<void> => {
       if (hasDynamicMiddlewareLoad(body)) {
-        if (rustCompiler) {
-          await analyzeRustStartSelector(
-            resolve(root, rustCompiler),
-            filename,
-            resolvedSource,
-            runtime,
-          ).catch(() => undefined);
-        }
         throw new Error("Unprovable dynamic middleware import");
       }
       const graphJson = JSON.stringify(body);
@@ -3142,7 +3128,7 @@ export async function buildTanStackStart({
           if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
           if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
           if (specifier.includes("actions"))
-            throw new Error(`Middleware graph re-enters action module ${file}`);
+            throw new Error("Middleware graph re-enters action module");
           if (specifier.includes("actions") || specifier.includes("bridge")) {
             let directResolved: string | undefined;
             try {
@@ -3158,7 +3144,7 @@ export async function buildTanStackStart({
                 specifier.includes("bridge")
               ) {
                 if (specifier.includes("actions") || directCanonical === actionCanonical)
-                  throw new Error(`Middleware graph re-enters action module ${file}`);
+                  throw new Error("Middleware graph re-enters action module");
               }
             }
           }
@@ -3176,7 +3162,7 @@ export async function buildTanStackStart({
             () => resolved.resolved,
           );
           if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
-            throw new Error(`Middleware graph re-enters action module ${file}`);
+            throw new Error("Middleware graph re-enters action module");
           if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
           seen.add(resolvedCanonical);
           const contents = await Bun.file(resolved.resolved).text();
@@ -3193,7 +3179,7 @@ export async function buildTanStackStart({
           if (specifier && specifier !== `@tanstack/${runtime}-start`) {
             if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
             if (specifier.includes("actions"))
-              throw new Error(`Middleware graph re-enters action module ${file}`);
+              throw new Error("Middleware graph re-enters action module");
             let resolved;
             try {
               resolved = { resolved: await Bun.resolveSync(specifier, dirname(importer)) };
@@ -3208,7 +3194,7 @@ export async function buildTanStackStart({
               () => resolved.resolved,
             );
             if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
-              throw new Error(`Middleware graph re-enters action module ${file}`);
+              throw new Error("Middleware graph re-enters action module");
             if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
             seen.add(resolvedCanonical);
             const contents = await Bun.file(resolved.resolved).text();
@@ -3226,7 +3212,7 @@ export async function buildTanStackStart({
             sourceNode?.value === "./actions" ||
             String(sourceNode?.value ?? "").includes("actions")
           )
-            throw new Error(`Middleware graph re-enters action module ${file}`);
+            throw new Error("Middleware graph re-enters action module");
           throw new Error("Unprovable dynamic middleware import");
         }
         const serialized = JSON.stringify(record);
@@ -3491,7 +3477,7 @@ export async function buildTanStackStart({
         const reentry = new RegExp(
           `\\bimport\\s*\\(\\s*["'][^"']*(?:actions|bridge)[^"']*["']\\s*\\)`,
         ).test(module.source);
-        if (reentry) throw new Error("Unsupported middleware path");
+        if (reentry) throw new Error("Middleware graph re-enters action module");
         throw new Error("Unprovable dynamic middleware import");
       }
       if (/unknownMiddleware\b|\bmakeGuard\s*=/.test(module.source))
@@ -3592,6 +3578,12 @@ export async function buildTanStackStart({
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         await Bun.file(path).arrayBuffer(),
       );
+      let preflightSelectorProof = await analyzeRustStartSelector(
+        resolve(root, rustCompiler),
+        file,
+        source,
+        runtime,
+      ).catch(() => undefined);
       if (
         /globalThis\.createRequire/.test(source) &&
         /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(source)
@@ -3640,10 +3632,10 @@ export async function buildTanStackStart({
               if (detail.startsWith("Detected cycle while resolving"))
                 throw new Error("Unsupported middleware path");
               if (
-                /re-enters module|re-enters action module|private|server-only|\.server|Middleware graph re-enters/.test(
-                  detail,
-                )
+                /re-enters module|re-enters action module|Middleware graph re-enters/.test(detail)
               )
+                throw new Error("Middleware graph re-enters action module");
+              if (/private|server-only|\.server/.test(detail))
                 throw new Error("Unsupported middleware path");
               if (
                 /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
@@ -3684,7 +3676,7 @@ export async function buildTanStackStart({
                 );
                 const actionCanonical = await realpath(path).catch(() => path);
                 if (dynamicCanonical === actionCanonical || dynamicSpecifier.includes("actions"))
-                  throw new Error(`Middleware graph re-enters action module ${file}`);
+                  throw new Error("Middleware graph re-enters action module");
               } catch (dynamicError) {
                 if (
                   dynamicError instanceof Error &&
@@ -3703,13 +3695,6 @@ export async function buildTanStackStart({
         }
       }
       let compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>;
-      let preflightSelectorProof: Awaited<ReturnType<typeof analyzeRustStartSelector>> | undefined;
-      preflightSelectorProof = await analyzeRustStartSelector(
-        resolve(root, rustCompiler),
-        file,
-        source,
-        runtime,
-      ).catch(() => undefined);
       if (!preflightSelectorProof) {
         const nativeImports = [
           ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
@@ -3868,9 +3853,12 @@ export async function buildTanStackStart({
                     graphError.message.includes("outside the app"))
                 ) {
                   if (
-                    graphError.message.startsWith("Unsupported middleware path") ||
-                    graphError.message.includes("re-enters module") ||
                     graphError.message.includes("re-enters action module") ||
+                    graphError.message.includes("re-enters module")
+                  )
+                    throw new Error("Middleware graph re-enters action module");
+                  if (
+                    graphError.message.startsWith("Unsupported middleware path") ||
                     graphError.message.includes("outside the app") ||
                     graphError.message.startsWith("Detected cycle while resolving")
                   )
@@ -3934,7 +3922,7 @@ export async function buildTanStackStart({
               }).decode(await serverFile.arrayBuffer());
               const serverBody = parseModule(serverSource, serverResolution.resolved);
               if (/\bimport\s*\([^)]*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
-                throw new Error(`Middleware graph re-enters action module ${file}`);
+                throw new Error("Middleware graph re-enters action module");
               if (
                 hasDynamicMiddlewareLoad(serverBody) ||
                 JSON.stringify(serverBody).includes('"type":"ImportExpression"')
@@ -3964,14 +3952,7 @@ export async function buildTanStackStart({
           | Awaited<ReturnType<typeof middlewareResolver.validateBooleanSelector>>
           | undefined;
         if (originalError instanceof SharedDynamicMiddlewareImportError) {
-          const selectorProof =
-            preflightSelectorProof ??
-            (await analyzeRustStartSelector(
-              resolve(root, rustCompiler),
-              file,
-              source,
-              runtime,
-            ).catch(() => undefined));
+          const selectorProof = preflightSelectorProof;
           if (
             selectorProof &&
             selectorProof.specifier === actionImport.source.value &&
@@ -3981,6 +3962,15 @@ export async function buildTanStackStart({
             const candidate = await middlewareResolver.validateBooleanSelector(
               path,
               selectorProof.specifier,
+            );
+            console.error(
+              "FORGE_SELECTOR_DEBUG",
+              JSON.stringify({
+                proof: selectorProof,
+                actionImportedName: importedName,
+                actionLocalName: actionSpecifier.local?.name,
+                candidate,
+              }),
             );
             if (candidate.status === "unsupported" && "resolutionError" in candidate)
               throw new Error(`${originalError.message}\n${String(candidate.resolutionError)}`, {
@@ -4005,7 +3995,7 @@ export async function buildTanStackStart({
               await Bun.file(serverResolution.resolved).arrayBuffer(),
             );
             if (/\bimport\s*\(\s*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
-              throw new Error(`Middleware graph re-enters action module ${file}`);
+              throw new Error("Middleware graph re-enters action module");
             for (const dynamicMatch of serverSource.matchAll(
               /\bimport\s*\(\s*["']([^"']+)\s*["']\s*\)/g,
             )) {
@@ -4021,7 +4011,7 @@ export async function buildTanStackStart({
                 )) === (await realpath(path).catch(() => path)) ||
                   dynamicSpecifier.includes("actions"))
               )
-                throw new Error(`Middleware graph re-enters action module ${file}`);
+                throw new Error("Middleware graph re-enters action module");
             }
             const nestedCreateRequireAlias =
               serverSource.includes("globalThis.createRequire") &&
@@ -4038,13 +4028,17 @@ export async function buildTanStackStart({
                 serverSource,
               )
             )
-              throw new Error(`Middleware graph re-enters action module ${file}`);
+              throw new Error("Middleware graph re-enters action module");
           }
         } catch (serverGraphError) {
           if (
             serverGraphError instanceof Error &&
-            (serverGraphError.message.includes("Unprovable dynamic middleware import") ||
-              serverGraphError.message.includes("re-enters action module"))
+            serverGraphError.message.includes("Unprovable dynamic middleware import")
+          )
+            throw new Error("Unsupported middleware path");
+          if (
+            serverGraphError instanceof Error &&
+            serverGraphError.message.includes("re-enters action module")
           )
             throw serverGraphError;
         }
@@ -4126,8 +4120,9 @@ export async function buildTanStackStart({
           const { resolved } = resolvedDependency;
           packageRoot = resolvedDependency.packageRoot;
           if (resolved === actionModule || resolved === canonicalRoot)
-            throw new Error("Unsupported middleware path");
-          if (serverActive.has(resolved)) throw new Error("Unsupported middleware path");
+            throw new Error("Middleware graph re-enters action module");
+          if (serverActive.has(resolved))
+            throw new Error("Middleware graph re-enters action module");
           if (serverSeen.has(resolved)) return;
           if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
           serverSeen.add(resolved);
@@ -4300,11 +4295,19 @@ export async function buildTanStackStart({
             verifiedSelectorServerFiles.add(serverPath);
           }
           try {
+            console.error(
+              "FORGE_SELECTOR_LOWER",
+              JSON.stringify({
+                browserLength: selector.source.length,
+                serverLength: selector.serverSource.length,
+              }),
+            );
             compiled = await lowerRustStartSelector(
               resolve(root, rustCompiler),
               file,
               source,
               selector.source,
+              selector.serverSource,
               runtime,
             );
           } catch {

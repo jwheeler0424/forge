@@ -535,6 +535,7 @@ fn valid_middleware_import(import: &ImportDeclaration<'_>) -> bool {
 pub fn lower_many_mapped_middleware_selector(
     source: &str,
     browser_source: &str,
+    server_source: &str,
     syntax: Syntax,
     filename: &str,
     framework: Framework,
@@ -568,6 +569,35 @@ pub fn lower_many_mapped_middleware_selector(
     if declaration.kind != VariableDeclarationKind::Const
         || declaration.declare
         || binding.name != proof.imported_name()
+    {
+        return Err(UnsupportedModule);
+    }
+
+    let server_allocator = Allocator::default();
+    let server_program = parse_module(&server_allocator, server_source, syntax)
+        .map_err(ServerFunctionLoweringError::Syntax)?;
+    module_semantic(&server_program).map_err(ServerFunctionLoweringError::Syntax)?;
+    if server_program.hashbang.is_some() || !server_program.directives.is_empty() {
+        return Err(UnsupportedModule);
+    }
+    let [Statement::ExportDeclaration(server_export)] = server_program.body.as_slice() else {
+        return Err(UnsupportedModule);
+    };
+    let Declaration::VariableDeclaration(server_declaration) = &server_export.declaration else {
+        return Err(UnsupportedModule);
+    };
+    let [server_declarator] = server_declaration.declarations.as_slice() else {
+        return Err(UnsupportedModule);
+    };
+    let BindingPattern::BindingIdentifier(server_binding) = &server_declarator.id else {
+        return Err(UnsupportedModule);
+    };
+    let Some(Expression::BooleanLiteral(server_literal)) = &server_declarator.init else {
+        return Err(UnsupportedModule);
+    };
+    if server_declaration.kind != VariableDeclarationKind::Const
+        || server_declaration.declare
+        || server_binding.name != proof.imported_name()
     {
         return Err(UnsupportedModule);
     }

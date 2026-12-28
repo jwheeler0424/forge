@@ -33,10 +33,15 @@ fn selector_frame(source: &str) -> String {
 }
 
 fn selector_lower_frame(entry: &str, browser: &str) -> String {
+    selector_lower_frame_with_server(entry, browser, browser)
+}
+
+fn selector_lower_frame_with_server(entry: &str, browser: &str, server: &str) -> String {
     format!(
-        "FORGE_START_SELECTOR_LOWER_INPUT 1\n{} {}\n{entry}{browser}",
+        "FORGE_START_SELECTOR_LOWER_INPUT 1\n{} {} {}\n{entry}{browser}{server}",
         entry.len(),
-        browser.len()
+        browser.len(),
+        server.len()
     )
 }
 
@@ -166,6 +171,7 @@ fn lower_selector_v1_uses_validated_utf8_frame_and_mapped_value() {
         };
         let lowered = forge_start_compiler::lower_many_mapped_middleware_selector(
             &entry,
+            &browser,
             &browser,
             Syntax::Tsx,
             "src/actions.ts",

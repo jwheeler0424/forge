@@ -162,6 +162,58 @@ Verification:
 
 Opaque middleware parity is complete only when arbitrary graphs are exercised by real browser and server modules, the browser graph contains no private source, upstream identity is matched, and dev/production/rebuild behavior passes the full suite. Static or semantic reconstruction must not remain the supporting mechanism.
 
+## Measured baseline and ordered implementation slices
+
+Current full-suite red baseline: **77 passing / 19 failing** across `native-multi-action-middleware.test.ts` and `native-imported-middleware.test.ts`.
+
+### Slice 1: Mapped selector parity
+
+- Failures: both mapped boolean selector directions, mapped selector rebuild, dev rebuild bare browser mapping, and reexported browser-mapped native graph projection.
+- Fix one canonical target-specific resolution record: selector proof, browser value, server value, canonical leaf, and source snapshot.
+- Validate browser and server graphs independently without source-text reconstruction.
+- Stop when the five mapped-selector/reexport/rebuild cases are green.
+
+### Slice 2: Imported graph and reexport parity
+
+- Failures: unresolved cyclic reexports and mutable middleware.
+- Fix binding-aware reexport traversal and cycle/ambiguity detection in the host and Rust graph validators.
+- Stop when import/reexport/cycle/mutable isolated cases are green.
+
+### Slice 3: Dynamic and runtime fail-close parity
+
+- Failures: imported `createRequire`, top-level side effects, runtime module loads, and constructor literals.
+- Centralize runtime-import and side-effect rejection before lowering or application execution.
+- Stop when these cases reject with stable diagnostics and zero reads/events.
+
+### Slice 4: Shared provider and ESM identity
+
+- Failures: shared provider dynamic module loads, pinned constructor literals, and cyclic/noncyclic shared dynamic providers.
+- Use the Rust provider share predicate only for structurally shared middleware declarations.
+- Preserve provider exports and action IDs through browser/SSR/provider frames.
+- Stop when both cyclic and noncyclic provider cases match pinned behavior.
+
+### Slice 5: Watch and last-good rebuilds
+
+- Failures: bare browser selector rebuild and mapped selector snapshot rebuild.
+- Build the watch set from the canonical browser/server graph union and package manifests.
+- Preserve last-good state and remove stale watches after successful or failed generations.
+- Stop when change/delete/rename/failed-build recovery cases are green.
+
+### Slice 6: Full release gate
+
+- Run 164 Rust compiler tests, both 96-case middleware suites, `bun --check`, packed/peer gates if available, and privacy scans.
+- Update parity documentation only after all executable gates are green.
+
+## Implementation sequence
+
+1. Baseline and measured red cluster.
+2. Mapped selector resolution/snapshot/linker slice.
+3. Reexport/cycle/mutable graph slice.
+4. Dynamic/runtime/side-effect fail-close slice.
+5. Shared provider identity slice.
+6. Watch/recovery slice.
+7. Full Rust, Bun, privacy, packed, and documentation gates.
+
 ## Execution assignment
 
 - Agent A: Restore baseline and own the target graph snapshot model in `src/plugins/tanstack-start-build.ts` and `src/plugins/tanstack-start-middleware.ts`.

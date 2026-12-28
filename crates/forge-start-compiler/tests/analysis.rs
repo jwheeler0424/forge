@@ -3575,6 +3575,7 @@ fn assert_mapped_selector_preserves_shared_provider(source: &str) {
         let result = forge_start_compiler::lower_many_mapped_middleware_selector(
             source,
             &browser_source,
+            &browser_source,
             Syntax::Ts,
             "src/actions.ts",
             Framework::React,
@@ -3663,6 +3664,7 @@ fn mapped_selector_lowering_validates_sources_and_preserves_shared_provider() {
             forge_start_compiler::lower_many_mapped_middleware_selector(
                 source,
                 browser,
+                browser,
                 Syntax::Ts,
                 "src/actions.ts",
                 Framework::React
@@ -3680,6 +3682,7 @@ fn mapped_selector_lowering_validates_sources_and_preserves_shared_provider() {
             forge_start_compiler::lower_many_mapped_middleware_selector(
                 &escaped,
                 "export const enabled = true;",
+                "export const enabled = true;",
                 Syntax::Ts,
                 "src/actions.ts",
                 Framework::React
@@ -3691,6 +3694,7 @@ fn mapped_selector_lowering_validates_sources_and_preserves_shared_provider() {
     assert!(
         forge_start_compiler::lower_many_mapped_middleware_selector(
             &import_first,
+            "export const enabled = false;",
             "export const enabled = false;",
             Syntax::Ts,
             "src/actions.ts",
@@ -3713,6 +3717,7 @@ fn mapped_selector_keeps_server_secrets_out_of_browser_output() {
     ";
     let lowered = forge_start_compiler::lower_many_mapped_middleware_selector(
         source,
+        "export const enabled = false;",
         "export const enabled = false;",
         Syntax::Ts,
         "action.ts",

@@ -106,24 +106,27 @@ export async function lowerRustStartFunctions(
   framework: StartFramework = "react",
   projectedImport?: string,
   projectedMode: "single" | "shared" = "single",
-  selectorSource?: string,
+  browserSelectorSource?: string,
+  serverSelectorSource?: string,
 ) {
   const input =
-    selectorSource === undefined
+    browserSelectorSource === undefined
       ? source
-      : `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(selectorSource)}\n${source}${selectorSource}`;
+      : `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(browserSelectorSource)} ${Buffer.byteLength(serverSelectorSource ?? "")}\n${source}${browserSelectorSource}${serverSelectorSource ?? ""}`;
   if (Buffer.byteLength(input) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   if (
-    selectorSource !== undefined &&
+    browserSelectorSource !== undefined &&
     (Buffer.from(source).toString("utf8") !== source ||
-      Buffer.from(selectorSource).toString("utf8") !== selectorSource)
+      Buffer.from(browserSelectorSource).toString("utf8") !== browserSelectorSource ||
+      (serverSelectorSource !== undefined &&
+        Buffer.from(serverSelectorSource).toString("utf8") !== serverSelectorSource))
   )
     throw new Error(`Invalid UTF-8 selector input for ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
     [
-      selectorSource !== undefined
+      browserSelectorSource !== undefined
         ? "lower-selector-v1"
         : projectedImport
           ? projectedMode === "shared"
@@ -210,6 +213,7 @@ export function lowerRustStartSelector(
   file: string,
   source: string,
   browserSource: string,
+  serverSource: string,
   framework: StartFramework,
 ) {
   return lowerRustStartFunctions(
@@ -220,6 +224,7 @@ export function lowerRustStartSelector(
     undefined,
     "single",
     browserSource,
+    serverSource,
   );
 }
 
