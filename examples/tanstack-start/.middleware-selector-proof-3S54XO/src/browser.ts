@@ -1,0 +1,1 @@
+globalThis.sideEffect(); export const publicSelector = true;

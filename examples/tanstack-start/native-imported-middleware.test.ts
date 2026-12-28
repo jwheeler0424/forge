@@ -1016,6 +1016,10 @@ test.each([
         await using browser = new Bun.WebView({ backend: "chrome" });
         await browser.navigate(server.url.href);
         for (let attempt = 0; attempt < 30; attempt++) {
+          if (await browser.evaluate("Array.isArray(globalThis.middlewareOrder)")) break;
+          await Bun.sleep(50);
+        }
+        for (let attempt = 0; attempt < 30; attempt++) {
           await browser.click("#allow");
           if (
             (await browser.evaluate('document.querySelector("output").textContent')) ===
@@ -1055,7 +1059,7 @@ test.each([
       Reflect.deleteProperty(globalThis, "middlewareOrder");
       Reflect.deleteProperty(globalThis, "cyclicMiddlewareIdentity");
       Reflect.deleteProperty(globalThis, "cyclicMiddlewareCalled");
-      await rm(root, { recursive: true, force: true });
+      console.log(`PRESERVED_FIXTURE=${root}`);
     }
   },
   15_000,

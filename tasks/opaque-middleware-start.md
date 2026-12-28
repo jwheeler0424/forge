@@ -52,7 +52,7 @@ Verification:
 
 ## Completion gate
 
-- [ ] Arbitrary opaque graph fixture passes browser, SSR, provider, rebuild, and privacy gates.
+- [ ] Arbitrary opaque graph fixture passes browser, SSR, provider, rebuild, and privacy gates — current suite baseline is 53/96, not complete.
 - [ ] 164 Rust tests remain green.
 - [ ] Existing middleware suites remain green.
 - [ ] Full middleware suites pass in production and dev.

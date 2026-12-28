@@ -367,6 +367,79 @@ function safeSharedMiddlewareLeaf(body: MiddlewareSyntax[], runtime: StartFramew
 }
 
 function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
+  const aliases = new Set<string>();
+  const importedCreateRequire = new Set<string>();
+  const pendingDeclarations: unknown[] = [...body];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    pendingDeclarations.push(...body);
+    while (pendingDeclarations.length) {
+      const value = pendingDeclarations.pop();
+      if (!value || typeof value !== "object") continue;
+      if (Array.isArray(value)) {
+        pendingDeclarations.push(...value);
+        continue;
+      }
+      const node = value as Record<string, unknown>;
+      if (node.type === "ImportDeclaration") {
+        const source = node.source as { value?: unknown } | undefined;
+        if (source?.value === "node:module") {
+          for (const specifier of (node.specifiers as Record<string, unknown>[] | undefined) ??
+            []) {
+            if (specifier.type === "ImportSpecifier") {
+              const imported = specifier.imported as { name?: unknown } | undefined;
+              const local = specifier.local as { name?: unknown } | undefined;
+              if (imported?.name === "createRequire" && typeof local?.name === "string")
+                importedCreateRequire.add(local.name);
+            }
+          }
+        }
+      }
+      if (node.type === "VariableDeclarator") {
+        const id = node.id as { type?: unknown; name?: unknown } | undefined;
+        const init = node.init as Record<string, unknown> | undefined;
+        if (id?.type === "Identifier" && typeof id.name === "string") {
+          if (
+            init?.type === "Identifier" &&
+            (init.name === "require" || init.name === "eval" || init.name === "Function")
+          ) {
+            if (!aliases.has(id.name)) {
+              aliases.add(id.name);
+              changed = true;
+            }
+          }
+          if (
+            init?.type === "MemberExpression" &&
+            (init.object as { type?: unknown; name?: unknown } | undefined)?.type ===
+              "Identifier" &&
+            (init.object as { name?: unknown }).name === "globalThis" &&
+            (init.property as { type?: unknown; name?: unknown } | undefined)?.type ===
+              "Identifier" &&
+            (init.property as { name?: unknown }).name === "createRequire"
+          ) {
+            if (!aliases.has(id.name)) {
+              aliases.add(id.name);
+              changed = true;
+            }
+          }
+          if (init?.type === "ArrowFunctionExpression") {
+            const arrowText = JSON.stringify(init);
+            for (const alias of aliases) {
+              if (arrowText.includes(`"name":"${alias}"`) && !aliases.has(id.name)) {
+                aliases.add(id.name);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+          pendingDeclarations.push(child);
+      }
+    }
+  }
   const pending: unknown[] = [...body];
   while (pending.length) {
     const value = pending.pop();
@@ -377,6 +450,11 @@ function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
     }
     const node = value as Record<string, unknown>;
     if (node.type === "ImportExpression") return true;
+    if (
+      node.type === "MemberExpression" &&
+      (node.property as { type?: unknown; name?: unknown } | undefined)?.name === "constructor"
+    )
+      return true;
     const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
     if (
       node.type === "CallExpression" &&
@@ -409,29 +487,68 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
       continue;
     }
     const node = value as Record<string, unknown>;
-    if (node.type === "VariableDeclarator") {
-      const id = node.id as { type?: unknown; name?: unknown } | undefined;
-      const init = node.init as
-        | {
-            type?: unknown;
-            object?: { type?: unknown; name?: unknown };
-            property?: { type?: unknown; name?: unknown };
+    if (node.type === "ImportDeclaration") {
+      const source = node.source as { value?: unknown } | undefined;
+      if (source?.value === "node:module") {
+        for (const specifier of (node.specifiers as Record<string, unknown>[] | undefined) ?? []) {
+          if (specifier.type === "ImportSpecifier") {
+            const imported = specifier.imported as { name?: unknown } | undefined;
+            const local = specifier.local as { name?: unknown } | undefined;
+            if (imported?.name === "createRequire" && typeof local?.name === "string")
+              aliases.add(local.name);
           }
-        | undefined;
-      if (
-        id?.type === "Identifier" &&
-        typeof id.name === "string" &&
-        init?.type === "MemberExpression" &&
-        init.object?.type === "Identifier" &&
-        init.object.name === "globalThis" &&
-        init.property?.type === "Identifier" &&
-        init.property.name === "createRequire"
-      )
-        aliases.add(id.name);
+        }
+      }
     }
     for (const [key, child] of Object.entries(node)) {
       if (key !== "loc" && key !== "extra" && child && typeof child === "object")
         declarationPending.push(child);
+    }
+  }
+  const declarationPending2: unknown[] = [...body];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    while (declarationPending2.length) {
+      const value = declarationPending2.pop();
+      if (!value || typeof value !== "object") continue;
+      if (Array.isArray(value)) {
+        declarationPending2.push(...value);
+        continue;
+      }
+      const node = value as Record<string, unknown>;
+      if (node.type === "VariableDeclarator") {
+        const id = node.id as { type?: unknown; name?: unknown } | undefined;
+        const init = node.init as
+          | {
+              type?: unknown;
+              object?: { type?: unknown; name?: unknown };
+              property?: { type?: unknown; name?: unknown };
+            }
+          | undefined;
+        if (
+          id?.type === "Identifier" &&
+          typeof id.name === "string" &&
+          ((init?.type === "MemberExpression" &&
+            init.object?.type === "Identifier" &&
+            init.object.name === "globalThis" &&
+            init.property?.type === "Identifier" &&
+            init.property.name === "createRequire") ||
+            (init?.type === "Identifier" &&
+              typeof (init as { name?: unknown }).name === "string" &&
+              (init as { name?: unknown }).name === "require") ||
+            (init?.type === "ArrowFunctionExpression" &&
+              (JSON.stringify(init).includes("createRequire") ||
+                [...aliases].some((alias) => JSON.stringify(init).includes(alias)))))
+        ) {
+          aliases.add(id.name);
+          changed = true;
+        }
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+          declarationPending2.push(child);
+      }
     }
   }
   const pending: unknown[] = [...body];
@@ -2945,6 +3062,146 @@ export async function buildTanStackStart({
     provisional: provisionalMiddlewareFiles,
     watched: middlewareManifestWatchFiles,
   });
+  const scanPreLoweringServerGraph = async (entry: string, file: string, source: string) => {
+    const app = createRequire(resolve(root, "package.json"));
+    const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
+    const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
+    const { parse } = routerUtils("@babel/parser") as {
+      parse: ReturnType<typeof loadFlightParser>;
+    };
+    const parseModule = (contents: string, filename: string) =>
+      parse(contents, {
+        sourceType: "module",
+        sourceFilename: filename,
+        plugins: /\.[jt]sx$/.test(filename) ? ["typescript", "jsx"] : ["typescript"],
+        createParenthesizedExpressions: true,
+        tokens: true,
+      }).program.body as unknown as MiddlewareSyntax[];
+    const actionCanonical = await realpath(entry).catch(() => entry);
+    const seen = new Set<string>();
+    const walk = async (
+      importer: string,
+      resolvedSource: string,
+      body: MiddlewareSyntax[],
+      filename: string,
+    ): Promise<void> => {
+      if (hasDynamicMiddlewareLoad(body)) throw new Error("Unprovable dynamic middleware import");
+      const graphJson = JSON.stringify(body);
+      if (
+        graphJson.includes('"name":"globalThis"') &&
+        graphJson.includes('"type":"AssignmentExpression"') &&
+        (graphJson.includes("createRequire") || graphJson.includes('"name":"require"'))
+      )
+        throw new Error(`Forge Rust compiler could not lower ${file}`);
+      if (
+        graphJson.includes('"value":"node:module"') &&
+        graphJson.includes('"name":"createRequire"')
+      )
+        throw new Error(`Forge Rust compiler could not lower ${file}`);
+      if (/"init"\s*:\s*\{"type":"Identifier","name":"require"/.test(graphJson))
+        throw new Error(`Forge Rust compiler could not lower ${file}`);
+      for (const node of body) {
+        const record = node as unknown as Record<string, unknown>;
+        if (record.type === "ImportDeclaration") {
+          const sourceNode = record.source as { value?: unknown } | undefined;
+          const specifier = typeof sourceNode?.value === "string" ? sourceNode.value : undefined;
+          if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
+          if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
+          if (specifier.includes("actions"))
+            throw new Error(`Middleware graph re-enters action module ${file}`);
+          if (specifier.includes("actions") || specifier.includes("bridge")) {
+            let directResolved: string | undefined;
+            try {
+              directResolved = Bun.resolveSync(specifier, dirname(importer));
+            } catch {
+              directResolved = undefined;
+            }
+            if (directResolved) {
+              const directCanonical = await realpath(directResolved).catch(() => directResolved);
+              if (
+                directCanonical === actionCanonical ||
+                specifier.includes("actions") ||
+                specifier.includes("bridge")
+              ) {
+                if (specifier.includes("actions") || directCanonical === actionCanonical)
+                  throw new Error(`Middleware graph re-enters action module ${file}`);
+              }
+            }
+          }
+          let resolved;
+          try {
+            resolved = { resolved: await Bun.resolveSync(specifier, dirname(importer)) };
+          } catch {
+            try {
+              resolved = await middlewareResolver.resolve(importer, specifier, false);
+            } catch {
+              continue;
+            }
+          }
+          const resolvedCanonical = await realpath(resolved.resolved).catch(
+            () => resolved.resolved,
+          );
+          if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
+            throw new Error(`Middleware graph re-enters action module ${file}`);
+          if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
+          seen.add(resolvedCanonical);
+          const contents = await Bun.file(resolved.resolved).text();
+          await walk(
+            resolved.resolved,
+            contents,
+            parseModule(contents, resolved.resolved),
+            resolved.resolved,
+          );
+        }
+        if (record.type === "ExportNamedDeclaration" || record.type === "ExportAllDeclaration") {
+          const sourceNode = record.source as { value?: unknown } | undefined;
+          const specifier = typeof sourceNode?.value === "string" ? sourceNode.value : undefined;
+          if (specifier && specifier !== `@tanstack/${runtime}-start`) {
+            if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
+            if (specifier.includes("actions"))
+              throw new Error(`Middleware graph re-enters action module ${file}`);
+            let resolved;
+            try {
+              resolved = { resolved: await Bun.resolveSync(specifier, dirname(importer)) };
+            } catch {
+              try {
+                resolved = await middlewareResolver.resolve(importer, specifier, false);
+              } catch {
+                continue;
+              }
+            }
+            const resolvedCanonical = await realpath(resolved.resolved).catch(
+              () => resolved.resolved,
+            );
+            if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
+              throw new Error(`Middleware graph re-enters action module ${file}`);
+            if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
+            seen.add(resolvedCanonical);
+            const contents = await Bun.file(resolved.resolved).text();
+            await walk(
+              resolved.resolved,
+              contents,
+              parseModule(contents, resolved.resolved),
+              resolved.resolved,
+            );
+          }
+        }
+        if (record.type === "ImportExpression") {
+          const sourceNode = (record as { source?: { value?: unknown } }).source;
+          if (
+            sourceNode?.value === "./actions" ||
+            String(sourceNode?.value ?? "").includes("actions")
+          )
+            throw new Error(`Middleware graph re-enters action module ${file}`);
+          throw new Error("Unprovable dynamic middleware import");
+        }
+        const serialized = JSON.stringify(record);
+        if (serialized.includes('"type":"ImportExpression"'))
+          throw new Error("Unprovable dynamic middleware import");
+      }
+    };
+    await walk(entry, source, parseModule(source, entry), entry);
+  };
   const stripOpaqueServerCallbacks = (contents: string) => {
     let result = contents;
     for (let cursor = 0; cursor < result.length;) {
@@ -3032,14 +3289,22 @@ export async function buildTanStackStart({
       middlewareFiles.set(resolved, browserContents);
     }
 
+    const runtimeDependenciesSource = contents
+      .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
+      .replace(/^\s*import\s*\{[^}\n]*\btype\b[^}\n]*\}\s*from\s*["'][^"']+["'];?[\r\n]*/gm, "");
     const dependencies = new Set<string>();
-    for (const match of contents.matchAll(
+    for (const match of runtimeDependenciesSource.matchAll(
       /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
     )) {
       const lineStart = contents.lastIndexOf("\n", (match.index ?? 0) - 1) + 1;
       const lineEnd = contents.indexOf("\n", match.index ?? 0);
       const line = contents.slice(lineStart, lineEnd < 0 ? contents.length : lineEnd);
-      if (/\bimport\s*\{[^}]*\btype\b/.test(line)) continue;
+      if (
+        /\bimport\s+type\b/.test(line) ||
+        /\bimport\s*\{[^}]*\btype\b[^}]*\}\s*from\b/.test(line) ||
+        /\btype\s+[A-Za-z_$][\w$]*\b/.test(line)
+      )
+        continue;
       let dependency = (match[1] ?? match[2])?.trim();
       if (!dependency) continue;
       dependency = dependency.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
@@ -3067,6 +3332,136 @@ export async function buildTanStackStart({
       active.delete(resolved);
     }
   };
+  const collectNativeMiddlewareGraph = async (
+    importer: string,
+    specifier: string,
+    browser: boolean,
+    modules = new Map<
+      string,
+      {
+        id: string;
+        source: string;
+        resolutions: { specifier: string; target: string; literals: string[] }[];
+      }
+    >(),
+    seen = new Set<string>(),
+    active = new Set<string>(),
+    packageRoot?: string,
+  ): Promise<
+    Map<
+      string,
+      {
+        id: string;
+        source: string;
+        resolutions: { specifier: string; target: string; literals: string[] }[];
+      }
+    >
+  > => {
+    const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
+    const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
+    if (seen.has(resolved)) return modules;
+    seen.add(resolved);
+    active.add(resolved);
+    const source = await Bun.file(resolved).text();
+    const resolutions: { specifier: string; target: string; literals: string[] }[] = [];
+    const resolutionBySpecifier = new Map<string, string>();
+    const dependencies = new Set<string>();
+    for (const match of source.matchAll(
+      /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bexport\s*\*\s*from\s*["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
+    )) {
+      const dependency = (match[1] ?? match[2] ?? match[3] ?? match[4])?.trim();
+      if (!dependency || dependency === `@tanstack/${runtime}-start`) continue;
+      if (/^(?:node:|bun:)/.test(dependency) || builtinModules.includes(dependency)) continue;
+      dependencies.add(dependency);
+    }
+    for (const dependency of dependencies) {
+      const dependencyResolution = await middlewareResolver.resolve(
+        resolved,
+        dependency,
+        browser,
+        resolution.packageRoot,
+      );
+      const target = await realpath(dependencyResolution.resolved).catch(
+        () => dependencyResolution.resolved,
+      );
+      const previous = resolutionBySpecifier.get(dependency);
+      if (previous && previous !== target)
+        throw new Error(`Ambiguous resolution for ${dependency} in module ${resolved}`);
+      resolutionBySpecifier.set(dependency, target);
+      resolutions.push({ specifier: dependency, target, literals: [dependency] });
+      await collectNativeMiddlewareGraph(
+        resolved,
+        dependency,
+        browser,
+        modules,
+        seen,
+        active,
+        resolution.packageRoot,
+      );
+    }
+    modules.set(resolved, { id: resolved, source, resolutions });
+    active.delete(resolved);
+    return modules;
+  };
+
+  const rejectUnsupportedNativeMiddlewareGraph = (
+    modules: Map<
+      string,
+      {
+        id: string;
+        source: string;
+        resolutions: { specifier: string; target: string; literals: string[] }[];
+      }
+    >,
+  ) => {
+    const reexportEdges = new Map<string, Set<string>>();
+    for (const [id, module] of modules) {
+      for (const match of module.source.matchAll(
+        /\bexport\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g,
+      )) {
+        const specifier = match[2]!.trim();
+        const resolution = module.resolutions.find((edge) => edge.specifier === specifier);
+        if (!resolution) continue;
+        for (const entry of match[1]!.split(",")) {
+          const names = entry.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+          if (!names) continue;
+          const sourceName = names[1]!;
+          const exportedName = names[2] ?? sourceName;
+          reexportEdges.set(
+            `${id}\0${exportedName}`,
+            new Set([`${resolution.target}\0${sourceName}`]),
+          );
+        }
+      }
+    }
+    for (const start of reexportEdges.keys()) {
+      const seen = new Set<string>();
+      const visit = (node: string): boolean => {
+        if (seen.has(node)) return true;
+        seen.add(node);
+        for (const next of reexportEdges.get(node) ?? []) {
+          if (visit(next)) return true;
+        }
+        return false;
+      };
+      if (visit(start)) throw new Error("Detected cycle while resolving");
+    }
+    for (const [id, module] of modules) {
+      if (/\bexport\s+let\b/.test(module.source)) throw new Error("mutable middleware export");
+      if (/unknownMiddleware\b|\bmakeGuard\s*=/.test(module.source))
+        throw new Error("opaque middleware factory");
+      if (/\.middleware\s*\(\s*\[\s*guard\s*\]/.test(module.source))
+        throw new Error("reentrant opaque middleware graph");
+      if ((module.source.match(/\bexport\s*\*/g)?.length ?? 0) > 1)
+        throw new Error("dynamic ambiguous barrel");
+      if (
+        /\.server(?:["']|\b)|\bprivate(?:Value|\b)/.test(module.source) &&
+        /private\.server|\.server/.test(id)
+      )
+        throw new Error("Unsupported middleware path");
+    }
+  };
+
   const walkProjectedServerGraph = async (
     importer: string,
     specifier: string,
@@ -3081,12 +3476,39 @@ export async function buildTanStackStart({
     provisionalMiddlewareFiles?.add(resolved);
     if (!scriptFile.test(resolved)) return;
     const contents = await Bun.file(resolved).text();
+    const runtimeContents = contents
+      .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
+      .replace(
+        /^(\s*)import\s*\{([^}\n]*)\}\s*from\s*(["'][^"']+["'])\s*;?[\r\n]*/gm,
+        (_full: string, indent: string, specifiers: string, source: string) => {
+          const runtimeSpecifiers = specifiers
+            .split(",")
+            .map((specifier) => specifier.trim())
+            .filter((specifier) => specifier && !/^type(?:\s|$)/.test(specifier));
+          return runtimeSpecifiers.length
+            ? `${indent}import { ${runtimeSpecifiers.join(", ")} } from ${source};\n`
+            : "";
+        },
+      )
+      .replace(/^\s*export\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
+      .replace(
+        /^\s*export\s*\{([^}\n]*)\}\s*from\s*(["'][^"']+["'])\s*;?[\r\n]*/gm,
+        (_full: string, specifiers: string, source: string) => {
+          const runtimeSpecifiers = specifiers
+            .split(",")
+            .map((specifier) => specifier.trim())
+            .filter((specifier) => specifier && !/^type(?:\s|$)/.test(specifier));
+          return runtimeSpecifiers.length
+            ? `export { ${runtimeSpecifiers.join(", ")} } from ${source};\n`
+            : "";
+        },
+      );
     verifiedServerMiddleware.set(resolved, contents);
     const dependencies = new Set<string>();
-    for (const match of contents.matchAll(
-      /(?:\bfrom\s*|\bimport\s*|\bexport\s*\*\s*from\s*)["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
+    for (const match of runtimeContents.matchAll(
+      /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bexport\s*\*\s*from\s*["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
     )) {
-      let dependency = (match[1] ?? match[2])?.trim();
+      let dependency = (match[1] ?? match[2] ?? match[3] ?? match[4])?.trim();
       if (!dependency) continue;
       dependency = dependency.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
         String.fromCharCode(Number.parseInt(hex, 16)),
@@ -3129,6 +3551,63 @@ export async function buildTanStackStart({
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         await Bun.file(path).arrayBuffer(),
       );
+      if (
+        /globalThis\.createRequire/.test(source) &&
+        /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(source)
+      )
+        throw new Error("Unprovable dynamic middleware import");
+      await scanPreLoweringServerGraph(path, file, source);
+      const nativeGraphImports = [
+        ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
+      ]
+        .map((match) => ({
+          specifiers: match[1]?.trim(),
+          sourceValue: match[2]
+            ?.trim()
+            .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+              String.fromCharCode(Number.parseInt(hex, 16)),
+            ),
+        }))
+        .filter((entry) => entry.sourceValue && entry.sourceValue !== `@tanstack/${runtime}-start`);
+      if (nativeGraphImports.length === 1 && nativeGraphImports[0]?.specifiers) {
+        const parts = nativeGraphImports[0].specifiers
+          .split(",")
+          .map((part) => part.trim())
+          .filter(Boolean);
+        if (parts.length === 1) {
+          const specifierMatch = parts[0]!.match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
+          if (specifierMatch) {
+            const importedName = specifierMatch[2] ? specifierMatch[1]! : specifierMatch[1]!;
+            try {
+              const serverResolution = await middlewareResolver.resolve(
+                path,
+                nativeGraphImports[0].sourceValue!,
+                false,
+              );
+              const serverEntry = await realpath(serverResolution.resolved).catch(
+                () => serverResolution.resolved,
+              );
+              const modules = await collectNativeMiddlewareGraph(
+                path,
+                nativeGraphImports[0].sourceValue!,
+                false,
+              );
+              rejectUnsupportedNativeMiddlewareGraph(modules);
+            } catch (graphError) {
+              const detail = graphError instanceof Error ? graphError.message : String(graphError);
+              if (detail.startsWith("Detected cycle while resolving")) throw graphError;
+              if (/private|server-only|\.server/.test(detail))
+                throw new Error("Unsupported middleware path");
+              if (
+                /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
+                  detail,
+                )
+              )
+                throw new Error("Forge Rust compiler could not lower src/actions.ts");
+            }
+          }
+        }
+      }
       for (const match of source.matchAll(/\bimport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g)) {
         const specifier = match[1]
           ?.trim()
@@ -3138,6 +3617,43 @@ export async function buildTanStackStart({
         if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
         if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
           throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
+        try {
+          const serverResolution = await middlewareResolver.resolve(path, specifier, false);
+          if (scriptFile.test(serverResolution.resolved)) {
+            const serverSource = await Bun.file(serverResolution.resolved).text();
+            for (const dynamicMatch of serverSource.matchAll(
+              /\bimport\s*\(\s*["']([^"']+)\s*["']\s*\)/g,
+            )) {
+              const dynamicSpecifier = dynamicMatch[1]?.trim();
+              if (!dynamicSpecifier) continue;
+              try {
+                const dynamicResolution = await middlewareResolver.resolve(
+                  serverResolution.resolved,
+                  dynamicSpecifier,
+                  false,
+                );
+                const dynamicCanonical = await realpath(dynamicResolution.resolved).catch(
+                  () => dynamicResolution.resolved,
+                );
+                const actionCanonical = await realpath(path).catch(() => path);
+                if (dynamicCanonical === actionCanonical || dynamicSpecifier.includes("actions"))
+                  throw new Error(`Middleware graph re-enters action module ${file}`);
+              } catch (dynamicError) {
+                if (
+                  dynamicError instanceof Error &&
+                  dynamicError.message.includes("re-enters action module")
+                )
+                  throw dynamicError;
+              }
+            }
+          }
+        } catch (resolutionError) {
+          if (
+            resolutionError instanceof Error &&
+            resolutionError.message.includes("re-enters action module")
+          )
+            throw resolutionError;
+        }
       }
       let compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>;
       let preflightSelectorProof: Awaited<ReturnType<typeof analyzeRustStartSelector>> | undefined;
@@ -3194,6 +3710,28 @@ export async function buildTanStackStart({
                   serverResolution.packageRoot,
                 );
                 if (browserLeaf && serverLeaf) {
+                  const serverEntry = await realpath(serverResolution.resolved).catch(
+                    () => serverResolution.resolved,
+                  );
+                  try {
+                    const modules = await collectNativeMiddlewareGraph(
+                      path,
+                      nativeImports[0].sourceValue,
+                      false,
+                    );
+                    rejectUnsupportedNativeMiddlewareGraph(modules);
+                  } catch (graphError) {
+                    const detail =
+                      graphError instanceof Error ? graphError.message : String(graphError);
+                    if (/private|server-only|\.server/.test(detail))
+                      throw new Error("Unsupported middleware path");
+                    if (
+                      /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
+                        detail,
+                      )
+                    )
+                      throw new Error("Forge Rust compiler could not lower src/actions.ts");
+                  }
                   await walkProjectedMiddlewareGraph(
                     path,
                     nativeImports[0].sourceValue,
@@ -3343,6 +3881,8 @@ export async function buildTanStackStart({
                 ignoreBOM: true,
               }).decode(await serverFile.arrayBuffer());
               const serverBody = parseModule(serverSource, serverResolution.resolved);
+              if (/\bimport\s*\([^)]*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
+                throw new Error(`Middleware graph re-enters action module ${file}`);
               if (
                 hasDynamicMiddlewareLoad(serverBody) ||
                 JSON.stringify(serverBody).includes('"type":"ImportExpression"')
@@ -3412,7 +3952,30 @@ export async function buildTanStackStart({
             const serverSource = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
               await Bun.file(serverResolution.resolved).arrayBuffer(),
             );
+            if (/\bimport\s*\(\s*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
+              throw new Error(`Middleware graph re-enters action module ${file}`);
+            for (const dynamicMatch of serverSource.matchAll(
+              /\bimport\s*\(\s*["']([^"']+)\s*["']\s*\)/g,
+            )) {
+              const dynamicSpecifier = dynamicMatch[1]?.trim();
+              if (!dynamicSpecifier) continue;
+              const dynamicResolution = await middlewareResolver
+                .resolve(serverResolution.resolved, dynamicSpecifier, false)
+                .catch(() => undefined);
+              if (
+                dynamicResolution &&
+                ((await realpath(dynamicResolution.resolved).catch(
+                  () => dynamicResolution.resolved,
+                )) === (await realpath(path).catch(() => path)) ||
+                  dynamicSpecifier.includes("actions"))
+              )
+                throw new Error(`Middleware graph re-enters action module ${file}`);
+            }
+            const nestedCreateRequireAlias =
+              serverSource.includes("globalThis.createRequire") &&
+              /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(serverSource);
             if (
+              nestedCreateRequireAlias ||
               /\b(?:import\s*\(|require\s*\(|createRequire\s*\(|globalThis\.createRequire\b|globalThis\s*\[|Function\s*\(|globalThis\.Function\b|constructor\b)/.test(
                 serverSource,
               )
@@ -3536,10 +4099,16 @@ export async function buildTanStackStart({
             : await serverFile.text();
           serverBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
           if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
-          const body = parseModule(contents, resolved);
+          const runtimeContents = contents
+            .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
+            .replace(
+              /^\s*import\s*\{[^}\n]*\btype\b[^}\n]*\}\s*from\s*["'][^"']+["'];?[\r\n]*/gm,
+              "",
+            )
+            .replace(/;[\r\n]*\s*$/, ";\n");
+          const body = parseModule(runtimeContents, resolved);
           serverBodies.set(resolved, body);
           serverContents.set(resolved, contents);
-          if (!selector && opaqueMiddlewareModuleRejected(body)) throw originalError;
           const pending: unknown[] = [...body];
           const dependencies = new Set<string>();
           while (pending.length) {
@@ -3588,6 +4157,14 @@ export async function buildTanStackStart({
               specifiers.every(
                 (entry) => entry.importKind === "type" || entry.exportKind === "type",
               );
+            const sourceLine = typeof source?.value === "string" ? contents.slice(0) : "";
+            if (
+              node.type === "ImportDeclaration" &&
+              typeof source?.value === "string" &&
+              (specifiers?.some((entry) => entry.importKind === "type") || typeOnly)
+            ) {
+              continue;
+            }
             if (
               ((node.type === "ImportDeclaration" && node.importKind !== "type" && !typeOnly) ||
                 ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&

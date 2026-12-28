@@ -627,12 +627,14 @@ pub fn lower_many_mapped_middleware_selector(
         syntax,
         prefix,
         &format!("{}/ssr-rpc", framework.start_module()),
+        None,
     )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
         prefix,
         &format!("{}/server-rpc", framework.start_module()),
+        None,
     )?;
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
@@ -683,7 +685,13 @@ pub fn lower_many_imported_middleware_actions(
     if references.len() != 1 || references[0].is_write() || !references[0].is_value() {
         return Err(UnsupportedModule);
     }
-    let factory = scoping.symbol_name(middleware_import_symbol(start).ok_or(UnsupportedModule)?);
+    let (factory, synthetic_factory) = match middleware_import_symbol(start) {
+        Some(symbol) => (scoping.symbol_name(symbol).to_owned(), None),
+        None => {
+            let factory = fresh_module_name(scoping, "__forgeCreateMiddleware");
+            (factory.clone(), Some(factory))
+        }
+    };
     let dummy = format!(
         "const {local} = {factory}({{ type: 'function' }}).client(({{ next }}) => next());"
     );
@@ -704,12 +712,23 @@ pub fn lower_many_imported_middleware_actions(
         .get(..first_export as usize)
         .ok_or(UnsupportedModule)?;
     let mut transformed = source.to_owned();
+    let removed = import_span.end as usize - import_span.start as usize;
     transformed.replace_range(import_span.start as usize..import_span.end as usize, "");
-    let insertion = if import_span.start < start_span.start {
-        start_span.end as usize - (import_span.end - import_span.start) as usize
-    } else {
-        start_span.end as usize
-    };
+    let mut transformed_start = start_span.start as usize;
+    let mut transformed_end = start_span.end as usize;
+    if import_span.start < start_span.start {
+        transformed_start -= removed;
+        transformed_end -= removed;
+    }
+    if let Some(factory) = synthetic_factory {
+        let start_source = source_slice(source, start_span).ok_or(UnsupportedModule)?;
+        let brace = start_source.find('{').ok_or(UnsupportedModule)?;
+        let mut projected_start = start_source.to_owned();
+        projected_start.insert_str(brace + 1, &format!(" createMiddleware as {factory},"));
+        transformed.replace_range(transformed_start..transformed_end, &projected_start);
+        transformed_end = transformed_start + projected_start.len();
+    }
+    let insertion = transformed_end;
     transformed.insert_str(insertion, &format!("\n{dummy}\n"));
     let mut lowered = lower_many_server_functions_for_file_for_framework(
         &transformed,
@@ -737,12 +756,14 @@ pub fn lower_many_imported_middleware_actions(
         syntax,
         original_prefix,
         &format!("{}/ssr-rpc", framework.start_module()),
+        Some(local),
     )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
         original_prefix,
         &format!("{}/server-rpc", framework.start_module()),
+        Some(local),
     )?;
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
@@ -762,7 +783,9 @@ fn imported_shared_imports<'source, 'arena>(
             if import.import_kind.is_type() && import.with_clause.is_none() {
                 continue;
             }
-            if valid_start_import(import, true, start_module) {
+            if valid_start_import(import, true, start_module)
+                || valid_imported_start_import(import, start_module)
+            {
                 if start.replace(&**import).is_some() {
                     return None;
                 }
@@ -779,7 +802,24 @@ fn restore_imported_prefix(
     syntax: Syntax,
     prefix: &str,
     rpc_module: &str,
+    synthetic_local: Option<&str>,
 ) -> Result<String, ServerFunctionLoweringError> {
+    let prefix_allocator = Allocator::default();
+    let prefix_program =
+        parse_module(&prefix_allocator, prefix, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let mut imports = Vec::<String>::new();
+    for statement in &prefix_program.body {
+        if let Statement::ImportDeclaration(import) = statement
+            && !import.import_kind.is_type()
+        {
+            imports.push(
+                source_slice(prefix, SourceSpan::from_oxc(import.span))
+                    .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
+                    .to_owned(),
+            );
+        }
+    }
+
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -795,10 +835,32 @@ fn restore_imported_prefix(
             _ => None,
         })
         .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
-    let suffix = source
+    let mut suffix = source
         .get(import..)
-        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
-    Ok(format!("{prefix}\n{suffix}"))
+        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
+        .to_owned();
+    if let Some(local) = synthetic_local {
+        let suffix_allocator = Allocator::default();
+        let suffix_program = parse_module(&suffix_allocator, &suffix, syntax)
+            .map_err(ServerFunctionLoweringError::Syntax)?;
+        let mut removal = None;
+        for statement in &suffix_program.body {
+            if let Statement::VariableDeclaration(declaration) = statement {
+                for declarator in &declaration.declarations {
+                    if matches!(&declarator.id, BindingPattern::BindingIdentifier(binding) if binding.name == local)
+                    {
+                        removal = Some(SourceSpan::from_oxc(declaration.span));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(removal) = removal {
+            suffix.replace_range(removal.start as usize..removal.end as usize, "");
+        }
+    }
+    imports.push(suffix);
+    Ok(imports.join("\n"))
 }
 
 fn validate_imported_shared_providers(
@@ -4213,6 +4275,36 @@ fn middleware_import_symbol(import: &ImportDeclaration<'_>) -> Option<SymbolId> 
             }
             _ => None,
         })
+}
+
+fn valid_imported_start_import(
+    import: &ImportDeclaration<'_>,
+    start_module: &str,
+) -> bool {
+    let Some(specifiers) = import.specifiers.as_ref() else {
+        return false;
+    };
+    import.source.value == start_module
+        && !import.import_kind.is_type()
+        && import.with_clause.is_none()
+        && specifiers.iter().filter(|specifier| {
+            !matches!(
+                specifier,
+                ImportDeclarationSpecifier::ImportSpecifier(named)
+                    if named.import_kind.is_type()
+            )
+        }).count() >= 1
+        && specifiers.iter().all(|specifier| matches!(
+            specifier,
+            ImportDeclarationSpecifier::ImportSpecifier(named)
+                if !named.import_kind.is_type()
+                    && matches!(named.imported.name().as_str(), FACTORY | "createMiddleware")
+        ))
+        && specifiers.iter().any(|specifier| matches!(
+            specifier,
+            ImportDeclarationSpecifier::ImportSpecifier(named)
+                if named.imported.name() == FACTORY && !named.import_kind.is_type()
+        ))
 }
 
 fn valid_start_import(
