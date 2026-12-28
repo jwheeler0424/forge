@@ -659,6 +659,14 @@ pub fn lower_many_mapped_middleware_selector(
         &format!("{}/ssr-rpc", framework.start_module()),
         None,
     )?;
+    lowered.ssr = replace_synthetic_middleware(
+        &lowered.ssr,
+        syntax,
+        local,
+        &format!("const {local} = {};", server_literal.value),
+        false,
+        framework.start_module(),
+    )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
@@ -666,6 +674,16 @@ pub fn lower_many_mapped_middleware_selector(
         &format!("{}/server-rpc", framework.start_module()),
         None,
     )?;
+    if lowered.providers[0].provider.code.contains(&format!("const {local}")) {
+        lowered.providers[0].provider.code = replace_synthetic_middleware(
+            &lowered.providers[0].provider.code,
+            syntax,
+            local,
+            &format!("const {local} = {};", server_literal.value),
+            false,
+            framework.start_module(),
+        )?;
+    }
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
 }

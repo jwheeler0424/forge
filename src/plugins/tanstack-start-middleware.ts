@@ -351,9 +351,11 @@ export function createMiddlewareGraphResolver({
               statement.declaration.declare
             )
               return undefined;
-            return statement.declaration.declarations.find(
+            return statement.declaration?.declarations?.find(
               (declaration) =>
-                declaration.id?.type === "Identifier" && declaration.id.name === binding.id.name,
+                declaration.id?.type === "Identifier" &&
+                binding?.id?.type === "Identifier" &&
+                declaration.id.name === binding.id.name,
             );
           })
           .find((declaration) => declaration?.init?.type === "BooleanLiteral");

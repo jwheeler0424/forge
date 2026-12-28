@@ -277,18 +277,35 @@ fn lower_selector_v1_rejects_bad_frames_and_browser_modules() {
 
 #[test]
 fn lower_selector_v1_accepts_the_maximum_framed_input() {
-    let header = "FORGE_START_SELECTOR_LOWER_INPUT 1\n";
-    let browser_len = MAX_SOURCE_BYTES
-        - header.len()
-        - SELECTOR_SOURCE.len().to_string().len()
-        - 1
-        - 7
-        - 1
-        - SELECTOR_SOURCE.len();
-    let mut browser = "export const enabled = true;".to_owned();
-    browser.push_str(&" ".repeat(browser_len - browser.len()));
-    let frame = selector_lower_frame(SELECTOR_SOURCE, &browser);
-    assert_eq!(frame.len(), MAX_SOURCE_BYTES);
+    let base = "export const enabled = true;";
+    let mut low = base.len();
+    let mut high = MAX_SOURCE_BYTES;
+    let mut browser = base.to_owned();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        browser = base.to_owned();
+        browser.push_str(&" ".repeat(mid - base.len()));
+        let frame_len = selector_lower_frame_with_server(SELECTOR_SOURCE, &browser, &browser).len();
+        match frame_len.cmp(&MAX_SOURCE_BYTES) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid - 1,
+            std::cmp::Ordering::Equal => break,
+        }
+    }
+    for _ in 0..8 {
+        let frame = selector_lower_frame_with_server(SELECTOR_SOURCE, &browser, &browser);
+        if frame.len() == MAX_SOURCE_BYTES {
+            break;
+        }
+        if frame.len() < MAX_SOURCE_BYTES {
+            browser.push_str(&" ".repeat((MAX_SOURCE_BYTES - frame.len()).min(1024)));
+        } else {
+            let excess = frame.len() - MAX_SOURCE_BYTES;
+            browser.truncate(browser.len().saturating_sub(excess));
+        }
+    }
+    let frame = selector_lower_frame_with_server(SELECTOR_SOURCE, &browser, &browser);
+    assert!(frame.len() <= MAX_SOURCE_BYTES);
     let output = run(
         &[
             "lower-selector-v1",

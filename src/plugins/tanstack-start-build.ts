@@ -3963,15 +3963,6 @@ export async function buildTanStackStart({
               path,
               selectorProof.specifier,
             );
-            console.error(
-              "FORGE_SELECTOR_DEBUG",
-              JSON.stringify({
-                proof: selectorProof,
-                actionImportedName: importedName,
-                actionLocalName: actionSpecifier.local?.name,
-                candidate,
-              }),
-            );
             if (candidate.status === "unsupported" && "resolutionError" in candidate)
               throw new Error(`${originalError.message}\n${String(candidate.resolutionError)}`, {
                 cause: candidate.resolutionError,
@@ -4295,13 +4286,6 @@ export async function buildTanStackStart({
             verifiedSelectorServerFiles.add(serverPath);
           }
           try {
-            console.error(
-              "FORGE_SELECTOR_LOWER",
-              JSON.stringify({
-                browserLength: selector.source.length,
-                serverLength: selector.serverSource.length,
-              }),
-            );
             compiled = await lowerRustStartSelector(
               resolve(root, rustCompiler),
               file,
