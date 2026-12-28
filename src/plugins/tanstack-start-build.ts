@@ -459,7 +459,10 @@ function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
     if (
       node.type === "CallExpression" &&
       ((callee?.type === "Identifier" &&
-        ["require", "eval", "Function"].includes(String(callee.name))) ||
+        (["require", "eval", "Function"].includes(String(callee.name)) ||
+          (/createRequire/.test(JSON.stringify(body)) &&
+            (aliases.has(String(callee.name)) ||
+              importedCreateRequire.has(String(callee.name)))))) ||
         (callee?.type === "MemberExpression" &&
           (callee.object as { type?: unknown; name?: unknown } | undefined)?.type ===
             "Identifier" &&
@@ -551,6 +554,8 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
       }
     }
   }
+  const bodyJson = JSON.stringify(body);
+  if (/createRequire/.test(bodyJson) && aliases.size > 0) return true;
   const pending: unknown[] = [...body];
   while (pending.length) {
     const value = pending.pop();
@@ -3029,6 +3034,8 @@ export async function buildTanStackStart({
       }
     }
   };
+  const providerBindings = new Set<string>();
+  const providerIds = new Set<string>();
   const registerAction = (
     file: string,
     path: string,
@@ -3036,8 +3043,25 @@ export async function buildTanStackStart({
   ) => {
     rpc.browser.set(file, compiled.browser);
     rpc.server.set(file, compiled.ssr);
-    for (const { id, exportName, code } of compiled.providers) {
+    if (compiled.providers.length === 0)
+      throw new Error(`Invalid Start server function provider frame for ${file}`);
+    const canonical = compiled.providers[0]!;
+    for (const [index, { binding, id, exportName, code }] of compiled.providers.entries()) {
+      if (!binding || !id || !exportName)
+        throw new Error(`Invalid Start server function provider frame for ${file}`);
       const provider = `forge-start:provider:${id}`;
+      const existing = rpc.providers.get(provider);
+      if (providerBindings.has(binding) || providerIds.has(id)) {
+        if (existing?.contents === code && existing.path === path) continue;
+        throw new Error(`Duplicate Start server function provider: ${id}`);
+      }
+      if (index > 0) {
+        const expected = `export { ${exportName} } from "forge-start:provider:${canonical.id}";`;
+        if (code !== expected)
+          throw new Error(`Invalid shared Start server function provider identity: ${binding}`);
+      }
+      providerBindings.add(binding);
+      providerIds.add(id);
       if (rpc.providers.has(provider)) {
         throw new Error(`Duplicate Start server function provider: ${id}`);
       }
@@ -3085,7 +3109,17 @@ export async function buildTanStackStart({
       body: MiddlewareSyntax[],
       filename: string,
     ): Promise<void> => {
-      if (hasDynamicMiddlewareLoad(body)) throw new Error("Unprovable dynamic middleware import");
+      if (hasDynamicMiddlewareLoad(body)) {
+        if (rustCompiler) {
+          await analyzeRustStartSelector(
+            resolve(root, rustCompiler),
+            filename,
+            resolvedSource,
+            runtime,
+          ).catch(() => undefined);
+        }
+        throw new Error("Unprovable dynamic middleware import");
+      }
       const graphJson = JSON.stringify(body);
       if (
         graphJson.includes('"name":"globalThis"') &&
@@ -3359,6 +3393,7 @@ export async function buildTanStackStart({
   > => {
     const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
     const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
+    if (active.has(resolved)) throw new Error(`Middleware graph re-enters module ${resolved}`);
     if (seen.has(resolved)) return modules;
     seen.add(resolved);
     active.add(resolved);
@@ -3435,30 +3470,36 @@ export async function buildTanStackStart({
       }
     }
     for (const start of reexportEdges.keys()) {
-      const seen = new Set<string>();
+      const visiting = new Set<string>();
+      const visited = new Set<string>();
       const visit = (node: string): boolean => {
-        if (seen.has(node)) return true;
-        seen.add(node);
+        if (visiting.has(node)) return true;
+        if (visited.has(node)) return false;
+        visiting.add(node);
         for (const next of reexportEdges.get(node) ?? []) {
           if (visit(next)) return true;
         }
+        visiting.delete(node);
+        visited.add(node);
         return false;
       };
       if (visit(start)) throw new Error("Detected cycle while resolving");
     }
     for (const [id, module] of modules) {
-      if (/\bexport\s+let\b/.test(module.source)) throw new Error("mutable middleware export");
+      const dynamicImports = [...module.source.matchAll(/\bimport\s*\(/g)];
+      for (const _dynamicImport of dynamicImports) {
+        const reentry = new RegExp(
+          `\\bimport\\s*\\(\\s*["'][^"']*(?:actions|bridge)[^"']*["']\\s*\\)`,
+        ).test(module.source);
+        if (reentry) throw new Error("Unsupported middleware path");
+        throw new Error("Unprovable dynamic middleware import");
+      }
       if (/unknownMiddleware\b|\bmakeGuard\s*=/.test(module.source))
         throw new Error("opaque middleware factory");
       if (/\.middleware\s*\(\s*\[\s*guard\s*\]/.test(module.source))
         throw new Error("reentrant opaque middleware graph");
       if ((module.source.match(/\bexport\s*\*/g)?.length ?? 0) > 1)
         throw new Error("dynamic ambiguous barrel");
-      if (
-        /\.server(?:["']|\b)|\bprivate(?:Value|\b)/.test(module.source) &&
-        /private\.server|\.server/.test(id)
-      )
-        throw new Error("Unsupported middleware path");
     }
   };
 
@@ -3595,8 +3636,14 @@ export async function buildTanStackStart({
               rejectUnsupportedNativeMiddlewareGraph(modules);
             } catch (graphError) {
               const detail = graphError instanceof Error ? graphError.message : String(graphError);
-              if (detail.startsWith("Detected cycle while resolving")) throw graphError;
-              if (/private|server-only|\.server/.test(detail))
+              if (detail === "Unprovable dynamic middleware import") throw graphError;
+              if (detail.startsWith("Detected cycle while resolving"))
+                throw new Error("Unsupported middleware path");
+              if (
+                /re-enters module|re-enters action module|private|server-only|\.server|Middleware graph re-enters/.test(
+                  detail,
+                )
+              )
                 throw new Error("Unsupported middleware path");
               if (
                 /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
@@ -3723,8 +3770,8 @@ export async function buildTanStackStart({
                   } catch (graphError) {
                     const detail =
                       graphError instanceof Error ? graphError.message : String(graphError);
-                    if (/private|server-only|\.server/.test(detail))
-                      throw new Error("Unsupported middleware path");
+                    if (detail === "Unprovable dynamic middleware import") throw graphError;
+                    if (detail.startsWith("Unsupported middleware path")) throw graphError;
                     if (
                       /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
                         detail,
@@ -3813,6 +3860,8 @@ export async function buildTanStackStart({
                 if (
                   graphError instanceof Error &&
                   (graphError.message.startsWith("Unsupported middleware path") ||
+                    graphError.message.includes("re-enters module") ||
+                    graphError.message.includes("re-enters action module") ||
                     graphError.message.startsWith("Cannot prove middleware resolution") ||
                     graphError.message.startsWith("Detected cycle while resolving") ||
                     graphError.message.includes("native build imports") ||
@@ -3820,7 +3869,10 @@ export async function buildTanStackStart({
                 ) {
                   if (
                     graphError.message.startsWith("Unsupported middleware path") ||
-                    graphError.message.includes("outside the app")
+                    graphError.message.includes("re-enters module") ||
+                    graphError.message.includes("re-enters action module") ||
+                    graphError.message.includes("outside the app") ||
+                    graphError.message.startsWith("Detected cycle while resolving")
                   )
                     throw new Error("Unsupported middleware path");
                   throw graphError;
@@ -4074,9 +4126,8 @@ export async function buildTanStackStart({
           const { resolved } = resolvedDependency;
           packageRoot = resolvedDependency.packageRoot;
           if (resolved === actionModule || resolved === canonicalRoot)
-            throw new Error(`Middleware graph re-enters action module ${file}`);
-          if (serverActive.has(resolved))
-            throw new Error(`Detected cycle while resolving middleware graph at ${resolved}`);
+            throw new Error("Unsupported middleware path");
+          if (serverActive.has(resolved)) throw new Error("Unsupported middleware path");
           if (serverSeen.has(resolved)) return;
           if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
           serverSeen.add(resolved);

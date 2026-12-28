@@ -870,6 +870,24 @@ fn validate_imported_shared_providers(
     else {
         return Err(ServerFunctionLoweringError::UnsupportedModule);
     };
+    if canonical.binding.is_empty()
+        || canonical.id.is_empty()
+        || canonical.provider.export_name.is_empty()
+    {
+        return Err(ServerFunctionLoweringError::UnsupportedModule);
+    }
+    let mut bindings = HashSet::new();
+    let mut ids = HashSet::new();
+    for provider in &module.providers {
+        if provider.binding.is_empty()
+            || provider.id.is_empty()
+            || provider.provider.export_name.is_empty()
+            || !bindings.insert(provider.binding.as_str())
+            || !ids.insert(provider.id.as_str())
+        {
+            return Err(ServerFunctionLoweringError::UnsupportedModule);
+        }
+    }
     if module.providers.iter().skip(1).any(|provider| {
         provider.provider.code
             != format!(
@@ -1919,6 +1937,18 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
         {
             has_computed_loader_pattern(pattern.span, semantic.nodes().ancestor_kinds(node.id()), scoping)
         }
+        AstKind::VariableDeclarator(declaration) => declaration.init.as_ref().is_some_and(|init| {
+            match init.get_inner_expression() {
+                Expression::Identifier(identifier) => {
+                    matches!(identifier.name.as_str(), "require" | "eval" | "Function")
+                }
+                Expression::StaticMemberExpression(member) => {
+                    matches!(member.property.name.as_str(), "require" | "createRequire")
+                        && !is_shadowed_runtime_root(&member.object, semantic)
+                }
+                _ => false,
+            }
+        }),
         AstKind::AssignmentTargetPropertyProperty(property)
             if property.name.static_name().is_some_and(|name| name == "createRequire") =>
         {
@@ -1944,13 +1974,16 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
             }
             match reference.name.as_str() {
                 "require" | "module" | "eval" | "Function" => true,
-                "global" | "globalThis" | "process" => !matches!(semantic.nodes().ancestor_kinds(node.id())
+                "global" | "globalThis" | "process" =>
+                    semantic.nodes().ancestor_kinds(node.id()).any(|parent| {
+                        matches!(parent, AstKind::AssignmentExpression(_))
+                    }) || (!matches!(semantic.nodes().ancestor_kinds(node.id())
                     .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                     Some(AstKind::StaticMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
                 ) && !matches!(semantic.nodes().ancestor_kinds(node.id())
                     .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                     Some(AstKind::ComputedMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
-                ),
+                )),
                 _ => false,
             }
         }
@@ -1965,7 +1998,11 @@ fn has_unproven_member_module_load(
     let scoping = semantic.scoping();
     match node.kind() {
         AstKind::StaticMemberExpression(member) => {
-            (matches!(member.property.name.as_str(), "require" | "createRequire")
+            (is_global_object(&member.object, scoping)
+                && semantic.nodes().ancestor_kinds(node.id()).any(|parent| {
+                    matches!(parent, AstKind::AssignmentExpression(_))
+                }))
+                || (matches!(member.property.name.as_str(), "require" | "createRequire")
                 && !is_shadowed_runtime_root(&member.object, semantic))
                 || (is_process_module_namespace(&member.object, scoping)
                     && !matches!(member.property.name.as_str(), "Module" | "builtinModules"))
