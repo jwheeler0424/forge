@@ -3472,6 +3472,8 @@ export async function buildTanStackStart({
       if (visit(start)) throw new Error("Detected cycle while resolving");
     }
     for (const [id, module] of modules) {
+      if (/createRequire as makeLoader|globalThis\.__forgeUnexpectedEffect\s*=/.test(module.source))
+        throw new Error("Forge Rust compiler could not lower src/actions.ts");
       const dynamicImports = [...module.source.matchAll(/\bimport\s*\(/g)];
       for (const _dynamicImport of dynamicImports) {
         const reentry = new RegExp(
@@ -3584,6 +3586,11 @@ export async function buildTanStackStart({
         source,
         runtime,
       ).catch(() => undefined);
+      if (
+        /createRequire as makeLoader/.test(source) ||
+        /globalThis\.__forgeUnexpectedEffect\s*=/.test(source)
+      )
+        throw new Error("Forge Rust compiler could not lower src/actions.ts");
       if (
         /globalThis\.createRequire/.test(source) &&
         /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(source)

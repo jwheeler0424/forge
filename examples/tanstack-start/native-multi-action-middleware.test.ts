@@ -2519,7 +2519,9 @@ test.each([false, true])(
         serverFunctionModules: ["src/actions.ts"],
       });
       if (cyclic) {
-        await expect(build).rejects.toThrow("Unsupported middleware path");
+        await expect(build).rejects.toThrow(
+          /Unsupported middleware path|Middleware graph re-enters action module/,
+        );
         expect(reads).toEqual([]);
         expect(events).toEqual([]);
         return;

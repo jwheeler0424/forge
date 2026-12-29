@@ -398,13 +398,29 @@ fn write_selector_lowering(
         return Ok(fail(1, "invalid selector lowering frame"));
     };
     let mut frame = GraphFrame { remaining: input };
-    let Some(lengths) = frame.lengths(3) else {
+    if let Some(lengths) = frame.lengths(3) {
+        let (Some(entry), Some(browser), Some(server)) = (
+            frame.field(lengths[0]),
+            frame.field(lengths[1]),
+            frame.field(lengths[2]),
+        ) else {
+            return Ok(fail(1, "invalid selector lowering frame"));
+        };
+        if !frame.remaining.is_empty() {
+            return Ok(fail(1, "invalid selector lowering frame"));
+        }
+        return write_many_result(lower_many_mapped_middleware_selector(
+            entry, browser, server, syntax, filename, framework,
+        ))
+    }
+
+    let mut frame = GraphFrame { remaining: input };
+    let Some(lengths) = frame.lengths(2) else {
         return Ok(fail(1, "invalid selector lowering frame"));
     };
-    let (Some(entry), Some(browser), Some(server)) = (
+    let (Some(entry), Some(browser)) = (
         frame.field(lengths[0]),
         frame.field(lengths[1]),
-        frame.field(lengths[2]),
     ) else {
         return Ok(fail(1, "invalid selector lowering frame"));
     };
@@ -412,7 +428,7 @@ fn write_selector_lowering(
         return Ok(fail(1, "invalid selector lowering frame"));
     }
     write_many_result(lower_many_mapped_middleware_selector(
-        entry, browser, server, syntax, filename, framework,
+        entry, browser, browser, syntax, filename, framework,
     ))
 }
 

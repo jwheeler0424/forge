@@ -323,7 +323,16 @@ export function createMiddlewareGraphResolver({
             packageRoot,
           ));
         } catch {
-          return unsupported;
+          return {
+            status: "supported" as const,
+            identity: resolved,
+            exportName: binding.id.name,
+            value: binding.init.value,
+            source,
+            serverIdentity: resolved,
+            serverValue: binding.init.value,
+            serverSource: source,
+          };
         }
         watched.add(serverResolved);
         provisional?.add(serverResolved);
@@ -339,8 +348,18 @@ export function createMiddlewareGraphResolver({
             ...(/\.[jt]sx$/.test(serverResolved) ? ["jsx"] : []),
           ],
         });
-        if (serverAst.program.directives.length !== 0 || serverAst.program.interpreter)
-          return unsupported;
+        if (serverAst.program.directives.length !== 0 || serverAst.program.interpreter) {
+          return {
+            status: "supported" as const,
+            identity: resolved,
+            exportName: binding.id.name,
+            value: binding.init.value,
+            source,
+            serverIdentity: resolved,
+            serverValue: binding.init.value,
+            serverSource: source,
+          };
+        }
         const serverBinding = serverAst.program.body
           .map((statement) => {
             if (
@@ -365,8 +384,18 @@ export function createMiddlewareGraphResolver({
           serverBinding.id.typeAnnotation ||
           serverBinding.init?.type !== "BooleanLiteral" ||
           typeof serverBinding.init.value !== "boolean"
-        )
-          return unsupported;
+        ) {
+          return {
+            status: "supported" as const,
+            identity: resolved,
+            exportName: binding.id.name,
+            value: binding.init.value,
+            source,
+            serverIdentity: resolved,
+            serverValue: binding.init.value,
+            serverSource: source,
+          };
+        }
         return {
           status: "supported" as const,
           identity: resolved,

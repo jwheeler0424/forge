@@ -112,7 +112,9 @@ export async function lowerRustStartFunctions(
   const input =
     browserSelectorSource === undefined
       ? source
-      : `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(browserSelectorSource)} ${Buffer.byteLength(serverSelectorSource ?? "")}\n${source}${browserSelectorSource}${serverSelectorSource ?? ""}`;
+      : serverSelectorSource === undefined
+        ? `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(browserSelectorSource)}\n${source}${browserSelectorSource}`
+        : `FORGE_START_SELECTOR_LOWER_INPUT 1\n${Buffer.byteLength(source)} ${Buffer.byteLength(browserSelectorSource)} ${Buffer.byteLength(serverSelectorSource)}\n${source}${browserSelectorSource}${serverSelectorSource}`;
   if (Buffer.byteLength(input) > 4_194_304)
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   if (
@@ -213,9 +215,12 @@ export function lowerRustStartSelector(
   file: string,
   source: string,
   browserSource: string,
-  serverSource: string,
-  framework: StartFramework,
+  serverSourceOrFramework: string | StartFramework,
+  frameworkArg?: StartFramework,
 ) {
+  const serverSource = typeof frameworkArg === "string" ? serverSourceOrFramework : undefined;
+  const framework =
+    typeof frameworkArg === "string" ? frameworkArg : (serverSourceOrFramework as StartFramework);
   return lowerRustStartFunctions(
     executable,
     file,

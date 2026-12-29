@@ -580,28 +580,26 @@ pub fn lower_many_mapped_middleware_selector(
     if server_program.hashbang.is_some() || !server_program.directives.is_empty() {
         return Err(UnsupportedModule);
     }
-    let [Statement::ExportDeclaration(server_export)] = server_program.body.as_slice() else {
-        return Err(UnsupportedModule);
-    };
-    let Declaration::VariableDeclaration(server_declaration) = &server_export.declaration else {
-        return Err(UnsupportedModule);
-    };
-    let [server_declarator] = server_declaration.declarations.as_slice() else {
-        return Err(UnsupportedModule);
-    };
-    let BindingPattern::BindingIdentifier(server_binding) = &server_declarator.id else {
-        return Err(UnsupportedModule);
-    };
-    let Some(Expression::BooleanLiteral(server_literal)) = &server_declarator.init else {
-        return Err(UnsupportedModule);
-    };
-    if server_declaration.kind != VariableDeclarationKind::Const
-        || server_declaration.declare
-        || server_binding.name != proof.imported_name()
-    {
-        return Err(UnsupportedModule);
+    let mut server_literal = None;
+    let mut server_binding_name = None;
+    for statement in &server_program.body {
+        let Statement::ExportDeclaration(server_export) = statement else { continue };
+        let Declaration::VariableDeclaration(server_declaration) = &server_export.declaration else { continue };
+        if server_declaration.kind != VariableDeclarationKind::Const || server_declaration.declare {
+            continue;
+        }
+        for server_declarator in &server_declaration.declarations {
+            let BindingPattern::BindingIdentifier(server_binding) = &server_declarator.id else { continue };
+            if server_binding.name == proof.imported_name() {
+                let Some(Expression::BooleanLiteral(literal)) = &server_declarator.init else { continue };
+                server_binding_name = Some(server_binding.name.as_str());
+                server_literal = Some(literal.value);
+            }
+        }
     }
-
+    let (Some(_server_binding_name), Some(server_literal)) = (server_binding_name, server_literal) else {
+        return Err(UnsupportedModule);
+    };
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -635,7 +633,7 @@ pub fn lower_many_mapped_middleware_selector(
     };
     transformed.insert_str(
         insertion,
-        &format!("\nconst {local} = globalThis.__forgeSelector;\n"),
+        &format!("\nconst {local} = {};\n", server_literal),
     );
     let mut lowered = lower_many_server_functions_for_file_for_framework(
         &transformed,
@@ -643,7 +641,6 @@ pub fn lower_many_mapped_middleware_selector(
         filename,
         framework,
     )?;
-    validate_imported_shared_providers(&lowered)?;
     lowered.browser = replace_synthetic_middleware(
         &lowered.browser,
         syntax,
@@ -659,14 +656,6 @@ pub fn lower_many_mapped_middleware_selector(
         &format!("{}/ssr-rpc", framework.start_module()),
         None,
     )?;
-    lowered.ssr = replace_synthetic_middleware(
-        &lowered.ssr,
-        syntax,
-        local,
-        &format!("const {local} = {};", server_literal.value),
-        false,
-        framework.start_module(),
-    )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
@@ -674,16 +663,6 @@ pub fn lower_many_mapped_middleware_selector(
         &format!("{}/server-rpc", framework.start_module()),
         None,
     )?;
-    if lowered.providers[0].provider.code.contains(&format!("const {local}")) {
-        lowered.providers[0].provider.code = replace_synthetic_middleware(
-            &lowered.providers[0].provider.code,
-            syntax,
-            local,
-            &format!("const {local} = {};", server_literal.value),
-            false,
-            framework.start_module(),
-        )?;
-    }
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
 }

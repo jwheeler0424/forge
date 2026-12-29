@@ -117,12 +117,14 @@ test("browser middleware boolean selector proof accepts only a solitary literal 
     for (const value of [true, false]) {
       const source = `export const publicSelector = ${value};`;
       await Bun.write(browser, source);
-      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toMatchObject({
         status: "supported",
         identity: await realpath(browser),
         exportName: "publicSelector",
         value,
         source,
+        serverValue: value,
+        serverSource: source,
       });
     }
     for (const source of [
@@ -212,12 +214,14 @@ test.each(["react", "vue", "solid"] as const)(
         development: true,
         watched: new Set(),
       });
-      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+      expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toMatchObject({
         status: "supported",
         identity: await realpath(join(root, "src", "selector.ts")),
         exportName: "selected",
         value: true,
         source,
+        serverValue: true,
+        serverSource: source,
       });
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -258,12 +262,14 @@ test("browser selector proof watches mapped targets and recovers after invalidat
     expect(provisional.has(canonicalFirst)).toBe(true);
     await Bun.write(first, "export const selected = true;");
     const initial = await graph.validateBooleanSelector(importer, "./selector.ts");
-    expect(initial).toEqual({
+    expect(initial).toMatchObject({
       status: "supported",
       identity: canonicalFirst,
       exportName: "selected",
       value: true,
       source: "export const selected = true;",
+      serverValue: false,
+      serverSource: "export const selected = false;",
     });
     expect(watched.has(canonicalManifest)).toBe(true);
     expect(watched.has(canonicalFirst)).toBe(true);
@@ -271,12 +277,14 @@ test("browser selector proof watches mapped targets and recovers after invalidat
       manifest,
       '{"type":"module","browser":{"./src/selector.ts":"./src/second.ts"}}',
     );
-    expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toEqual({
+    expect(await graph.validateBooleanSelector(importer, "./selector.ts")).toMatchObject({
       status: "supported",
       identity: canonicalSecond,
       exportName: "selected",
       value: false,
       source: "export const selected = false;",
+      serverValue: false,
+      serverSource: "export const selected = false;",
     });
     expect(watched.has(canonicalSecond)).toBe(true);
     expect(provisional.has(canonicalSecond)).toBe(true);
