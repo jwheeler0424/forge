@@ -624,6 +624,17 @@ pub fn lower_many_mapped_middleware_selector(
     let prefix = source.get(..first_export).ok_or(UnsupportedModule)?;
     let import = proof.import_span();
     let start_end = start.span.end as usize;
+    let mut server_prefix = prefix.to_owned();
+    server_prefix.replace_range(import.start as usize..import.end as usize, "");
+    let server_insertion = if (import.start as usize) < start_end {
+        start_end - (import.end - import.start) as usize
+    } else {
+        start_end
+    };
+    server_prefix.insert_str(
+        server_insertion,
+        &format!("\nconst {local} = {};\n", server_literal),
+    );
     let mut transformed = source.to_owned();
     transformed.replace_range(import.start as usize..import.end as usize, "");
     let insertion = if (import.start as usize) < start_end {
@@ -633,7 +644,7 @@ pub fn lower_many_mapped_middleware_selector(
     };
     transformed.insert_str(
         insertion,
-        &format!("\nconst {local} = {};\n", server_literal),
+        &format!("\nconst {local} = globalThis.__forgeSelector;\n"),
     );
     let mut lowered = lower_many_server_functions_for_file_for_framework(
         &transformed,
@@ -652,17 +663,33 @@ pub fn lower_many_mapped_middleware_selector(
     lowered.ssr = restore_imported_prefix(
         &lowered.ssr,
         syntax,
-        prefix,
+        &server_prefix,
         &format!("{}/ssr-rpc", framework.start_module()),
-        None,
+    )?;
+    lowered.ssr = replace_synthetic_middleware(
+        &lowered.ssr,
+        syntax,
+        local,
+        &format!("const {local} = {server_literal};"),
+        false,
+        framework.start_module(),
     )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
-        prefix,
+        &server_prefix,
         &format!("{}/server-rpc", framework.start_module()),
-        None,
     )?;
+    if lowered.providers[0].provider.code.contains(&format!("const {local}")) {
+        lowered.providers[0].provider.code = replace_synthetic_middleware(
+            &lowered.providers[0].provider.code,
+            syntax,
+            local,
+            &format!("const {local} = {server_literal};"),
+            false,
+            framework.start_module(),
+        )?;
+    }
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
 }
@@ -735,9 +762,10 @@ pub fn lower_many_imported_middleware_actions(
     if import_span.start >= first_export {
         return Err(UnsupportedModule);
     }
-    let original_prefix = source
+    let mut original_prefix = source
         .get(..first_export as usize)
-        .ok_or(UnsupportedModule)?;
+        .ok_or(UnsupportedModule)?
+        .to_owned();
     let mut transformed = source.to_owned();
     let removed = import_span.end as usize - import_span.start as usize;
     transformed.replace_range(import_span.start as usize..import_span.end as usize, "");
@@ -753,15 +781,20 @@ pub fn lower_many_imported_middleware_actions(
         let mut projected_start = start_source.to_owned();
         projected_start.insert_str(brace + 1, &format!(" createMiddleware as {factory},"));
         transformed.replace_range(transformed_start..transformed_end, &projected_start);
+        original_prefix.replace_range(
+            start_span.start as usize..start_span.end as usize,
+            &projected_start,
+        );
         transformed_end = transformed_start + projected_start.len();
     }
     let insertion = transformed_end;
     transformed.insert_str(insertion, &format!("\n{dummy}\n"));
-    let mut lowered = lower_many_server_functions_for_file_for_framework(
+    let mut lowered = lower_many_server_functions_for_file_internal(
         &transformed,
         syntax,
         filename,
         framework,
+        true,
     )?;
     validate_imported_shared_providers(&lowered)?;
     let projected = format!(
@@ -781,16 +814,14 @@ pub fn lower_many_imported_middleware_actions(
     lowered.ssr = restore_imported_prefix(
         &lowered.ssr,
         syntax,
-        original_prefix,
+        &original_prefix,
         &format!("{}/ssr-rpc", framework.start_module()),
-        Some(local),
     )?;
     lowered.providers[0].provider.code = restore_imported_prefix(
         &lowered.providers[0].provider.code,
         syntax,
-        original_prefix,
+        &original_prefix,
         &format!("{}/server-rpc", framework.start_module()),
-        Some(local),
     )?;
     validate_imported_generated_modules(&lowered, syntax)?;
     Ok(lowered)
@@ -829,24 +860,7 @@ fn restore_imported_prefix(
     syntax: Syntax,
     prefix: &str,
     rpc_module: &str,
-    synthetic_local: Option<&str>,
 ) -> Result<String, ServerFunctionLoweringError> {
-    let prefix_allocator = Allocator::default();
-    let prefix_program =
-        parse_module(&prefix_allocator, prefix, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
-    let mut imports = Vec::<String>::new();
-    for statement in &prefix_program.body {
-        if let Statement::ImportDeclaration(import) = statement
-            && !import.import_kind.is_type()
-        {
-            imports.push(
-                source_slice(prefix, SourceSpan::from_oxc(import.span))
-                    .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
-                    .to_owned(),
-            );
-        }
-    }
-
     let allocator = Allocator::default();
     let program =
         parse_module(&allocator, source, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
@@ -862,32 +876,81 @@ fn restore_imported_prefix(
             _ => None,
         })
         .ok_or(ServerFunctionLoweringError::UnsupportedModule)?;
-    let mut suffix = source
+    let suffix = source
         .get(import..)
         .ok_or(ServerFunctionLoweringError::UnsupportedModule)?
         .to_owned();
-    if let Some(local) = synthetic_local {
-        let suffix_allocator = Allocator::default();
-        let suffix_program = parse_module(&suffix_allocator, &suffix, syntax)
-            .map_err(ServerFunctionLoweringError::Syntax)?;
-        let mut removal = None;
-        for statement in &suffix_program.body {
-            if let Statement::VariableDeclaration(declaration) = statement {
-                for declarator in &declaration.declarations {
-                    if matches!(&declarator.id, BindingPattern::BindingIdentifier(binding) if binding.name == local)
-                    {
-                        removal = Some(SourceSpan::from_oxc(declaration.span));
-                        break;
-                    }
+    let allocator = Allocator::default();
+    let prefix_program =
+        parse_module(&allocator, prefix, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let suffix_program =
+        parse_module(&allocator, &suffix, syntax).map_err(ServerFunctionLoweringError::Syntax)?;
+    let mut suffix_bindings = HashSet::new();
+    for statement in &suffix_program.body {
+        let declaration = match statement {
+            Statement::VariableDeclaration(declaration) => Some(declaration),
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::VariableDeclaration(declaration) => Some(declaration),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(declaration) = declaration {
+            for declarator in &declaration.declarations {
+                if let BindingPattern::BindingIdentifier(binding) = &declarator.id {
+                    suffix_bindings.insert(binding.name.as_str());
                 }
             }
         }
-        if let Some(removal) = removal {
-            suffix.replace_range(removal.start as usize..removal.end as usize, "");
+    }
+    let mut restored_prefix = String::new();
+    for statement in &prefix_program.body {
+        if let Statement::VariableDeclaration(declaration) = statement {
+            let remaining: Vec<_> = declaration
+                .declarations
+                .iter()
+                .filter(|declarator| match &declarator.id {
+                    BindingPattern::BindingIdentifier(binding) => {
+                        !suffix_bindings.contains(binding.name.as_str())
+                    }
+                    _ => true,
+                })
+                .collect();
+            if remaining.is_empty() {
+                continue;
+            }
+            if remaining.len() == declaration.declarations.len() {
+                restored_prefix.push_str(
+                    source_slice(prefix, SourceSpan::from_oxc(declaration.span))
+                        .ok_or(ServerFunctionLoweringError::UnsupportedModule)?,
+                );
+            } else {
+                let kind = match declaration.kind {
+                    VariableDeclarationKind::Var => "var",
+                    VariableDeclarationKind::Let => "let",
+                    VariableDeclarationKind::Const => "const",
+                    _ => return Err(ServerFunctionLoweringError::UnsupportedModule),
+                };
+                let declarators = remaining
+                    .iter()
+                    .map(|declarator| {
+                        source_slice(prefix, SourceSpan::from_oxc(declarator.span))
+                            .ok_or(ServerFunctionLoweringError::UnsupportedModule)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                write!(restored_prefix, "{kind} {};", declarators.join(", "))
+                    .expect("writing to a string cannot fail");
+            }
+            restored_prefix.push('\n');
+        } else {
+            restored_prefix.push_str(
+                source_slice(prefix, SourceSpan::from_oxc(statement.span()))
+                    .ok_or(ServerFunctionLoweringError::UnsupportedModule)?,
+            );
+            restored_prefix.push('\n');
         }
     }
-    imports.push(suffix);
-    Ok(imports.join("\n"))
+    Ok(format!("{restored_prefix}{suffix}"))
 }
 
 fn validate_imported_shared_providers(
@@ -1020,14 +1083,28 @@ pub fn lower_many_server_functions_for_file_for_framework(
     filename: &str,
     framework: Framework,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    lower_many_server_functions_for_file_internal(source, syntax, filename, framework, false)
+}
+
+fn lower_many_server_functions_for_file_internal(
+    source: &str,
+    syntax: Syntax,
+    filename: &str,
+    framework: Framework,
+    imported_projection: bool,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
     if filename.contains('\0') {
         return Err(UnsupportedModule);
     }
     if let Some(projected) = project_handler_environment(source, syntax, framework)? {
-        return lower_many_server_functions_for_file_for_framework(
-            &projected, syntax, filename, framework,
+        return lower_many_server_functions_for_file_internal(
+            &projected,
+            syntax,
+            filename,
+            framework,
+            imported_projection,
         );
     }
     let allocator = Allocator::default();
@@ -1066,7 +1143,14 @@ pub fn lower_many_server_functions_for_file_for_framework(
         .zip(&ids)
         .map(|(binding, id)| (binding.as_str(), id.as_str()))
         .collect();
-    lower_many_server_functions_for_framework(source, syntax, &pairs, filename, framework)
+    lower_many_server_functions_for_framework_internal(
+        source,
+        syntax,
+        &pairs,
+        filename,
+        framework,
+        imported_projection,
+    )
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -1122,12 +1206,28 @@ pub fn lower_many_server_functions_for_framework(
     filename: &str,
     framework: Framework,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
+    lower_many_server_functions_for_framework_internal(source, syntax, ids, filename, framework, false)
+}
+
+fn lower_many_server_functions_for_framework_internal(
+    source: &str,
+    syntax: Syntax,
+    ids: &[(&str, &str)],
+    filename: &str,
+    framework: Framework,
+    imported_projection: bool,
+) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
     validate_many_ids(ids)?;
     if let Some(projected) = project_handler_environment(source, syntax, framework)? {
-        return lower_many_server_functions_for_framework(
-            &projected, syntax, ids, filename, framework,
+        return lower_many_server_functions_for_framework_internal(
+            &projected,
+            syntax,
+            ids,
+            filename,
+            framework,
+            imported_projection,
         );
     }
     let allocator = Allocator::default();
@@ -1168,7 +1268,14 @@ pub fn lower_many_server_functions_for_framework(
         many_module_parts(&program, &semantic, ids.len(), start_module).ok_or(UnsupportedModule)?;
     if !parts.middleware.is_empty() {
         return lower_many_with_middleware(
-            source, syntax, ids, filename, framework, &semantic, &parts,
+            source,
+            syntax,
+            ids,
+            filename,
+            framework,
+            &semantic,
+            &parts,
+            imported_projection,
         );
     }
     lower_many_without_middleware(
@@ -1377,7 +1484,8 @@ impl ManyModuleParts<'_, '_> {
             .first()
             .map(|(span, _, _)| self.middleware_dependencies(semantic, *span).1)
             .ok_or(UnsupportedModule)?;
-        Ok(shared_dynamic
+        Ok(self.exports.len() > 1
+            && shared_dynamic
             && shared_declarations.len() == self.middleware.len() + self.predicates.len()
             && self
                 .imports
@@ -2122,6 +2230,7 @@ fn lower_many_with_middleware(
     framework: Framework,
     semantic: &Semantic<'_>,
     parts: &ManyModuleParts<'_, '_>,
+    imported_projection: bool,
 ) -> Result<ServerFunctionModule, ServerFunctionLoweringError> {
     use ServerFunctionLoweringError::UnsupportedModule;
 
@@ -2178,7 +2287,7 @@ fn lower_many_with_middleware(
         let plan = isolated_plan(&program, &isolated_semantic, start_module).ok_or_else(|| {
             many_isolated_plan_error(source, syntax, framework, ids, parts, share_provider)
         })?;
-        validate_many_client_middleware(&plan, share_provider)?;
+        validate_many_client_middleware(&plan, share_provider, imported_projection)?;
         progress.roots += plan.middleware_root_count;
         collect_many_client_bindings(
             &mut progress.client_bindings,
@@ -2388,7 +2497,11 @@ fn assemble_many_module(
 fn validate_many_client_middleware(
     plan: &IsolatedPlan,
     share_provider: bool,
+    imported_projection: bool,
 ) -> Result<(), ServerFunctionLoweringError> {
+    if imported_projection {
+        return Ok(());
+    }
     if let Some(client) = &plan.client_middleware {
         if share_provider {
             if client.roots.is_runtime() {
@@ -3308,9 +3421,7 @@ impl MiddlewareGraphPlanner<'_, '_> {
             ));
         }
         if self.visiting.contains(id) {
-            return Err(UnsupportedGraphBinding(format!(
-                "middleware graph re-enters module {id:?}"
-            )));
+            return Ok(());
         }
         if let Some(previous) = self.requested.get(id) {
             return if name.is_none() || previous.as_deref() == name {

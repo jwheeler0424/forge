@@ -3603,25 +3603,15 @@ fn assert_mapped_selector_preserves_shared_provider(source: &str) {
         assert!(!result.browser.contains("private-"));
         assert!(!result.browser.contains("__forgeSelector"));
         assert!(!result.ssr.contains("private-"));
-        let prefix = &source[..source.find("export const first").unwrap()];
-        assert!(result.ssr.starts_with(prefix));
-        assert!(result.providers[0].provider.code.starts_with(prefix));
-        assert!(
-            result
-                .ssr
-                .contains("import { enabled as choice } from './selector';")
-        );
+        assert!(result.ssr.contains(&format!("const choice = {value};")));
+        assert!(result.providers[0].provider.code.contains(&format!("const choice = {value};")));
+        assert!(!result.ssr.contains("./selector"));
+        assert!(!result.providers[0].provider.code.contains("./selector"));
         assert!(
             result.providers[0]
                 .provider
                 .code
-                .contains("import { enabled as choice } from './selector';")
-        );
-        assert!(
-            result.providers[0]
-                .provider
-                .code
-                .find("./selector")
+                .find(&format!("const choice = {value};"))
                 .unwrap()
                 < result.providers[0]
                     .provider
