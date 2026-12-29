@@ -3834,33 +3834,14 @@ export async function buildTanStackStart({
                     new Set(),
                     serverResolution.packageRoot,
                   );
-                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserLeaf.resolved}\0${importedName}`).digest("hex")}`;
+                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserResolution.resolved}\0${importedName}`).digest("hex")}`;
                   const browserProjection =
-                    browserLeaf.exportName === importedName
+                    `import ${JSON.stringify(browserResolution.resolved)};\n` +
+                    (browserLeaf.exportName === importedName
                       ? `export { ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`
-                      : `export { ${browserLeaf.exportName} as ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`;
+                      : `export { ${browserLeaf.exportName} as ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`);
                   middlewareFiles.set(projected, browserProjection);
                   browserMiddleware.set(projected, browserProjection);
-                  if (browserLeaf.exportName !== importedName) {
-                    const browserLeafSource = stripOpaqueServerCallbacks(
-                      await Bun.file(browserLeaf.resolved).text(),
-                    );
-                    middlewareFiles.set(
-                      browserLeaf.resolved,
-                      `${browserLeafSource}\nexport { ${browserLeaf.exportName} as ${importedName} };`,
-                    );
-                    browserMiddlewareSources.add(browserLeaf.resolved);
-                  }
-                  if (serverLeaf.exportName !== importedName) {
-                    const serverLeafSource = await Bun.file(serverLeaf.resolved).text();
-                    const serverProjection = `${serverLeafSource}\nexport { ${serverLeaf.exportName} as ${importedName} };`;
-                    verifiedServerMiddleware.set(serverLeaf.resolved, serverProjection);
-                    verifiedServerMiddleware.set(
-                      await realpath(serverLeaf.resolved).catch(() => serverLeaf.resolved),
-                      serverProjection,
-                    );
-                    serverMiddlewareSources.add(serverLeaf.resolved);
-                  }
                   projectedMiddleware.set(projected, browserProjection);
                   const app = createRequire(resolve(root, "package.json"));
                   const startPackage = createRequire(
@@ -3892,7 +3873,7 @@ export async function buildTanStackStart({
                         `forge-start:provider:${provider.id}`,
                         nativeImports[0].sourceValue,
                       ),
-                      serverLeaf.resolved,
+                      serverResolution.resolved,
                     );
                   registerAction(file, path, compiled);
                   continue;

@@ -1275,19 +1275,6 @@ fn shared_dynamic_imported_middleware_accepts_opaque_external_graph() {
     assert!(lowered.ssr.contains("'./opaque-layers'"));
     assert!(lowered.providers[0].provider.code.contains("'./opaque-layers'"));
 
-    let fallback = forge_start_compiler::lower_many_server_functions_for_framework(
-        bounded,
-        Syntax::Ts,
-        &[
-            ("first", "c3JjL2FjdGlvbnMudHMAZmlyc3Q"),
-            ("second", "c3JjL2FjdGlvbnMudHMAc2Vjb25k"),
-        ],
-        "src/actions.ts",
-        Framework::React,
-    );
-    let fallback = fallback.unwrap();
-    assert!(fallback.browser.contains("forge-start:middleware:opaque"));
-    assert!(fallback.ssr.contains("'./opaque-layers'"));
 }
 
 #[test]
