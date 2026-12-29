@@ -3474,7 +3474,20 @@ export async function buildTanStackStart({
       };
       if (visit(start)) throw new Error("Detected cycle while resolving");
     }
+    const app = createRequire(resolve(root, "package.json"));
+    const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
+    const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
+    const { parse } = routerUtils("@babel/parser") as {
+      parse: ReturnType<typeof loadFlightParser>;
+    };
     for (const [id, module] of modules) {
+      const moduleBody = parse(module.source, {
+        sourceType: "module",
+        sourceFilename: id,
+        plugins: /\.[jt]sx$/.test(id) ? ["typescript", "jsx"] : ["typescript"],
+        createParenthesizedExpressions: true,
+        tokens: true,
+      }).program.body as unknown as MiddlewareSyntax[];
       const mutableExport =
         /\bexport\s+(?:let|var)\s+([\w$]+)\s*=\s*(?:createMiddleware|[\w$]+)\s*\(/.exec(
           module.source,
@@ -3486,7 +3499,31 @@ export async function buildTanStackStart({
         )
       )
         throw new Error("mutable middleware binding");
-      if (/\bglobalThis\s*(?:\.[\w$]+|\[[^\]]+\])\s*(?:=|\?\?=|\|\|=|&&=)/.test(module.source))
+      const pendingNodes: unknown[] = [...moduleBody];
+      let writesGlobalBoolean = false;
+      while (pendingNodes.length && !writesGlobalBoolean) {
+        const value = pendingNodes.pop();
+        if (!value || typeof value !== "object") continue;
+        if (Array.isArray(value)) {
+          pendingNodes.push(...value);
+          continue;
+        }
+        const node = value as Record<string, unknown>;
+        const left = node.left as Record<string, unknown> | undefined;
+        const right = node.right as Record<string, unknown> | undefined;
+        const object = left?.object as Record<string, unknown> | undefined;
+        writesGlobalBoolean =
+          node.type === "AssignmentExpression" &&
+          left?.type === "MemberExpression" &&
+          object?.type === "Identifier" &&
+          object.name === "globalThis" &&
+          right?.type === "BooleanLiteral";
+        for (const [key, child] of Object.entries(node)) {
+          if (key !== "loc" && key !== "extra" && child && typeof child === "object")
+            pendingNodes.push(child);
+        }
+      }
+      if (writesGlobalBoolean)
         throw new Error("Forge Rust compiler could not lower src/actions.ts");
       const dynamicImports = [...module.source.matchAll(/\bimport\s*\(/g)];
       for (const _dynamicImport of dynamicImports) {
