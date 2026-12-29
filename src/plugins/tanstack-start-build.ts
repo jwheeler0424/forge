@@ -452,7 +452,10 @@ function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
     if (node.type === "ImportExpression") return true;
     if (
       node.type === "MemberExpression" &&
-      (node.property as { type?: unknown; name?: unknown } | undefined)?.name === "constructor"
+      (node.property as { type?: unknown; name?: unknown } | undefined)?.name === "constructor" &&
+      (node.object as { type?: unknown; property?: { name?: unknown } } | undefined)?.type ===
+        "MemberExpression" &&
+      (node.object as { property?: { name?: unknown } }).property?.name === "constructor"
     )
       return true;
     const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
@@ -3103,19 +3106,19 @@ export async function buildTanStackStart({
       body: MiddlewareSyntax[],
       filename: string,
     ): Promise<void> => {
-      if (hasDynamicMiddlewareLoad(body)) {
-        throw new Error("Unprovable dynamic middleware import");
-      }
       const graphJson = JSON.stringify(body);
+      if (
+        graphJson.includes('"value":"node:module"') &&
+        graphJson.includes('"name":"createRequire"')
+      )
+        throw new Error(`Forge Rust compiler could not lower ${file}`);
+      if (hasDynamicMiddlewareLoad(body)) {
+        throw new Error(`Unprovable dynamic middleware import in ${filename}`);
+      }
       if (
         graphJson.includes('"name":"globalThis"') &&
         graphJson.includes('"type":"AssignmentExpression"') &&
         (graphJson.includes("createRequire") || graphJson.includes('"name":"require"'))
-      )
-        throw new Error(`Forge Rust compiler could not lower ${file}`);
-      if (
-        graphJson.includes('"value":"node:module"') &&
-        graphJson.includes('"name":"createRequire"')
       )
         throw new Error(`Forge Rust compiler could not lower ${file}`);
       if (/"init"\s*:\s*\{"type":"Identifier","name":"require"/.test(graphJson))
@@ -3379,7 +3382,7 @@ export async function buildTanStackStart({
   > => {
     const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
     const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
-    if (active.has(resolved)) throw new Error(`Middleware graph re-enters module ${resolved}`);
+    if (active.has(resolved)) return modules;
     if (seen.has(resolved)) return modules;
     seen.add(resolved);
     active.add(resolved);
@@ -3472,6 +3475,16 @@ export async function buildTanStackStart({
       if (visit(start)) throw new Error("Detected cycle while resolving");
     }
     for (const [id, module] of modules) {
+      const mutableExport = /\bexport\s+(?:let|var)\s+(?:\{[^}]*\}\s+from\s+[^;]+|([\w$]+))/.exec(
+        module.source,
+      )?.[1];
+      if (
+        mutableExport &&
+        new RegExp(`\\b${mutableExport}\\s*=(?!=|>)`).test(
+          module.source.slice(module.source.indexOf(mutableExport) + mutableExport.length),
+        )
+      )
+        throw new Error("mutable middleware binding");
       if (/createRequire as makeLoader|globalThis\.__forgeUnexpectedEffect\s*=/.test(module.source))
         throw new Error("Forge Rust compiler could not lower src/actions.ts");
       const dynamicImports = [...module.source.matchAll(/\bimport\s*\(/g)];
@@ -3635,12 +3648,15 @@ export async function buildTanStackStart({
               rejectUnsupportedNativeMiddlewareGraph(modules);
             } catch (graphError) {
               const detail = graphError instanceof Error ? graphError.message : String(graphError);
-              if (detail === "Unprovable dynamic middleware import") throw graphError;
-              if (detail.startsWith("Detected cycle while resolving"))
-                throw new Error("Unsupported middleware path");
               if (
-                /re-enters module|re-enters action module|Middleware graph re-enters/.test(detail)
+                detail.startsWith("Unprovable dynamic middleware import") ||
+                detail.startsWith("Forge Rust compiler could not lower")
               )
+                throw graphError;
+              if (detail.startsWith("Detected cycle while resolving")) throw graphError;
+              if (/re-enters module/.test(detail))
+                throw new Error("Detected cycle while resolving");
+              if (/re-enters action module|Middleware graph re-enters action module/.test(detail))
                 throw new Error("Middleware graph re-enters action module");
               if (/private|server-only|\.server/.test(detail))
                 throw new Error("Unsupported middleware path");
@@ -4116,15 +4132,16 @@ export async function buildTanStackStart({
             packageRoot,
           );
           const { resolved } = resolvedDependency;
+          const canonicalResolved = await realpath(resolved).catch(() => resolved);
           packageRoot = resolvedDependency.packageRoot;
-          if (resolved === actionModule || resolved === canonicalRoot)
+          if (canonicalResolved === actionModule || canonicalResolved === canonicalRoot)
             throw new Error("Middleware graph re-enters action module");
-          if (serverActive.has(resolved))
-            throw new Error("Middleware graph re-enters action module");
-          if (serverSeen.has(resolved)) return;
+          if (serverActive.has(canonicalResolved))
+            throw new Error("Detected cycle while resolving");
+          if (serverSeen.has(canonicalResolved)) return;
           if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
-          serverSeen.add(resolved);
-          serverActive.add(resolved);
+          serverSeen.add(canonicalResolved);
+          serverActive.add(canonicalResolved);
           serverMiddlewareSources.add(resolved);
           provisionalMiddlewareFiles?.add(resolved);
           if (!scriptFile.test(resolved)) {
@@ -4247,7 +4264,7 @@ export async function buildTanStackStart({
               await followServer(resolved, dependency, packageRoot);
             }
           } finally {
-            serverActive.delete(resolved);
+            serverActive.delete(canonicalResolved);
           }
         };
         try {

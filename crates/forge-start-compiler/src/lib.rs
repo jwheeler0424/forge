@@ -2002,15 +2002,13 @@ fn has_unproven_runtime_module_load(semantic: &Semantic<'_>) -> bool {
             match reference.name.as_str() {
                 "require" | "module" | "eval" | "Function" => true,
                 "global" | "globalThis" | "process" =>
-                    semantic.nodes().ancestor_kinds(node.id()).any(|parent| {
-                        matches!(parent, AstKind::AssignmentExpression(_))
-                    }) || (!matches!(semantic.nodes().ancestor_kinds(node.id())
+                    !matches!(semantic.nodes().ancestor_kinds(node.id())
                     .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                     Some(AstKind::StaticMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
                 ) && !matches!(semantic.nodes().ancestor_kinds(node.id())
                     .find(|parent| !matches!(parent, AstKind::ParenthesizedExpression(_))),
                     Some(AstKind::ComputedMemberExpression(member)) if member.object.get_inner_expression().span() == reference.span
-                )),
+                ),
                 _ => false,
             }
         }
@@ -2025,11 +2023,7 @@ fn has_unproven_member_module_load(
     let scoping = semantic.scoping();
     match node.kind() {
         AstKind::StaticMemberExpression(member) => {
-            (is_global_object(&member.object, scoping)
-                && semantic.nodes().ancestor_kinds(node.id()).any(|parent| {
-                    matches!(parent, AstKind::AssignmentExpression(_))
-                }))
-                || (matches!(member.property.name.as_str(), "require" | "createRequire")
+            (matches!(member.property.name.as_str(), "require" | "createRequire")
                 && !is_shadowed_runtime_root(&member.object, semantic))
                 || (is_process_module_namespace(&member.object, scoping)
                     && !matches!(member.property.name.as_str(), "Module" | "builtinModules"))
