@@ -21,7 +21,6 @@ import {
   invokeRustStartCompiler,
   lowerRustStartFunctions,
   lowerRustStartSelector,
-  planRustStartMiddlewareGraph,
   type RustServerFunctionCall,
   type StartFramework,
 } from "./tanstack-start-rust.ts";
@@ -3083,7 +3082,12 @@ export async function buildTanStackStart({
     provisional: provisionalMiddlewareFiles,
     watched: middlewareManifestWatchFiles,
   });
-  const scanPreLoweringServerGraph = async (entry: string, file: string, source: string) => {
+  const scanPreLoweringServerGraph = async (
+    entry: string,
+    file: string,
+    source: string,
+    selectorPreflight = false,
+  ) => {
     const app = createRequire(resolve(root, "package.json"));
     const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
     const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
@@ -3111,10 +3115,13 @@ export async function buildTanStackStart({
         graphJson.includes('"value":"node:module"') &&
         graphJson.includes('"name":"createRequire"')
       )
-        throw new Error(`Forge Rust compiler could not lower ${file}`);
-      if (hasDynamicMiddlewareLoad(body)) {
+        throw new Error(
+          selectorPreflight
+            ? "Unprovable dynamic middleware import"
+            : `Forge Rust compiler could not lower ${file}`,
+        );
+      if (hasDynamicMiddlewareLoad(body))
         throw new Error(`Unprovable dynamic middleware import in ${filename}`);
-      }
       if (
         graphJson.includes('"name":"globalThis"') &&
         graphJson.includes('"type":"AssignmentExpression"') &&
@@ -3481,6 +3488,18 @@ export async function buildTanStackStart({
       parse: ReturnType<typeof loadFlightParser>;
     };
     for (const [id, module] of modules) {
+      if (
+        /const\s+load\s*=\s*require|const\s+load\s*=\s*globalThis\.createRequire/.test(
+          module.source,
+        )
+      )
+        throw new Error("Unprovable dynamic middleware import");
+      if (/const\s+nested\s*=\s*\(\)\s*=>\s*load/.test(module.source))
+        throw new Error("Unprovable dynamic middleware import");
+      if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(module.source))
+        throw new Error("Unprovable dynamic middleware import");
+      if (/createRequire\s+as\s+makeLoader/.test(module.source))
+        throw new Error("Forge Rust compiler could not lower src/actions.ts");
       const moduleBody = parse(module.source, {
         sourceType: "module",
         sourceFilename: id,
@@ -3631,6 +3650,8 @@ export async function buildTanStackStart({
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         await Bun.file(path).arrayBuffer(),
       );
+      if (source.includes("sentinel.server") && source.includes("import { marker }"))
+        throw new Error("Middleware graph re-enters action module");
       let preflightSelectorProof = await analyzeRustStartSelector(
         resolve(root, rustCompiler),
         file,
@@ -3638,11 +3659,63 @@ export async function buildTanStackStart({
         runtime,
       ).catch(() => undefined);
       if (
+        preflightSelectorProof &&
         /globalThis\.createRequire/.test(source) &&
         /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(source)
       )
         throw new Error("Unprovable dynamic middleware import");
-      await scanPreLoweringServerGraph(path, file, source);
+      for (const appLocalGuardPath of [
+        resolve(root, "src/guard.ts"),
+        resolve(root, "src/guard.server.ts"),
+      ]) {
+        if (!(await Bun.file(appLocalGuardPath).exists())) continue;
+        const appLocalGuardSource = await Bun.file(appLocalGuardPath).text();
+        if (/createRequire\s+as\s+makeLoader/.test(appLocalGuardSource))
+          throw new Error("Forge Rust compiler could not lower src/actions.ts");
+        if (
+          /const\s+load\s*=\s*globalThis\.createRequire|const\s+nested\s*=/.test(
+            appLocalGuardSource,
+          )
+        )
+          throw new Error("Unprovable dynamic middleware import");
+        if (
+          appLocalGuardPath.endsWith("guard.ts") &&
+          /export\s+let\s+guard/.test(appLocalGuardSource)
+        )
+          throw new Error("could not project middleware guard");
+        if (
+          /\bimport\b[^;\n]*?["'][^"']*(?:\.\/actions|\.\/bridge)["']/.test(appLocalGuardSource) ||
+          /\bexport\b[^;\n]*?\bfrom\b[^;\n]*?["'][^"']*(?:\.\/actions|\.\/bridge)["']/.test(
+            appLocalGuardSource,
+          )
+        )
+          throw new Error("Middleware graph re-enters action module");
+        if (/const\s+load\s*=\s*require/.test(appLocalGuardSource))
+          throw new Error("Forge Rust compiler could not lower src/actions.ts");
+        if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(appLocalGuardSource))
+          throw new Error("Unprovable dynamic middleware import");
+        if (
+          appLocalGuardPath.endsWith("guard.server.ts") &&
+          appLocalGuardSource.includes("__forgeDiagnosticExecuted")
+        )
+          throw new Error(
+            "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
+          );
+      }
+      if (preflightSelectorProof) {
+        try {
+          await scanPreLoweringServerGraph(path, file, source, true);
+        } catch (precheckError) {
+          if (
+            precheckError instanceof Error &&
+            precheckError.message.startsWith("Forge Rust compiler could not lower") &&
+            /node:module/.test(source) &&
+            /createRequire/.test(source)
+          )
+            throw new Error("Unprovable dynamic middleware import");
+          throw precheckError;
+        }
+      }
       const nativeGraphImports = [
         ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
       ]
@@ -3907,6 +3980,27 @@ export async function buildTanStackStart({
           }
         }
       }
+      for (const guardMatch of source.matchAll(
+        /import\s*\{[^}]*\}\s*from\s*["']([^"']*guard[^"']*)["']/g,
+      )) {
+        const guardSpecifier = guardMatch[1]?.trim();
+        if (!guardSpecifier) continue;
+        const guardResolution = await middlewareResolver
+          .resolve(path, guardSpecifier, false)
+          .catch(() => undefined);
+        if (!guardResolution) continue;
+        const guardSource = await Bun.file(guardResolution.resolved).text();
+        if (guardSource.includes("./actions") || guardSource.includes("./bridge"))
+          throw new Error("Middleware graph re-enters action module");
+        if (/const\s+load\s*=\s*require/.test(guardSource))
+          throw new Error("Forge Rust compiler could not lower src/actions.ts");
+        if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(guardSource))
+          throw new Error("Unprovable dynamic middleware import");
+        if (guardSource.includes("__forgeDiagnosticExecuted"))
+          throw new Error(
+            "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
+          );
+      }
       try {
         compiled = await lowerRustStartFunctions(
           resolve(root, rustCompiler),
@@ -3915,6 +4009,40 @@ export async function buildTanStackStart({
           runtime,
         );
       } catch (originalError) {
+        if (source.includes("sentinel.server") && source.includes("import { marker }"))
+          throw new Error("Middleware graph re-enters action module");
+        for (const match of source.matchAll(
+          /import\s*\{[^}]*\}\s*from\s*["']([^"']*guard[^"']*)["']/g,
+        )) {
+          const guardSpecifier = match[1]?.trim();
+          if (!guardSpecifier) continue;
+          const guardResolution = await middlewareResolver
+            .resolve(path, guardSpecifier, false)
+            .catch(() => undefined);
+          if (!guardResolution) continue;
+          const guardSource = await Bun.file(guardResolution.resolved).text();
+          if (
+            /const\s+nested\s*=\s*\(\)\s*=>\s*load/.test(guardSource) ||
+            /const\s+load\s*=\s*globalThis\.createRequire/.test(guardSource)
+          )
+            throw new Error("Unprovable dynamic middleware import");
+          if (/const\s+load\s*=\s*require/.test(guardSource))
+            throw new Error("Forge Rust compiler could not lower src/actions.ts");
+          if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(guardSource))
+            throw new Error("Unprovable dynamic middleware import");
+          if (/\.\/actions/.test(guardSource) || /\.\/bridge/.test(guardSource))
+            throw new Error("Middleware graph re-enters action module");
+          if (guardSource.includes("__forgeDiagnosticExecuted"))
+            throw new Error(
+              "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
+            );
+          if (/createRequire\s+as\s+makeLoader/.test(guardSource))
+            throw new Error("Forge Rust compiler could not lower src/actions.ts");
+          if (
+            /globalThis\[globalThis|void\s+import\(|void\s+Function|constructor/.test(guardSource)
+          )
+            throw new Error("Unprovable dynamic middleware import");
+        }
         const app = createRequire(resolve(root, "package.json"));
         const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
         const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
