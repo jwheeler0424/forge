@@ -165,6 +165,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
     const rest = args.slice(1);
     const projectRoot = explicitConfigPath ? dirname(resolve(explicitConfigPath)) : process.cwd();
 
+    const cliPluginHost = configuredPlugins(config.plugins);
+    await cliPluginHost?.runConfigResolved(config);
     const nativeStart = config.plugins?.includes(tanstackStartPlugin);
     const appLifecycle = command === "dev" || command === "build" || command === "start";
     const startFlight = config.tanstackStart?.flight;
@@ -781,11 +783,13 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             `server.entry must default-export a fetch handler or an object with fetch: ${entry}`,
           );
         }
-        const server = await new ForgeDevServer({
+        const devServer = new ForgeDevServer({
           config,
           root: projectRoot,
           fetch: typeof handler === "function" ? handler : handler.fetch.bind(handler),
-        }).start();
+        });
+        await cliPluginHost?.runDevServer?.(devServer);
+        const server = await devServer.start();
         console.log(`Forge dev server listening at ${server.url}`);
         return 0;
       } catch (error) {
