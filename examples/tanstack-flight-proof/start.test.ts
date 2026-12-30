@@ -141,6 +141,55 @@ test.each([false, true])(
   20_000,
 );
 
+test("ordered nested and sibling Suspense waits for document order", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const { createElement, Suspense } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  const outerGate = Promise.withResolvers<void>();
+  const siblingGate = Promise.withResolvers<void>();
+  async function Deferred({ gate, label }: { gate: Promise<void>; label: string }) {
+    await gate;
+    return createElement("p", null, label);
+  }
+  const stream = await renderToReadableStream(
+    createElement(
+      "main",
+      null,
+      createElement(
+        Suspense,
+        { fallback: "outer pending" },
+        createElement(
+          Suspense,
+          { fallback: "nested pending" },
+          createElement(Deferred, { gate: outerGate.promise, label: "outer complete" }),
+        ),
+      ),
+      createElement(
+        Suspense,
+        { fallback: "sibling pending" },
+        createElement(Deferred, { gate: siblingGate.promise, label: "sibling complete" }),
+      ),
+    ),
+    { progressiveChunkSize: Infinity },
+  );
+  outerGate.resolve();
+  siblingGate.resolve();
+  await stream.allReady;
+  const reader = stream.getReader();
+  let markup = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    markup += new TextDecoder().decode(value, { stream: true });
+  }
+  expect(markup.indexOf("outer complete")).toBeGreaterThan(-1);
+  expect(markup.indexOf("sibling complete")).toBeGreaterThan(markup.indexOf("outer complete"));
+  expect(markup).not.toContain("outer pending");
+  expect(markup).not.toContain("nested pending");
+  expect(markup).not.toContain("sibling pending");
+});
+
 test("pinned React allReady waits for every pending chunk with infinite chunk size", async () => {
   const reactModule: string = "react";
   const serverModule: string = "react-dom/server";
@@ -1561,11 +1610,12 @@ test("Flight config makes the legacy client boundary assertion optional", () => 
   ).toThrow("tanstackStart.flight.clientBoundary");
 });
 
-test("Flight streaming accepts buffered, upstream, and omission", async () => {
+test("Flight streaming accepts buffered, upstream, ordered, and omission", async () => {
   for (const validFlight of [
     flight,
     { ...flight, streaming: "buffered" },
     { ...flight, streaming: "upstream" },
+    { ...flight, streaming: "ordered" },
   ] as const) {
     const valid = { tanstackStart: { flight: validFlight } };
     expect(validateForgeConfig(valid)).toEqual(valid);
@@ -1580,7 +1630,7 @@ test("Flight streaming accepts buffered, upstream, and omission", async () => {
         outdir: "unused-flight-test-output",
         flight: { ...flight, streaming } as unknown as typeof flight,
       }),
-    ).rejects.toThrow('flight.streaming must be "upstream" or "buffered"');
+    ).rejects.toThrow('flight.streaming must be "upstream", "buffered", or "ordered"');
   }
 });
 

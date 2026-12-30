@@ -200,7 +200,7 @@ describe("Phase 1 config", () => {
     ).toEqual({
       entry,
     });
-    for (const streaming of ["upstream", "buffered"] as const) {
+    for (const streaming of ["upstream", "buffered", "ordered"] as const) {
       expect(
         validateForgeConfig({ tanstackStart: { flight: { entry, streaming } } }).tanstackStart
           ?.flight?.streaming,
@@ -209,14 +209,14 @@ describe("Phase 1 config", () => {
     for (const streaming of [null, false, true, "", "UPSTREAM", 1, {}]) {
       expect(() =>
         validateForgeConfig({ tanstackStart: { flight: { entry, streaming } } }),
-      ).toThrow('tanstackStart.flight.streaming: expected "upstream" or "buffered"');
+      ).toThrow('tanstackStart.flight.streaming: expected "upstream", "buffered", or "ordered"');
       await expect(
         buildTanStackStart({
           root: ".",
           outdir: "dist",
           flight: { entry, streaming } as unknown as TanStackStartFlightConfig,
         }),
-      ).rejects.toThrow('flight.streaming must be "upstream" or "buffered"');
+      ).rejects.toThrow('flight.streaming must be "upstream", "buffered", or "ordered"');
     }
   });
 

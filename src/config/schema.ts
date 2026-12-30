@@ -166,9 +166,14 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
       if (
         flight.streaming !== undefined &&
         flight.streaming !== "upstream" &&
-        flight.streaming !== "buffered"
+        flight.streaming !== "buffered" &&
+        flight.streaming !== "ordered"
       ) {
-        fail(file, "tanstackStart.flight.streaming", 'expected "upstream" or "buffered"');
+        fail(
+          file,
+          "tanstackStart.flight.streaming",
+          'expected "upstream", "buffered", or "ordered"',
+        );
       }
       for (const key of Object.keys(flight)) {
         if (

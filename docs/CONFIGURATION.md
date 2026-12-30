@@ -218,7 +218,7 @@ tanstackStart: {
 },
 ```
 
-The accepted explicit values are `"buffered"` and `"upstream"`; when the merged configuration omits `streaming`, it defaults to `"buffered"`, the conservative behavior described above. Configuration layers merge recursively, so omitting the option in a higher-precedence layer preserves a lower layer's `"upstream"` setting. Set `streaming: "buffered"` in the higher-precedence layer to reset it.
+The accepted explicit values are `"buffered"`, `"upstream"`, and `"ordered"`; when the merged configuration omits `streaming`, it defaults to `"buffered"`, the conservative behavior described above. `"ordered"` waits for React's `stream.allReady` and publishes the resolved document representation rather than a fallback-first shell. Configuration layers merge recursively, so omitting the option in a higher-precedence layer preserves a lower layer's `"upstream"` setting. Set `streaming: "buffered"` in the higher-precedence layer to reset it.
 
 In upstream mode, non-bot requests can receive an early shell even for action-capable providers, mapped forms, or restored form state. Requests recognized as bots by the installed `isbot` and Forge-managed prerender requests wait for React's `allReady`. React uses `progressiveChunkSize: Infinity`, but a suspended form may arrive in hidden HTML and remain invisible without JavaScript. Use buffered mode when progressive form visibility is important, while testing the actual page because it is not guaranteed there either.
 

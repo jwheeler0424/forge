@@ -39,8 +39,8 @@ export interface TanStackStartFlightConfig {
   clientBoundary?: string;
   /** Exact document paths mapped to app-relative `use server` module#export targets. */
   nativeForms?: Readonly<Record<string, string>>;
-  /** Select upstream React Start early shell streaming or the default buffered behavior. */
-  streaming?: "upstream" | "buffered";
+  /** Select upstream early shell streaming, buffered stock rendering, or document-ordered allReady rendering. */
+  streaming?: "upstream" | "buffered" | "ordered";
 }
 
 export interface ForgeConfig {

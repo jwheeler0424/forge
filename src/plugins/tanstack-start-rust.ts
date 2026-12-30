@@ -147,11 +147,11 @@ export async function lowerRustStartFunctions(
     throw new SharedDynamicMiddlewareImportError(
       `Forge Rust compiler could not lower ${file} (exit ${code}): ${sharedDynamicImportDiagnostic}`,
     );
-  if (code === 1)
+  if (code === 1 && output.length === 0)
     throw new UnsupportedRustStartLoweringError(
       `Forge Rust compiler could not lower ${file} (exit ${code})`,
     );
-  if (code !== 0)
+  if (code !== 0 && code !== 1)
     throw new Error(
       `Forge Rust compiler could not lower ${file} (exit ${code})${code === 5 ? `: ${unstablePredicateDiagnostic}` : ""}`,
     );

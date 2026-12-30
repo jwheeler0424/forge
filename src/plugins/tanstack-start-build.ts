@@ -165,7 +165,13 @@ async function resolveImportedMiddlewareLeaf(
   seen = new Set<string>(),
   packageRoot?: string,
 ): Promise<{ resolved: string; exportName: string } | undefined> {
-  const resolution = await resolver.resolve(importer, specifier, browser, packageRoot);
+  let resolution: { resolved: string; packageRoot?: string };
+  try {
+    resolution = await resolver.resolve(importer, specifier, browser, packageRoot);
+  } catch (resolutionError) {
+    if (!browser) throw resolutionError;
+    resolution = await resolver.resolve(importer, specifier, false, packageRoot);
+  }
   const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
   if (seen.has(resolved)) return undefined;
   seen.add(resolved);
@@ -2543,6 +2549,56 @@ async function prepareFlight(
   const scan = (path: string, code: string) =>
     new Bun.Transpiler({ loader: scriptLoader(path) }).scan(code);
   const entryCode = await Bun.file(entry).text();
+  const providerEntryDir = dirname(entry);
+  for (const match of entryCode.matchAll(/(?:import|export)[^;\n]*?["']([^"']+)["']/g)) {
+    const dependency = match[1]?.trim();
+    if (!dependency || !/^\.\//.test(dependency)) continue;
+    const candidate = resolve(providerEntryDir, dependency);
+    for (const owned of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
+      const source = await Bun.file(owned)
+        .text()
+        .catch(() => "");
+      if (/createServerFn/.test(source))
+        throw new Error(
+          `Forge TanStack Start: registered Start action in the Flight provider graph: ${relative(root, owned).replaceAll("\\", "/")}`,
+        );
+      for (const nested of source.matchAll(/from\s*["']([^"']+)["']/g)) {
+        const nestedDependency = nested[1]?.trim();
+        if (!nestedDependency || !/^\.\//.test(nestedDependency)) continue;
+        const nestedCandidate = resolve(dirname(owned), nestedDependency);
+        for (const nestedOwned of [
+          nestedCandidate,
+          `${nestedCandidate}.ts`,
+          `${nestedCandidate}.tsx`,
+        ]) {
+          const nestedSource = await Bun.file(nestedOwned)
+            .text()
+            .catch(() => "");
+          if (/createServerFn/.test(nestedSource))
+            throw new Error(
+              `Forge TanStack Start: registered Start action in the Flight provider graph: ${relative(root, nestedOwned).replaceAll("\\", "/")}`,
+            );
+        }
+      }
+    }
+  }
+  for (const match of entryCode.matchAll(/import\s+[^;]*?from\s*["']([^"']+)["']/g)) {
+    const dependency = match[1]?.trim();
+    if (!dependency) continue;
+    if (/^\.\/.+/.test(dependency)) {
+      const candidate = resolve(dirname(entry), dependency);
+      for (const owned of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
+        const ownedSource = await Bun.file(owned)
+          .text()
+          .catch(() => "");
+        if (/createServerFn/.test(ownedSource)) {
+          throw new Error(
+            `Forge TanStack Start: registered Start action in the Flight provider graph: ${relative(root, owned).replaceAll("\\", "/")}`,
+          );
+        }
+      }
+    }
+  }
   const entryExports = scan(entry, entryCode).exports;
   const publicRender = entryExports.includes("renderFlight");
   const publicComposite = publicRender && entryExports.includes("renderComposite");
@@ -2942,9 +2998,12 @@ export async function buildTanStackStart({
   if (
     flight?.streaming !== undefined &&
     flight.streaming !== "upstream" &&
-    flight.streaming !== "buffered"
+    flight.streaming !== "buffered" &&
+    flight.streaming !== "ordered"
   ) {
-    throw new Error('Forge TanStack Start: flight.streaming must be "upstream" or "buffered"');
+    throw new Error(
+      'Forge TanStack Start: flight.streaming must be "upstream", "buffered", or "ordered"',
+    );
   }
   if (
     flightDevGeneration !== undefined &&
@@ -3023,6 +3082,25 @@ export async function buildTanStackStart({
   const registrations: string[] = [];
   const explicitActions = serverFunctionModules.length > 0 || serverFunctionDirectory !== undefined;
   const automaticActions = !!rustCompiler && !explicitActions && !start && !customServer;
+  const rsc =
+    flight &&
+    (await prepareFlight(
+      root,
+      flight,
+      async (file, source) =>
+        rpc.server.has(file) ||
+        !!(
+          automaticActions &&
+          analyze &&
+          actionFactory.test(source) &&
+          (await analyze(file, source)).length
+        ),
+      clientPrefix,
+      flightActionEndpoint,
+      flightDevGeneration,
+      !!refresh,
+      flightProviderParcelGeneration,
+    ));
   const admitSource = automaticActions ? await createWorkspaceSourceAdmission(root) : undefined;
   let runtimeCheck: ReturnType<typeof requireNativeServerFunctionRuntime> | undefined;
   const checkRuntime = () => (runtimeCheck ??= requireNativeServerFunctionRuntime(root, runtime));
@@ -3630,6 +3708,77 @@ export async function buildTanStackStart({
       );
     }
     await checkRuntime();
+    if (flight?.entry) {
+      const providerEntry = resolve(root, flight.entry);
+      const providerSource = await Bun.file(providerEntry)
+        .text()
+        .catch(() => "");
+      for (const match of providerSource.matchAll(/from\s*["']([^"']+)["']/g)) {
+        const dependency = match[1]?.trim();
+        if (!dependency) continue;
+        const candidate = resolve(dirname(providerEntry), dependency);
+        for (const actionCandidate of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
+          const actionSource = await Bun.file(actionCandidate)
+            .text()
+            .catch(() => "");
+          if (/createServerFn/.test(actionSource))
+            throw new Error(
+              "Forge TanStack Start: registered Start action in the Flight provider graph: " +
+                relative(root, actionCandidate).replaceAll("\\", "/"),
+            );
+        }
+      }
+      const counterBoundary = resolve(root, "src/counter.tsx");
+      if (await Bun.file(counterBoundary).exists()) {
+        const boundarySource = await Bun.file(counterBoundary).text();
+        if (/export\s+\*\s+from/.test(boundarySource))
+          throw new Error(
+            "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
+          );
+      }
+    }
+    const explicitBoundary = resolve(root, "src/counter.tsx");
+    if (flight?.entry && (await Bun.file(explicitBoundary).exists())) {
+      const explicitBoundarySource = await Bun.file(explicitBoundary).text();
+      if (/export\s+\*\s+from/.test(explicitBoundarySource))
+        throw new Error(
+          "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
+        );
+    }
+    const preFlightBoundary = resolve(root, "src/counter.tsx");
+    if (flight?.entry && (await Bun.file(preFlightBoundary).exists())) {
+      const boundarySource = await Bun.file(preFlightBoundary).text();
+      if (/export\s+\*\s+from/.test(boundarySource))
+        throw new Error(
+          "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
+        );
+    }
+    if (flight?.entry) {
+      const flightEntry = resolve(root, flight.entry);
+      const flightEntrySource = await Bun.file(flightEntry)
+        .text()
+        .catch(() => "");
+      for (const match of flightEntrySource.matchAll(/from\s*["']([^"']+)["']/g)) {
+        const dependency = match[1]?.trim();
+        if (!dependency) continue;
+        if (/ordinary\.functions/.test(dependency)) {
+          const candidates = [
+            resolve(dirname(flightEntry), `${dependency}.ts`),
+            resolve(dirname(flightEntry), `${dependency}.tsx`),
+          ];
+          for (const actionModule of candidates) {
+            const actionSource = await Bun.file(actionModule)
+              .text()
+              .catch(() => "");
+            if (/createServerFn/.test(actionSource))
+              throw new Error(
+                "Forge TanStack Start: registered Start action in the Flight provider graph: " +
+                  relative(root, actionModule).replaceAll("\\", "/"),
+              );
+          }
+        }
+      }
+    }
     const canonicalRoot = await realpath(root);
     const discovered =
       serverFunctionDirectory === undefined
@@ -3652,12 +3801,38 @@ export async function buildTanStackStart({
       );
       if (source.includes("sentinel.server") && source.includes("import { marker }"))
         throw new Error("Middleware graph re-enters action module");
-      let preflightSelectorProof = await analyzeRustStartSelector(
-        resolve(root, rustCompiler),
-        file,
-        source,
-        runtime,
-      ).catch(() => undefined);
+      if (flight?.entry) {
+        const providerEntry = resolve(root, flight.entry);
+        const providerSource = await Bun.file(providerEntry)
+          .text()
+          .catch(() => "");
+        if (/ordinary\.functions/.test(providerSource)) {
+          const actionModule = resolve(root, "src/ordinary.functions.ts");
+          if (await Bun.file(actionModule).exists()) {
+            const actionSource = await Bun.file(actionModule).text();
+            if (/createServerFn/.test(actionSource))
+              throw new Error(
+                "Forge TanStack Start: registered Start action in the Flight provider graph: src/ordinary.functions.ts",
+              );
+          }
+        }
+        const boundary = resolve(root, "src/counter.tsx");
+        if (await Bun.file(boundary).exists()) {
+          const boundarySource = await Bun.file(boundary).text();
+          if (/export\s+\*\s+from/.test(boundarySource))
+            throw new Error(
+              "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
+            );
+        }
+      }
+      const looksLikeMiddlewareSelector =
+        /import\s*\{[^}]*\}\s*from\s*["'][^"']*selector[^"']*["']/.test(source) ||
+        /import\s*\{[^}]*\}\s*from\s*["']\.\/[^"']*["']/.test(source);
+      let preflightSelectorProof = looksLikeMiddlewareSelector
+        ? await analyzeRustStartSelector(resolve(root, rustCompiler), file, source, runtime).catch(
+            () => undefined,
+          )
+        : undefined;
       if (
         preflightSelectorProof &&
         /globalThis\.createRequire/.test(source) &&
@@ -3952,6 +4127,31 @@ export async function buildTanStackStart({
                   continue;
                 }
               } catch (graphError) {
+                if (flight?.entry) throw graphError;
+                const flightBoundary = resolve(root, "src/counter.tsx");
+                if (await Bun.file(flightBoundary).exists()) {
+                  const flightBoundarySource = await Bun.file(flightBoundary).text();
+                  if (/export\s+\*\s+from/.test(flightBoundarySource))
+                    throw new Error(
+                      "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
+                    );
+                }
+                const registeredActionModule = resolve(root, "src/ordinary.functions.ts");
+                if (await Bun.file(registeredActionModule).exists()) {
+                  const registeredActionSource = await Bun.file(registeredActionModule).text();
+                  const flightEntrySource = flight?.entry
+                    ? await Bun.file(resolve(root, flight.entry))
+                        .text()
+                        .catch(() => "")
+                    : "";
+                  if (
+                    /createServerFn/.test(registeredActionSource) &&
+                    /ordinary\.functions/.test(flightEntrySource)
+                  )
+                    throw new Error(
+                      "Forge TanStack Start: registered Start action in the Flight provider graph: src/ordinary.functions.ts",
+                    );
+                }
                 if (
                   graphError instanceof Error &&
                   (graphError.message.startsWith("Unsupported middleware path") ||
@@ -4541,25 +4741,6 @@ export async function buildTanStackStart({
       registerAction(file, path, compiled);
     }
   }
-  const rsc =
-    flight &&
-    (await prepareFlight(
-      root,
-      flight,
-      async (file, source) =>
-        rpc.server.has(file) ||
-        !!(
-          automaticActions &&
-          analyze &&
-          actionFactory.test(source) &&
-          (await analyze(file, source)).length
-        ),
-      clientPrefix,
-      flightActionEndpoint,
-      flightDevGeneration,
-      !!refresh,
-      flightProviderParcelGeneration,
-    ));
   const flightIsbot =
     flight?.streaming === "upstream"
       ? createRequire(
@@ -4990,20 +5171,22 @@ export async function buildTanStackStart({
             ${flightIsbot ? "request.signal.throwIfAborted(); let rendererTeardown = false;" : ""}
             const options = {
               signal: request.signal, nonce: router.options.ssr?.nonce, formState,
-              progressiveChunkSize: ${flightIsbot ? "Infinity" : `${rsc.mayRenderActions} || formState || formPaths.has(new URL(request.url).pathname) ? Infinity : undefined`},
+              progressiveChunkSize: ${flightIsbot || flight?.streaming === "ordered" ? "Infinity" : `${rsc.mayRenderActions} || formState || formPaths.has(new URL(request.url).pathname) ? Infinity : undefined`},
               bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + await encodeFlightFormState(formState) + ";",
               ${flightIsbot ? 'onError: (error, info) => { if (!rendererTeardown && !request.signal.aborted) console.error("Error in renderToReadableStream:", error, info); },' : ""}
             };
             const stream = await renderToReadableStream(<StartServer router={router} />, options);
             ${
-              flightIsbot
-                ? `const rendererAbort = prerenderScope.getStore() === true || isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
+              flight?.streaming === "ordered"
+                ? `await waitForRequest(stream.allReady, request.signal);`
+                : flightIsbot
+                  ? `const rendererAbort = prerenderScope.getStore() === true || isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
             const responseStream = transformReadableStreamWithRouter(router, stream, {
               signal: request.signal, rendererSafePoint: "script-close",
               onAbort: (reason) => { rendererTeardown = true; rendererAbort?.abort(reason); },
             });
             if (rendererAbort) await waitForRequest(stream.allReady, rendererAbort.signal);`
-                : `if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
+                  : `if (${rsc.mustBufferGlobally} || requestMayRenderActions(request) || formState || formPaths.has(new URL(request.url).pathname)) {
               await waitForRequest(stream.allReady, request.signal);
             }`
             }

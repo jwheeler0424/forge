@@ -247,7 +247,9 @@ export function createMiddlewareGraphResolver({
       let snapshot = resolutionSnapshots.get(key);
       if (!snapshot) {
         snapshot = Promise.all([
-          this.resolve(importer, specifier, true, packageRoot),
+          this.resolve(importer, specifier, true, packageRoot).catch(async () =>
+            this.resolve(importer, specifier, false, packageRoot),
+          ),
           this.resolve(importer, specifier, false, packageRoot),
         ]).then(([browser, server]) => ({ browser, server })) as Promise<{
           browser: { resolved: string; packageRoot?: string };

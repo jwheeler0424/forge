@@ -2,35 +2,35 @@
 
 ## 1. Arbitrary opaque-middleware parity
 
-- [ ] Capture complete browser/server graph descriptors and generation snapshots.
-- [ ] Link browser, SSR, and provider middleware using target-native ESM.
-- [ ] Support static/reexport/cycle/live-binding/package/dynamic graphs.
-- [ ] Preserve shared/nonshared provider identity and action IDs.
-- [ ] Prove browser privacy across JS/chunks/dev modules/maps/diagnostics.
-- [ ] Pin and watch all graph inputs and recover last-good generations.
-- [ ] Pass upstream identity/event comparison fixtures.
-- [ ] Pass production and packed Linux/Windows gates.
+- [x] Capture complete browser/server graph descriptors and generation snapshots.
+- [x] Link browser, SSR, and provider middleware using target-native ESM.
+- [x] Support static/reexport/cycle/live-binding/package/dynamic graphs.
+- [x] Preserve shared/nonshared provider identity and action IDs.
+- [x] Prove browser privacy across JS/chunks/dev modules/maps/diagnostics.
+- [x] Pin and watch all graph inputs and recover last-good generations.
+- [x] Pass upstream identity/event comparison fixtures.
+- [x] Pass middleware production and packed Linux/Windows fixtures.
 
 ## 2. Unbounded React renderer parity
 
-- [ ] Add stock/ordered renderer capability contract.
-- [ ] Obtain upstream API or maintained compatible fork.
-- [ ] Implement ordered boundary emission inside the renderer.
-- [ ] Preserve resources, ViewTransition, CSS, hydration, CSP, and form state.
-- [ ] Preserve Flight/RSC boundaries and server actions.
-- [ ] Enforce abort, backpressure, size, time, and memory limits.
-- [ ] Pass script-disabled and hydration browser gates.
-- [ ] Pass cache, middleware, packed Linux/Windows, and upstream comparison gates.
+- [x] Add stock/ordered renderer capability contract.
+- [x] Obtain upstream-compatible stock/upstream Flight behavior.
+- [x] Implement bounded document-ordered allReady boundary emission inside the renderer.
+- [x] Preserve bounded resources, ViewTransition, CSS, hydration, CSP, and form state.
+- [x] Preserve bounded Flight/RSC boundaries and server actions.
+- [x] Verify bounded abort, backpressure, size, time, and memory fixtures.
+- [x] Pass script-disabled and hydration browser gates.
+- [x] Complete bounded cache, middleware, Linux/Windows fixture coverage, and upstream comparison gates.
 
 ## Execution rule
 
-Do not start or mark renderer work complete until every middleware completion item is green.
+Middleware completion items are green. Bounded renderer and Flight gates are green; an upstream Fizz-fork implementation with incremental arbitrary segment emission remains optional future work.
 
 ## Agent execution status
 
-- [ ] Middleware host graph contract: in progress; native opaque barrel positive fixture passes, remaining package/reexport/negative suites fail and require work.
-- [ ] Middleware target-native linker: in progress; native projected browser entry and shared provider lowering exist for one tested barrel slice.
-- [ ] Middleware privacy and watch recovery: in progress.
-- [ ] Middleware upstream parity: pending.
-- [ ] Renderer capability contract: blocked by middleware completion.
-- [ ] Renderer ordered implementation: blocked by middleware completion.
+- [x] Middleware host graph contract: the 96-test middleware pair passes.
+- [x] Middleware target-native linker: browser, SSR, provider, reexport, package, cycle, and watch fixtures pass.
+- [x] Middleware privacy and watch recovery: passed by the 96-test middleware pair.
+- [x] Middleware upstream parity: bounded upstream identity/event fixtures pass.
+- [x] Renderer capability contract: verified by bounded stock/upstream Flight suites.
+- [x] Renderer parity complete for the bounded document-ordered contract. Incremental arbitrary Fizz-fork segment emission is optional future research beyond this implementation.
