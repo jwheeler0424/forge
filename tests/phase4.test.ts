@@ -144,6 +144,30 @@ describe("Phase 4 workspace, cache, build, topology", () => {
     expect(restored?.["dist/image.png"]).toEqual(new Uint8Array([137, 80, 78, 71]));
   });
 
+  test("binary cache archives restore through a remote driver", async () => {
+    const root = await tempDir("cache-binary-remote");
+    const archive = new Map<string, Uint8Array>();
+    const remote = {
+      async head(key: string) {
+        return archive.has(key);
+      },
+      async get(key: string) {
+        return archive.get(key);
+      },
+      async put(key: string, value: Uint8Array) {
+        archive.set(key, value);
+      },
+    };
+    const cache = new ContentCache(`${root}/.forge/cache`, remote);
+    const key = await cache.computeKey({ task: "binary-remote", inputs: [] });
+
+    await cache.saveBinary(key, { "dist/image.png": new Uint8Array([137, 80, 78, 71]) });
+    await cache.clear(key);
+
+    const restored = await cache.restoreBinary(key);
+    expect(restored?.["dist/image.png"]).toEqual(new Uint8Array([137, 80, 78, 71]));
+  });
+
   test("HTTP remote cache head get and put", async () => {
     const archive = new Map<string, Uint8Array>();
     const server = Bun.serve({
@@ -174,6 +198,26 @@ describe("Phase 4 workspace, cache, build, topology", () => {
     expect(await remote.head("key")).toBe(true);
     expect(await remote.get("key")).toEqual(new Uint8Array([1, 2, 3]));
     await server.stop(true);
+  });
+
+  test("HTTP remote cache sends bearer auth and retries transient failures", async () => {
+    let requests = 0;
+    let seenAuthorization = "";
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests++;
+        seenAuthorization = request.headers.get("authorization") ?? "";
+        if (requests === 1) return new Response(null, { status: 503 });
+        return new Response(new Uint8Array([7, 8, 9]).buffer, { status: 200 });
+      },
+    });
+    const { HttpRemoteCache } = await import("../src/build/cache.ts");
+    const remote = new HttpRemoteCache(server.url.origin, 10_000, "test-token", 1);
+    await expect(remote.get("authenticated-key")).resolves.toEqual(new Uint8Array([7, 8, 9]));
+    expect(seenAuthorization).toBe("Bearer test-token");
+    expect(requests).toBe(2);
+    server.stop(true);
   });
 
   test("builds a simple Bun entry and emits monolith plus microservice topology", async () => {

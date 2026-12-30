@@ -1,4 +1,5 @@
-import { watch, type FSWatcher } from "node:fs";
+import { statSync, watch, type FSWatcher } from "node:fs";
+import { resolve } from "node:path";
 
 import type { ForgeConfig } from "../config/types.ts";
 import type { Server } from "bun";
@@ -6,6 +7,16 @@ import { browserReloadClientPath, type BrowserReload } from "./browser-reload.ts
 import { HmrHub, type HmrPayload } from "./hmr-hub.ts";
 
 type DevSocketData = { id: string; browserReload?: boolean };
+
+export type WatcherEventKind = "change" | "create-or-rename" | "delete-or-rename";
+
+export function classifyWatcherEvent(
+  event: "change" | "rename",
+  pathExists: boolean,
+): WatcherEventKind {
+  if (event === "change") return "change";
+  return pathExists ? "create-or-rename" : "delete-or-rename";
+}
 
 export interface ForgeDevServerOptions {
   config: ForgeConfig;
@@ -79,14 +90,24 @@ export class ForgeDevServer {
     let watchTimer: ReturnType<typeof setTimeout> | undefined;
 
     try {
-      this.watcher = watch(root, { recursive: true }, (_event, filename) => {
+      this.watcher = watch(root, { recursive: true }, (event, filename) => {
         if (!filename) return;
         pendingFiles.add(filename.replaceAll("\\", "/"));
         if (watchTimer) clearTimeout(watchTimer);
         watchTimer = setTimeout(async () => {
           const changed = [...pendingFiles];
           pendingFiles = new Set<string>();
-          const payload = await this.options.onChange?.(changed);
+          const kinds = changed.map((file) => {
+            let exists = false;
+            try {
+              statSync(resolve(root, file)).isFile();
+              exists = true;
+            } catch {}
+            return classifyWatcherEvent(event, exists);
+          });
+          const payload = kinds.some((kind) => kind === "delete-or-rename")
+            ? { type: "restart" as const, paths: changed }
+            : await this.options.onChange?.(changed);
           if (payload) {
             browserReload?.record(payload);
             this.hmr.broadcast(payload);

@@ -3498,6 +3498,22 @@ export async function buildTanStackStart({
         throw new Error(`Ambiguous resolution for ${dependency} in module ${resolved}`);
       resolutionBySpecifier.set(dependency, target);
       resolutions.push({ specifier: dependency, target, literals: [dependency] });
+      const normalizedTarget = target.replaceAll("\\", "/");
+      const normalizedResolved = resolved.replaceAll("\\", "/");
+      const boundary = (resolution.packageRoot ?? packageRoot)?.replaceAll("\\", "/");
+      const targetInsideBoundary =
+        boundary && (normalizedTarget === boundary || normalizedTarget.startsWith(`${boundary}/`));
+      if (/\/node_modules\//.test(normalizedTarget) && !targetInsideBoundary) {
+        continue;
+      }
+      if (/\/node_modules\//.test(normalizedResolved) && normalizedResolved !== normalizedTarget) {
+        const packageRootMatch = normalizedResolved.match(/^(.*\/node_modules\/[^/]+(?:\/[^/]+)?)/);
+        const samePackage =
+          packageRootMatch?.[1] &&
+          (normalizedTarget === packageRootMatch[1] ||
+            normalizedTarget.startsWith(`${packageRootMatch[1]}/`));
+        if (!samePackage) continue;
+      }
       await collectNativeMiddlewareGraph(
         resolved,
         dependency,
@@ -3505,7 +3521,7 @@ export async function buildTanStackStart({
         modules,
         seen,
         active,
-        resolution.packageRoot,
+        resolution.packageRoot ?? packageRoot,
       );
     }
     modules.set(resolved, { id: resolved, source, resolutions });
@@ -3902,7 +3918,12 @@ export async function buildTanStackStart({
               String.fromCharCode(Number.parseInt(hex, 16)),
             ),
         }))
-        .filter((entry) => entry.sourceValue && entry.sourceValue !== `@tanstack/${runtime}-start`);
+        .filter(
+          (entry) =>
+            entry.sourceValue &&
+            entry.sourceValue !== `@tanstack/${runtime}-start` &&
+            !/\.server(?:$|[./])/.test(entry.sourceValue),
+        );
       if (nativeGraphImports.length === 1 && nativeGraphImports[0]?.specifiers) {
         const parts = nativeGraphImports[0].specifiers
           .split(",")
@@ -4012,7 +4033,10 @@ export async function buildTanStackStart({
               ),
           }))
           .filter(
-            (entry) => entry.sourceValue && entry.sourceValue !== `@tanstack/${runtime}-start`,
+            (entry) =>
+              entry.sourceValue &&
+              entry.sourceValue !== `@tanstack/${runtime}-start` &&
+              !/\.server(?:$|[./])/.test(entry.sourceValue),
           );
         if (nativeImports.length === 1 && nativeImports[0]?.specifiers) {
           const parts = nativeImports[0].specifiers

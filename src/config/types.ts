@@ -86,5 +86,11 @@ export interface ForgeConfig {
   cache?: {
     enabled?: boolean;
     dir?: string;
+    remote?: {
+      type: "http";
+      url: string;
+      tokenEnv?: string;
+      timeoutMs?: number;
+    };
   };
 }

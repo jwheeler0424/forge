@@ -26,8 +26,29 @@ export function planWorkspaceTasks(options: WorkspaceTaskPlanOptions): TaskNode[
     byName.set(pkg.name, pkg);
   }
 
-  const target = targetPackage === undefined ? undefined : byName.get(targetPackage);
-  if (targetPackage !== undefined && !target) {
+  const globPattern = (pattern: string) => {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^${escaped.replaceAll("*", ".*").replaceAll("?", ".")}$`);
+  };
+  const targets =
+    targetPackage === undefined
+      ? undefined
+      : [
+          ...new Set(
+            targetPackage
+              .split(",")
+              .map((pattern) => pattern.trim())
+              .filter(Boolean),
+          ),
+        ].flatMap((pattern) => {
+          if (!pattern.includes("*") && !pattern.includes("?")) {
+            const exact = byName.get(pattern);
+            return exact ? [exact] : [];
+          }
+          const matcher = globPattern(pattern);
+          return packages.filter((pkg) => matcher.test(pkg.name));
+        });
+  if (targetPackage !== undefined && (!targets || targets.length === 0)) {
     throw new Error(`Unknown workspace package: ${JSON.stringify(targetPackage)}`);
   }
 
@@ -43,7 +64,7 @@ export function planWorkspaceTasks(options: WorkspaceTaskPlanOptions): TaskNode[
     return id;
   };
 
-  for (const pkg of target ? [target] : packages) {
+  for (const pkg of targets ?? packages) {
     if (hasScript(pkg.name, task)) enqueue(pkg, task);
   }
 

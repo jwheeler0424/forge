@@ -72,6 +72,8 @@ export interface VitePluginLike {
   configureServer?: (server: unknown) => void | (() => void) | Promise<void | (() => void)>;
   handleHotUpdate?: (ctx: unknown) => unknown;
   buildStart?: (options?: unknown) => void | Promise<void>;
+  buildEnd?: (error?: unknown) => void | Promise<void>;
+  closeBundle?: () => void | Promise<void>;
   generateBundle?: (options: unknown, bundle: unknown) => void | Promise<void>;
   writeBundle?: (options: unknown, bundle: unknown) => void | Promise<void>;
   transformIndexHtml?: (html: string) => string | Promise<string>;

@@ -93,6 +93,24 @@ describe("Phase 2 plugin host", () => {
     expect(normalized?.onTransformIndexHtml).toBeTypeOf("function");
   });
 
+  test("adapts Vite-only buildEnd and closeBundle hooks", async () => {
+    const host = new ForgePluginHost();
+    const calls: string[] = [];
+    host.register({
+      name: "vite-tail-lifecycle",
+      buildEnd(error) {
+        calls.push(error ? "buildEnd:error" : "buildEnd:success");
+      },
+      closeBundle() {
+        calls.push("closeBundle");
+      },
+    });
+
+    await host.runBuildEnd(undefined);
+    await host.runCloseBundle();
+    expect(calls).toEqual(["buildEnd:success", "closeBundle"]);
+  });
+
   test("executes build lifecycle hooks in build order", async () => {
     const host = new ForgePluginHost();
     const calls: string[] = [];
@@ -138,10 +156,7 @@ describe("Phase 2 plugin host", () => {
     const cleanup = await normalized?.onDevServer?.(server);
     if (typeof cleanup === "function") cleanup();
     expect(server.closed).toBe(true);
-    expect(await normalized?.onHotUpdate?.({ file: "src/a.ts", modules: [] })).toEqual({
-      file: "src/a.ts",
-      modules: [],
-    });
+    expect(await normalized?.onHotUpdate?.({ file: "src/a.ts", modules: [] })).toBeUndefined();
   });
 
   test("supports mixed native and Vite hooks in deterministic phase order", async () => {

@@ -30,7 +30,7 @@ import { detectFrameworks } from "../src/frameworks/detection.ts";
 import { WorkspaceDag } from "../src/graph/workspace-dag.ts";
 import { WorkspaceTaskRunner } from "../src/graph/task-runner.ts";
 import { planWorkspaceTasks } from "../src/graph/workspace-task-plan.ts";
-import { ContentCache } from "../src/build/cache.ts";
+import { ContentCache, HttpRemoteCache } from "../src/build/cache.ts";
 import { buildProject } from "../src/build/bundler.ts";
 import { ForgePluginHost } from "../src/core/plugin-host.ts";
 import type { ForgePlugin } from "../src/core/plugin-types.ts";
@@ -551,6 +551,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               },
             });
             watchWorkspaceFiles(current.workspaceWatchFiles);
+            await cliPluginHost?.runDevServer?.(devServer);
             const server = await devServer.start();
             process.once("exit", cleanup);
             console.log(`Forge dev server listening at ${server.url}`);
@@ -713,6 +714,13 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             }
           };
           const onChange = async (paths: string[]) => {
+            let hotResult: "restart" | "hot-swap" | void = undefined;
+            for (const plugin of cliPluginHost?.registered() ?? []) {
+              hotResult =
+                (await plugin.onHotUpdate?.({ file: paths[0], files: paths, modules: [] })) ??
+                hotResult;
+            }
+            if (hotResult === "restart") return { type: "restart" as const, paths };
             const rebuild = pending.then(buildBrowser);
             pending = rebuild.then(
               () => {},
@@ -759,6 +767,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               });
             },
           });
+          await cliPluginHost?.runDevServer?.(devServer);
           const server = await devServer.start();
           syncExternalWatchers();
           process.once("exit", () => {
@@ -906,7 +915,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
         const sinceIndex = rest.indexOf("--since");
         const affected = rest.includes("--affected");
         const dryRun = rest.includes("--dry-run") || rest.includes("--dry");
-        const watch = rest.includes("--watch");
+        const shouldWatch = rest.includes("--watch");
         const parallelIndex = rest.indexOf("--parallel");
         const targetPackage = filterIndex >= 0 ? rest[filterIndex + 1] : undefined;
         const since = sinceIndex >= 0 ? rest[sinceIndex + 1] : undefined;
@@ -916,7 +925,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           return 1;
         }
         if (affected && !since) {
-          console.error("--affected requires --since in this implementation");
+          console.error("--affected requires --since");
           return 1;
         }
         const dag = await WorkspaceDag.discover(projectRoot);
@@ -952,31 +961,108 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           return 1;
         }
 
+        if (affected && since) {
+          let diffRange = since;
+          if (!since.includes("..")) {
+            const mergeBase = Bun.spawn(["git", "merge-base", "HEAD", since], {
+              cwd: projectRoot,
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            const base = (await new Response(mergeBase.stdout).text()).trim();
+            if ((await mergeBase.exited) === 0 && base) diffRange = `${base}...HEAD`;
+          }
+          const diff = Bun.spawn(["git", "diff", "--name-only", diffRange], {
+            cwd: projectRoot,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const diffText = await new Response(diff.stdout).text();
+          if ((await diff.exited) !== 0) {
+            console.error("Could not determine affected packages from git range");
+            return 1;
+          }
+          const changedFiles = diffText.split(/\r?\n/).filter(Boolean);
+          const affectedPackages = dag.packages
+            .filter((pkg) =>
+              changedFiles.some(
+                (file) =>
+                  file.startsWith(relative(projectRoot, pkg.root).replaceAll("\\", "/") + "/") ||
+                  file === `${relative(projectRoot, pkg.root).replaceAll("\\", "/")}/package.json`,
+              ),
+            )
+            .map((pkg) => pkg.name);
+          const affectedSet = new Set(affectedPackages);
+          const filtered = nodes.filter((node) => affectedSet.has(node.name));
+          if (filtered.length === 0) {
+            console.log("No affected workspace tasks");
+            return 0;
+          }
+          nodes.splice(0, nodes.length, ...filtered);
+        }
+
         if (dryRun) {
           for (const node of nodes) console.log(`${node.name}:${node.task}`);
           return 0;
         }
-        if (watch) {
-          console.error("--watch is not implemented yet");
-          return 1;
-        }
+        const remote = config.cache?.remote;
+        const remoteCache = remote
+          ? new HttpRemoteCache(
+              remote.url,
+              remote.timeoutMs,
+              remote.tokenEnv ? process.env[remote.tokenEnv] : undefined,
+              2,
+            )
+          : undefined;
         const runner = new WorkspaceTaskRunner({
           root: projectRoot,
-          cache: new ContentCache(`${projectRoot}/${config.cache?.dir ?? ".forge/cache"}`),
+          cache: new ContentCache(
+            `${projectRoot}/${config.cache?.dir ?? ".forge/cache"}`,
+            remoteCache,
+          ),
           parallelism: Number.isFinite(parallelism) && parallelism > 0 ? parallelism : 4,
         });
 
-        await runner.run(nodes, async (node) => {
-          const processHandle = Bun.spawn(["bun", "run", node.task], {
-            stdout: "inherit",
-            stderr: "inherit",
-            stdin: "inherit",
-            cwd: node.root,
+        const execute = async () => {
+          await runner.run(nodes, async (node) => {
+            const processHandle = Bun.spawn(["bun", "run", node.task], {
+              stdout: "inherit",
+              stderr: "inherit",
+              stdin: "inherit",
+              cwd: node.root,
+            });
+            const exitCode = await processHandle.exited;
+            if (exitCode !== 0)
+              throw new Error(`Task ${node.name}:${node.task} failed with exit code ${exitCode}`);
           });
-          const exitCode = await processHandle.exited;
-          if (exitCode !== 0)
-            throw new Error(`Task ${node.name}:${node.task} failed with exit code ${exitCode}`);
-        });
+        };
+        await execute();
+        if (shouldWatch) {
+          let watchTimer: ReturnType<typeof setTimeout> | undefined;
+          let running = false;
+          await new Promise<void>((resolve) => {
+            const watcher = watch(projectRoot, { recursive: true }, (_event, filename) => {
+              if (!filename) return;
+              if (watchTimer) clearTimeout(watchTimer);
+              watchTimer = setTimeout(async () => {
+                if (running) return;
+                running = true;
+                try {
+                  await execute();
+                } catch (error) {
+                  console.error(error instanceof Error ? error.message : String(error));
+                } finally {
+                  running = false;
+                }
+              }, 100);
+            });
+            process.once("SIGINT", () => {
+              if (watchTimer) clearTimeout(watchTimer);
+              watcher.close();
+              resolve();
+            });
+          });
+        }
         return 0;
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));

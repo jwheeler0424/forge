@@ -31,6 +31,8 @@ const viteHookNames = [
   "configureServer",
   "handleHotUpdate",
   "buildStart",
+  "buildEnd",
+  "closeBundle",
   "generateBundle",
   "writeBundle",
   "transformIndexHtml",
@@ -59,7 +61,26 @@ export class ForgePluginHost {
         onBuildStart: vite.onBuildStart,
         onGenerateBundle: vite.onGenerateBundle,
         onWriteBundle: vite.onWriteBundle,
+        onBuildEnd: async (error) => {
+          await native.onBuildEnd?.(error);
+          await vite.onBuildEnd?.(error);
+        },
+        onCloseBundle: async () => {
+          await native.onCloseBundle?.();
+          await vite.onCloseBundle?.();
+        },
         onTransformIndexHtml: vite.onTransformIndexHtml,
+        onDevServer: async (server) => {
+          await native.onDevServer?.(server);
+          await vite.onDevServer?.(server);
+        },
+        onHotUpdate: async (ctx) => {
+          const nativeResult = await native.onHotUpdate?.(ctx);
+          if (nativeResult === "restart") return "restart";
+          const viteResult = await vite.onHotUpdate?.(ctx);
+          if (viteResult === "restart") return "restart";
+          return nativeResult ?? viteResult;
+        },
         onConfig: async (config, env) => {
           let result = await native.onConfig?.(config, env);
           result = result ?? config;
@@ -155,6 +176,22 @@ export class ForgePluginHost {
     for (const plugin of this.ordered()) {
       await plugin.onCloseBundle?.();
     }
+  }
+
+  async runDevServer(server: unknown): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onDevServer?.(server);
+    }
+  }
+
+  async runHotUpdate(ctx: unknown): Promise<"restart" | "hot-swap" | void> {
+    let result: "restart" | "hot-swap" | void = undefined;
+    for (const plugin of this.ordered()) {
+      const next = await plugin.onHotUpdate?.(ctx);
+      if (next === "restart") return "restart";
+      if (next === "hot-swap") result = "hot-swap";
+    }
+    return result;
   }
 
   async runTransformIndexHtml(html: string): Promise<string> {

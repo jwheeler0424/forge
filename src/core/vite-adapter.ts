@@ -25,6 +25,14 @@ export function adaptVitePlugin(plugin: VitePluginLike): ForgePlugin {
     adapted.onGenerateBundle = plugin.generateBundle;
   }
 
+  if (typeof plugin.buildEnd === "function") {
+    adapted.onBuildEnd = plugin.buildEnd;
+  }
+
+  if (typeof plugin.closeBundle === "function") {
+    adapted.onCloseBundle = plugin.closeBundle;
+  }
+
   if (typeof plugin.writeBundle === "function") {
     adapted.onWriteBundle = plugin.writeBundle;
   }
@@ -60,7 +68,10 @@ export function adaptVitePlugin(plugin: VitePluginLike): ForgePlugin {
   }
 
   if (typeof plugin.handleHotUpdate === "function") {
-    adapted.onHotUpdate = plugin.handleHotUpdate as ForgePlugin["onHotUpdate"];
+    adapted.onHotUpdate = async (ctx) => {
+      await plugin.handleHotUpdate!(ctx as never);
+      return undefined;
+    };
   }
 
   return adapted;

@@ -95,6 +95,16 @@ test.each(["", "^", "^^build", "lib#build", "@repo/lib:build", "^build*", " buil
   },
 );
 
+test("supports comma-separated exact and glob package filters", () => {
+  const nodes = planWorkspaceTasks({
+    packages,
+    scripts,
+    task: "build",
+    targetPackage: "@repo/*,lib",
+  });
+  expect(nodes.map(({ name }) => name)).toEqual(["@repo/app", "lib", "base"]);
+});
+
 test("distinguishes missing local scripts, absent caret scripts, and exact package targets", () => {
   const options = { packages, scripts, task: "build", targetPackage: "@repo/app" };
   expect(() =>

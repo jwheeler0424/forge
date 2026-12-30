@@ -7,9 +7,15 @@ import { ModuleGraph } from "../src/graph/module-graph.ts";
 import { SingletonAnalyzer } from "../src/graph/singleton-analyzer.ts";
 import { HotSwapRegistry } from "../src/dev/hot-swap.ts";
 import { HmrHub } from "../src/dev/hmr-hub.ts";
-import { ForgeDevServer } from "../src/dev/server.ts";
+import { classifyWatcherEvent, ForgeDevServer } from "../src/dev/server.ts";
 
 describe("Phase 3 graph and hot-swap", () => {
+  test("classifies create change delete and rename watcher events precisely", () => {
+    expect(classifyWatcherEvent("change", true)).toBe("change");
+    expect(classifyWatcherEvent("rename", true)).toBe("create-or-rename");
+    expect(classifyWatcherEvent("rename", false)).toBe("delete-or-rename");
+  });
+
   test("builds reverse closures and reports reverse dependents", () => {
     const graph = new ModuleGraph();
     graph.addEdge("src/routes/user.ts", "src/components/user-card.ts");

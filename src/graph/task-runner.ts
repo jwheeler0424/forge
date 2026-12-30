@@ -139,6 +139,8 @@ export class WorkspaceTaskRunner {
       inputs: inputPaths,
       env: node.env,
       toolVersion: Bun.version,
+      platform: process.platform,
+      architecture: process.arch,
     });
     const key = dependencyKeys.length
       ? new Bun.CryptoHasher("sha256")
@@ -177,6 +179,11 @@ export class WorkspaceTaskRunner {
           "app/**",
           "pages/**",
           "bunfig.toml",
+          "bun.lock",
+          "bun.lockb",
+          "package-lock.json",
+          "pnpm-lock.yaml",
+          "yarn.lock",
           "forge.config.*",
         ]) {
           const glob = new Bun.Glob(pattern);

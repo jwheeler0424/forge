@@ -335,6 +335,29 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
     if (input.cache.dir !== undefined && typeof input.cache.dir !== "string") {
       fail(file, "cache.dir", "expected a string");
     }
+    if (input.cache.remote !== undefined) {
+      if (!isRecord(input.cache.remote)) {
+        fail(file, "cache.remote", "expected an object");
+      }
+      if (input.cache.remote.type !== "http") {
+        fail(file, "cache.remote.type", 'expected "http"');
+      }
+      if (typeof input.cache.remote.url !== "string" || !input.cache.remote.url.trim()) {
+        fail(file, "cache.remote.url", "expected a non-empty string");
+      }
+      if (
+        input.cache.remote.tokenEnv !== undefined &&
+        typeof input.cache.remote.tokenEnv !== "string"
+      ) {
+        fail(file, "cache.remote.tokenEnv", "expected a string");
+      }
+      if (
+        input.cache.remote.timeoutMs !== undefined &&
+        (typeof input.cache.remote.timeoutMs !== "number" || input.cache.remote.timeoutMs < 1)
+      ) {
+        fail(file, "cache.remote.timeoutMs", "expected a positive number");
+      }
+    }
   }
 
   return input as unknown as ForgeConfig;
