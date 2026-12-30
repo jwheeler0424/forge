@@ -29,6 +29,7 @@ import {
 import { detectFrameworks } from "../src/frameworks/detection.ts";
 import { WorkspaceDag } from "../src/graph/workspace-dag.ts";
 import { WorkspaceTaskRunner } from "../src/graph/task-runner.ts";
+import { planWorkspaceTasks } from "../src/graph/workspace-task-plan.ts";
 import { ContentCache } from "../src/build/cache.ts";
 import { buildProject } from "../src/build/bundler.ts";
 import { ForgePluginHost } from "../src/core/plugin-host.ts";
@@ -890,15 +891,31 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
     }
 
     if (command === "run") {
-      const task = rest[0];
+      const task = rest.find((arg) => !arg.startsWith("-") && arg !== "--config");
       if (!task) {
         console.error("Missing task name");
         return 1;
       }
 
       try {
+        const filterIndex = rest.indexOf("--filter");
+        const sinceIndex = rest.indexOf("--since");
+        const affected = rest.includes("--affected");
+        const dryRun = rest.includes("--dry-run") || rest.includes("--dry");
+        const watch = rest.includes("--watch");
+        const parallelIndex = rest.indexOf("--parallel");
+        const targetPackage = filterIndex >= 0 ? rest[filterIndex + 1] : undefined;
+        const since = sinceIndex >= 0 ? rest[sinceIndex + 1] : undefined;
+        const parallelism = parallelIndex >= 0 ? Number(rest[parallelIndex + 1]) : 4;
+        if (targetPackage?.startsWith("-") || since?.startsWith("-")) {
+          console.error("Missing value for workspace run option");
+          return 1;
+        }
+        if (affected && !since) {
+          console.error("--affected requires --since in this implementation");
+          return 1;
+        }
         const dag = await WorkspaceDag.discover(projectRoot);
-        const packages = new Map(dag.packages.map((pkg) => [pkg.name, pkg]));
         const runnable = new Set<string>();
         for (const pkg of dag.packages) {
           const packageJson = (await Bun.file(`${pkg.root}/package.json`).json()) as {
@@ -907,45 +924,42 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           if (packageJson.scripts?.[task]) runnable.add(pkg.name);
         }
 
-        const nodes = dag.packages
-          .filter((pkg) => runnable.has(pkg.name))
-          .map((pkg) => {
-            const dependencies = new Set<string>();
-            const visited = new Set<string>();
-            const visitDependency = (name: string) => {
-              if (runnable.has(name)) {
-                dependencies.add(`${name}:${task}`);
-                return;
-              }
-              if (visited.has(name)) return;
-              visited.add(name);
-              for (const dependency of packages.get(name)?.dependencies ?? []) {
-                visitDependency(dependency);
-              }
-            };
-            for (const dependency of pkg.dependencies) visitDependency(dependency);
-
-            return {
-              name: pkg.name,
-              task,
-              dependsOn: [...dependencies],
-              cache: config.tasks?.[task]?.cache !== false,
-              persistent: config.tasks?.[task]?.persistent,
-              root: pkg.root,
-              inputs: config.tasks?.[task]?.inputs,
-              outputs: config.tasks?.[task]?.outputs,
-            };
-          });
+        const scripts = new Map<string, Readonly<Partial<Record<string, string>>>>();
+        for (const pkg of dag.packages) {
+          const packageJson = (await Bun.file(`${pkg.root}/package.json`).json()) as {
+            scripts?: Record<string, string>;
+          };
+          scripts.set(pkg.name, packageJson.scripts ?? {});
+        }
+        const nodes = planWorkspaceTasks({
+          packages: dag.packages.map((pkg) => ({
+            name: pkg.name,
+            root: pkg.root,
+            dependencies: pkg.dependencies,
+          })),
+          scripts,
+          task,
+          tasks: config.tasks,
+          targetPackage,
+        }).filter((node) => runnable.has(node.name));
 
         if (nodes.length === 0) {
           console.error(`No workspace package defines task: ${task}`);
           return 1;
         }
 
+        if (dryRun) {
+          for (const node of nodes) console.log(`${node.name}:${node.task}`);
+          return 0;
+        }
+        if (watch) {
+          console.error("--watch is not implemented yet");
+          return 1;
+        }
         const runner = new WorkspaceTaskRunner({
           root: projectRoot,
           cache: new ContentCache(`${projectRoot}/${config.cache?.dir ?? ".forge/cache"}`),
-          parallelism: 4,
+          parallelism: Number.isFinite(parallelism) && parallelism > 0 ? parallelism : 4,
         });
 
         await runner.run(nodes, async (node) => {

@@ -43,4 +43,3 @@ logs
 # Misc
 .DS_Store
 *.pem
-**/target

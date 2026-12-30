@@ -93,6 +93,57 @@ describe("Phase 2 plugin host", () => {
     expect(normalized?.onTransformIndexHtml).toBeTypeOf("function");
   });
 
+  test("executes build lifecycle hooks in build order", async () => {
+    const host = new ForgePluginHost();
+    const calls: string[] = [];
+    host.register({
+      name: "lifecycle",
+      onBuildStart() {
+        calls.push("buildStart");
+      },
+      onGenerateBundle() {
+        calls.push("generateBundle");
+      },
+      onWriteBundle() {
+        calls.push("writeBundle");
+      },
+      onTransformIndexHtml(html: string) {
+        calls.push("transformIndexHtml");
+        return html;
+      },
+    });
+    await host.runBuildStart({});
+    await host.runGenerateBundle({}, {});
+    await host.runWriteBundle({}, {});
+    await host.runTransformIndexHtml("<html></html>");
+    expect(calls).toEqual(["buildStart", "generateBundle", "writeBundle", "transformIndexHtml"]);
+  });
+
+  test("adapts configureServer and handleHotUpdate lifecycle hooks", async () => {
+    const vitePlugin = {
+      name: "vite-dev-lifecycle",
+      configureServer(server: unknown) {
+        return () => Reflect.set(server as object, "closed", true);
+      },
+      handleHotUpdate(ctx: unknown) {
+        return ctx;
+      },
+    };
+    const host = new ForgePluginHost();
+    host.register(vitePlugin);
+    const normalized = host.registered()[0];
+    expect(normalized?.onDevServer).toBeTypeOf("function");
+    expect(normalized?.onHotUpdate).toBeTypeOf("function");
+    const server = { closed: false };
+    const cleanup = await normalized?.onDevServer?.(server);
+    if (typeof cleanup === "function") cleanup();
+    expect(server.closed).toBe(true);
+    expect(await normalized?.onHotUpdate?.({ file: "src/a.ts", modules: [] })).toEqual({
+      file: "src/a.ts",
+      modules: [],
+    });
+  });
+
   test("supports mixed native and Vite hooks in deterministic phase order", async () => {
     const host = new ForgePluginHost();
     const calls: string[] = [];

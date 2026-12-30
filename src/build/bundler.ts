@@ -79,15 +79,28 @@ export async function buildProject(options: ForgeBuildOptions): Promise<BuildOut
   const root = options.root ?? process.cwd();
   const react = options.reactCompiler ? await loadReactCompiler(root) : undefined;
   const host = options.pluginHost ?? (react ? new ForgePluginHost() : undefined);
-  return Bun.build({
-    entrypoints: options.entrypoints,
-    outdir: options.write === false ? undefined : options.outdir,
-    target: options.target ?? "bun",
-    development: options.development ?? false,
-    splitting: options.splitting ?? false,
-    publicPath: options.publicPath,
-    dts: options.dts,
-    metafile: options.metafile,
-    plugins: host ? [compilerBridge(host, root, react)] : undefined,
-  } satisfies BuildConfig);
+  await host?.runBuildStart(options);
+  let result: BuildOutput;
+  try {
+    result = await Bun.build({
+      entrypoints: options.entrypoints,
+      outdir: options.write === false ? undefined : options.outdir,
+      target: options.target ?? "bun",
+      development: options.development ?? false,
+      splitting: options.splitting ?? false,
+      publicPath: options.publicPath,
+      dts: options.dts,
+      metafile: options.metafile,
+      plugins: host ? [compilerBridge(host, root, react)] : undefined,
+    } satisfies BuildConfig);
+  } catch (error) {
+    await host?.runBuildEnd(error);
+    await host?.runCloseBundle();
+    throw error;
+  }
+  await host?.runGenerateBundle(options, result);
+  if (options.write !== false) await host?.runWriteBundle(options, result);
+  await host?.runBuildEnd(undefined);
+  await host?.runCloseBundle();
+  return result;
 }

@@ -145,6 +145,18 @@ export class ForgePluginHost {
     }
   }
 
+  async runBuildEnd(error?: unknown): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onBuildEnd?.(error);
+    }
+  }
+
+  async runCloseBundle(): Promise<void> {
+    for (const plugin of this.ordered()) {
+      await plugin.onCloseBundle?.();
+    }
+  }
+
   async runTransformIndexHtml(html: string): Promise<string> {
     let result = html;
     for (const plugin of this.ordered()) {

@@ -13,6 +13,40 @@ export interface RemoteCacheConfig {
   tokenEnv?: string;
 }
 
+export class HttpRemoteCache implements RemoteCacheDriver {
+  constructor(
+    private readonly origin: string,
+    private readonly timeoutMs = 10_000,
+  ) {}
+
+  async head(key: string): Promise<boolean> {
+    const response = await fetch(`${this.origin}/${encodeURIComponent(key)}`, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    return response.ok;
+  }
+
+  async get(key: string): Promise<Uint8Array | undefined> {
+    const response = await fetch(`${this.origin}/${encodeURIComponent(key)}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!response.ok) return undefined;
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async put(key: string, archive: Uint8Array): Promise<void> {
+    const response = await fetch(`${this.origin}/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: Uint8Array.from(archive).buffer,
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers: { "content-type": "application/octet-stream" },
+    });
+    if (!response.ok) throw new Error(`Remote cache PUT failed with status ${response.status}`);
+  }
+}
+
 export interface RemoteCacheDriver {
   head(key: string): Promise<boolean>;
   get(key: string): Promise<Uint8Array | undefined>;
@@ -78,6 +112,46 @@ export class ContentCache {
     const marker = Bun.file(`${target}/.forge-cache.json`);
     if (await marker.exists()) return files;
     return undefined;
+  }
+
+  async saveBinary(key: string, files: Record<string, Uint8Array>): Promise<boolean> {
+    const target = `${this.directory}/${key}`;
+    await Bun.write(
+      `${target}/.forge-cache.json`,
+      JSON.stringify({ key, createdAt: Date.now(), binary: true }),
+    );
+    for (const [path, content] of Object.entries(files)) {
+      await Bun.write(`${target}/${path}`, content);
+    }
+    return true;
+  }
+
+  async restoreBinary(key: string): Promise<Record<string, Uint8Array> | undefined> {
+    const target = `${this.directory}/${key}`;
+    const marker = Bun.file(`${target}/.forge-cache.json`);
+    if (!(await marker.exists())) return undefined;
+    const markerText = await marker.text();
+    let metadata: unknown;
+    try {
+      metadata = JSON.parse(markerText);
+    } catch {
+      return undefined;
+    }
+    if (
+      !metadata ||
+      typeof metadata !== "object" ||
+      !("binary" in metadata) ||
+      metadata.binary !== true
+    )
+      return undefined;
+    const glob = new Bun.Glob("**/*");
+    const files: Record<string, Uint8Array> = {};
+    for await (const file of glob.scan({ cwd: target, onlyFiles: true })) {
+      const normalized = file.replaceAll("\\", "/");
+      if (normalized === ".forge-cache.json") continue;
+      files[normalized] = new Uint8Array(await Bun.file(`${target}/${file}`).arrayBuffer());
+    }
+    return files;
   }
 
   async clear(key: string): Promise<void> {

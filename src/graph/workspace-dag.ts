@@ -25,6 +25,9 @@ export class WorkspaceDag {
     const packagePath = `${root}/package.json`;
     const rootPackage = (await Bun.file(packagePath).json()) as {
       workspaces?: string[] | { packages?: string[] };
+      dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
     };
 
     const patterns = Array.isArray(rootPackage.workspaces)
@@ -40,6 +43,8 @@ export class WorkspaceDag {
           name?: string;
           dependencies?: Record<string, string>;
           devDependencies?: Record<string, string>;
+          peerDependencies?: Record<string, string>;
+          optionalDependencies?: Record<string, string>;
         };
         if (!packageJson.name) continue;
         const directory = normalized.slice(0, normalized.lastIndexOf("/"));
@@ -49,7 +54,11 @@ export class WorkspaceDag {
           dependencies: [
             ...Object.keys(packageJson.dependencies ?? {}),
             ...Object.keys(packageJson.devDependencies ?? {}),
-          ].filter((name) => name !== packageJson.name),
+            ...Object.keys(packageJson.peerDependencies ?? {}),
+            ...Object.keys(packageJson.optionalDependencies ?? {}),
+          ].filter(
+            (name, index, names) => name !== packageJson.name && names.indexOf(name) === index,
+          ),
         });
       }
     }

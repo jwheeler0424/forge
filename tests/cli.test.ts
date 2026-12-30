@@ -54,6 +54,44 @@ describe("Forge CLI", () => {
     expect(await mainAsync(["run", "build", "--config", `${dir}/forge.json`])).toBe(0);
   });
 
+  test("run supports filter and dry-run", async () => {
+    const root = await mkdtemp(join(tmpdir(), "forge-filter-"));
+    try {
+      await Bun.write(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+      await Bun.write(
+        join(root, "forge.json"),
+        JSON.stringify({ tasks: { build: { cache: false } } }),
+      );
+      await Bun.write(
+        join(root, "packages/a/package.json"),
+        JSON.stringify({
+          name: "@repo/a",
+          scripts: { build: "bun -e 'throw new Error(\"should not run\")'" },
+        }),
+      );
+      await Bun.write(
+        join(root, "packages/b/package.json"),
+        JSON.stringify({
+          name: "@repo/b",
+          scripts: { build: "bun -e 'throw new Error(\"should not run\")'" },
+        }),
+      );
+      expect(
+        await mainAsync([
+          "run",
+          "build",
+          "--filter",
+          "@repo/b",
+          "--dry-run",
+          "--config",
+          join(root, "forge.json"),
+        ]),
+      ).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("runs check-types through workspace dependencies without that script", async () => {
     const root = await mkdtemp(join(tmpdir(), "forge-check-types-"));
     try {

@@ -41,6 +41,24 @@ describe("Phase 4 workspace, cache, build, topology", () => {
     await expect(dag.addEdge("web", "worker")).resolves.toBeUndefined();
   });
 
+  test("workspace DAG includes peer and optional dependencies", async () => {
+    const root = await tempDir("dag-fields");
+    await Bun.write(
+      `${root}/package.json`,
+      JSON.stringify({ workspaces: ["packages/*"], dependencies: { rootdep: "*" } }),
+    );
+    await Bun.write(
+      `${root}/packages/a/package.json`,
+      JSON.stringify({ name: "a", peerDependencies: { b: "*" }, optionalDependencies: { c: "*" } }),
+    );
+    await Bun.write(`${root}/packages/b/package.json`, JSON.stringify({ name: "b" }));
+    await Bun.write(`${root}/packages/c/package.json`, JSON.stringify({ name: "c" }));
+    const dag = await WorkspaceDag.discover(root);
+    const a = dag.packages.find((pkg) => pkg.name === "a");
+    expect(a?.dependencies).toContain("b");
+    expect(a?.dependencies).toContain("c");
+  });
+
   test("content-addressed cache restores an exact second result", async () => {
     const root = await tempDir("cache");
     const cache = new ContentCache(`${root}/.forge/cache`);
@@ -56,6 +74,106 @@ describe("Phase 4 workspace, cache, build, topology", () => {
 
     expect(first).toBe(true);
     expect(second).toEqual({ "dist/api.js": "console.log('api')" });
+  });
+
+  test("content cache restores binary output bytes and metadata", async () => {
+    const root = await tempDir("cache-binary");
+    const cache = new ContentCache(`${root}/.forge/cache`);
+    const key = await cache.computeKey({
+      task: "binary",
+      inputs: ["src/input.bin"],
+      env: { MODE: "test" },
+      toolVersion: "test",
+    });
+    await Bun.write(`${root}/src/input.bin`, new Uint8Array([0, 255, 1, 128]).buffer);
+    await Bun.write(`${root}/asset.png`, new Uint8Array([137, 80, 78, 71]).buffer);
+    await cache.save(key, {
+      "dist/image.png": Buffer.from(await Bun.file(`${root}/asset.png`).arrayBuffer()).toString(
+        "latin1",
+      ),
+    });
+    const restored = await cache.restore(key);
+    expect(restored).toBeDefined();
+    expect(Buffer.from(restored?.["dist/image.png"] ?? "", "latin1")).toEqual(
+      Buffer.from([137, 80, 78, 71]),
+    );
+  });
+
+  test("buildProject invokes build lifecycle hooks", async () => {
+    const root = await tempDir("build-lifecycle");
+    await Bun.write(`${root}/entry.ts`, "export const value = 42;");
+    const calls: string[] = [];
+    const { ForgePluginHost } = await import("../src/core/plugin-host.ts");
+    const host = new ForgePluginHost();
+    host.register({
+      name: "build-lifecycle",
+      onBuildStart: () => {
+        calls.push("buildStart");
+      },
+      onGenerateBundle: () => {
+        calls.push("generateBundle");
+      },
+      onWriteBundle: () => {
+        calls.push("writeBundle");
+      },
+    });
+    const result = await buildProject({
+      entrypoints: [`${root}/entry.ts`],
+      outdir: `${root}/dist`,
+      target: "bun",
+      write: true,
+      root,
+      pluginHost: host,
+    });
+    expect(result.success).toBe(true);
+    expect(calls).toEqual(["buildStart", "generateBundle", "writeBundle"]);
+  });
+
+  test("content cache exposes binary archive save and restore", async () => {
+    const root = await tempDir("cache-binary-api");
+    const cache = new ContentCache(`${root}/.forge/cache`);
+    const key = await cache.computeKey({
+      task: "binary-api",
+      inputs: ["src/input.bin"],
+      toolVersion: "test",
+    });
+    await expect(
+      cache.saveBinary(key, { "dist/image.png": new Uint8Array([137, 80, 78, 71]) }),
+    ).resolves.toBe(true);
+    const restored = await cache.restoreBinary(key);
+    expect(restored?.["dist/image.png"]).toEqual(new Uint8Array([137, 80, 78, 71]));
+  });
+
+  test("HTTP remote cache head get and put", async () => {
+    const archive = new Map<string, Uint8Array>();
+    const server = Bun.serve({
+      port: 0,
+      fetch: async (request) => {
+        const key = new URL(request.url).pathname.slice(1);
+        if (request.method === "HEAD")
+          return archive.has(key)
+            ? new Response(null, { status: 200 })
+            : new Response(null, { status: 404 });
+        if (request.method === "GET") {
+          const value = archive.get(key);
+          return value
+            ? new Response(Uint8Array.from(value).buffer)
+            : new Response(null, { status: 404 });
+        }
+        if (request.method === "PUT") {
+          archive.set(key, new Uint8Array(await request.arrayBuffer()));
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 405 });
+      },
+    });
+    const { HttpRemoteCache } = await import("../src/build/cache.ts");
+    const remote = new HttpRemoteCache(server.url.origin);
+    expect(await remote.head("key")).toBe(false);
+    await remote.put("key", new Uint8Array([1, 2, 3]));
+    expect(await remote.head("key")).toBe(true);
+    expect(await remote.get("key")).toEqual(new Uint8Array([1, 2, 3]));
+    await server.stop(true);
   });
 
   test("builds a simple Bun entry and emits monolith plus microservice topology", async () => {

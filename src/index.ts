@@ -25,6 +25,7 @@ export { WorkspaceTaskRunner } from "./graph/task-runner.ts";
 export type { TaskExecutor, TaskNode, WorkspaceTaskRunnerOptions } from "./graph/task-runner.ts";
 export type { WorkspacePackage } from "./graph/workspace-dag.ts";
 export { ContentCache } from "./build/cache.ts";
+export { HttpRemoteCache } from "./build/cache.ts";
 export type { CacheKeyInput, RemoteCacheConfig, RemoteCacheDriver } from "./build/cache.ts";
 export { buildProject } from "./build/bundler.ts";
 export { emitBundle, emitAot } from "./build/artifacts.ts";

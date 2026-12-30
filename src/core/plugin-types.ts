@@ -38,6 +38,8 @@ export interface ForgePlugin {
   onBuildStart?: (options?: unknown) => void | Promise<void>;
   onGenerateBundle?: (options: unknown, bundle: unknown) => void | Promise<void>;
   onWriteBundle?: (options: unknown, bundle: unknown) => void | Promise<void>;
+  onBuildEnd?: (error?: unknown) => void | Promise<void>;
+  onCloseBundle?: () => void | Promise<void>;
   onTransformIndexHtml?: (html: string) => string | Promise<string>;
   onResolve?: (args: ResolveArgs) => ResolveResult | null | Promise<ResolveResult | null>;
   onLoad?: (args: { id: string }) => unknown;
