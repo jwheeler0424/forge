@@ -24,7 +24,8 @@
     ".": "./src/index.ts",
     "./flight-functions": {
       "types": "./src/flight-functions.d.ts"
-    }
+    },
+    "./ordered-renderer": "./src/renderer/upstream-ordered.ts"
   },
   "publishConfig": {
     "access": "public",

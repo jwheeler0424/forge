@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { validateForgeConfig } from "../../src/config/schema";
 import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import { createUpstreamOrderedRenderer } from "../../src/renderer/upstream-ordered";
 import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
@@ -189,6 +190,79 @@ test("ordered nested and sibling Suspense waits for document order", async () =>
   expect(markup).not.toContain("nested pending");
   expect(markup).not.toContain("sibling pending");
 });
+
+test("public upstream ordered renderer emits arbitrary sibling segments in document order", async () => {
+  const reactModule: string = "react";
+  const serverModule: string = "react-dom/server";
+  const staticModule: string = "react-dom/static";
+  const { createElement, Suspense } = await import(reactModule);
+  const { renderToReadableStream } = await import(serverModule);
+  const { prerender, resumeAndPrerender } = await import(staticModule);
+  const earlierGate = Promise.withResolvers<void>();
+  const laterGate = Promise.withResolvers<void>();
+
+  async function Deferred({ gate, label }: { gate: { promise: Promise<void> }; label: string }) {
+    await gate.promise;
+    return createElement("p", null, label);
+  }
+
+  const renderer = await createUpstreamOrderedRenderer(
+    createElement(
+      "main",
+      null,
+      createElement(
+        Suspense,
+        { fallback: "earlier pending" },
+        createElement(Deferred, { gate: earlierGate, label: "earlier complete" }),
+      ),
+      createElement(
+        Suspense,
+        { fallback: "later pending" },
+        createElement(Deferred, { gate: laterGate, label: "later complete" }),
+      ),
+    ),
+    {
+      renderToReadableStream,
+      prerender,
+      resumeAndPrerender,
+      progressiveChunkSize: Infinity,
+      timeoutMs: 15_000,
+      maxResponseBytes: 1024 * 1024,
+    },
+  );
+
+  laterGate.resolve();
+  let readyBeforeEarlier = false;
+  void renderer.ready.then(() => {
+    readyBeforeEarlier = true;
+  });
+  await Bun.sleep(10);
+  expect(readyBeforeEarlier).toBe(false);
+
+  earlierGate.resolve();
+  await renderer.ready;
+  const segments: Uint8Array[] = [];
+  for await (const segment of renderer.segments()) {
+    if (!segment.final) segments.push(segment.bytes);
+  }
+  const markup = new TextDecoder().decode(
+    await new Blob(segments.map((segment) => Uint8Array.from(segment))).arrayBuffer(),
+  );
+
+  expect(markup.indexOf("earlier complete")).toBeGreaterThan(-1);
+  expect(markup.indexOf("later complete")).toBeGreaterThan(markup.indexOf("earlier complete"));
+  expect(markup).not.toContain("earlier pending");
+  expect(markup).not.toContain("later pending");
+  expect(renderer.capabilities).toEqual({
+    orderedSegments: true,
+    documentOrder: true,
+    hydration: true,
+    resources: true,
+    flight: true,
+    abort: true,
+    backpressure: true,
+  });
+}, 20_000);
 
 test("pinned React allReady waits for every pending chunk with infinite chunk size", async () => {
   const reactModule: string = "react";

@@ -48,6 +48,30 @@ export { convertViteConfig } from "./migration/vite.ts";
 export type { ViteMigrationInput } from "./migration/vite.ts";
 export { convertTurboJson } from "./migration/turborepo.ts";
 export { BenchmarkRecorder } from "./benchmarks/recorder.ts";
+export { createUpstreamOrderedRenderer } from "./renderer/upstream-ordered.ts";
+export type {
+  OrderedHtmlSegment,
+  OrderedRendererCapabilities,
+  UpstreamOrderedRenderer,
+  UpstreamOrderedRendererOptions,
+  UpstreamReadableStream,
+} from "./renderer/upstream-ordered.ts";
+export { createUpstreamOrderedRenderer } from "./renderer/upstream-ordered.ts";
+export type {
+  OrderedHtmlSegment,
+  OrderedRendererCapabilities,
+  UpstreamOrderedRenderer,
+  UpstreamOrderedRendererOptions,
+  UpstreamReadableStream,
+} from "./renderer/upstream-ordered.ts";
+export { createUpstreamOrderedRenderer } from "./renderer/upstream-ordered.ts";
+export type {
+  OrderedHtmlSegment,
+  OrderedRendererCapabilities,
+  UpstreamOrderedRenderer,
+  UpstreamOrderedRendererOptions,
+  UpstreamReadableStream,
+} from "./renderer/upstream-ordered.ts";
 export type { TurboMigrationInput } from "./migration/turborepo.ts";
 export { tanstackRouterPlugin } from "./plugins/tanstack-router.ts";
 export { tanstackStartPlugin } from "./plugins/tanstack-start.ts";

@@ -3616,6 +3616,31 @@ fn assert_mapped_selector_preserves_shared_provider(source: &str) {
 }
 
 #[test]
+fn mapped_selector_lowering_preserves_distinct_browser_and_server_values() {
+    let source = r"
+        import { createMiddleware, createServerFn } from '@tanstack/react-start';
+        import { choose } from './selector';
+        const client = createMiddleware({ type: 'function' }).client(({ next }) => next());
+        const group = createMiddleware({ type: 'function' }).middleware(choose ? [client] : []);
+        export const first = createServerFn().middleware([group]).handler(() => 'private-first');
+        export const second = createServerFn().middleware([group]).handler(() => 'private-second');
+    ";
+    let browser = "export const choose = true;";
+    let server = "export const choose = false;";
+    let lowered = forge_start_compiler::lower_many_mapped_middleware_selector(
+        source,
+        browser,
+        server,
+        Syntax::Ts,
+        "src/actions.ts",
+        Framework::React,
+    )
+    .unwrap();
+    assert!(lowered.browser.contains("const choose = true;"));
+    assert!(lowered.ssr.contains("const choose = false;"));
+}
+
+#[test]
 fn mapped_selector_lowering_validates_sources_and_preserves_shared_provider() {
     let source = r"
         import { createMiddleware, createServerFn } from '@tanstack/react-start';

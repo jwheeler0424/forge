@@ -4675,18 +4675,14 @@ export async function buildTanStackStart({
             );
             verifiedSelectorServerFiles.add(serverPath);
           }
-          try {
-            compiled = await lowerRustStartSelector(
-              resolve(root, rustCompiler),
-              file,
-              source,
-              selector.source,
-              selector.serverSource,
-              runtime,
-            );
-          } catch {
-            throw originalError;
-          }
+          compiled = await lowerRustStartSelector(
+            resolve(root, rustCompiler),
+            file,
+            source,
+            selector.source,
+            selector.serverSource,
+            runtime,
+          );
           const serverEntry = middlewareResolver.resolutions.server.get(
             middlewareResolutionKey(path, actionImport.source.value),
           );

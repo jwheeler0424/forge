@@ -41,6 +41,10 @@ export interface TanStackStartFlightConfig {
   nativeForms?: Readonly<Record<string, string>>;
   /** Select upstream early shell streaming, buffered stock rendering, or document-ordered allReady rendering. */
   streaming?: "upstream" | "buffered" | "ordered";
+  resources?: {
+    timeoutMs?: number;
+    maxResponseBytes?: number;
+  };
 }
 
 export interface ForgeConfig {
