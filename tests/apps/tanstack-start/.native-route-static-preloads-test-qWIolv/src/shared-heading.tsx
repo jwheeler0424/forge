@@ -1,0 +1,1 @@
+import "./shared.css"; export const Heading = ({ title }: { title: string }) => <h1 data-marker="forge-shared-heading">{title}</h1>;

@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-vue",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@vitejs/plugin-vue": "*",
+    "vite": "*",
+    "vue": "*"
+  }
+}

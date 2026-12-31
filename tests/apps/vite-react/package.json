@@ -1,0 +1,15 @@
+{
+  "name": "forge-example-vite-react",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build",
+    "check": "forge check"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "*",
+    "react": "*",
+    "react-dom": "*",
+    "vite": "*"
+  }
+}

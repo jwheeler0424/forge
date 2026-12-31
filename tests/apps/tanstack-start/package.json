@@ -1,0 +1,18 @@
+{
+  "name": "forge-example-tanstack-start",
+  "private": true,
+  "scripts": {
+    "dev": "bun --no-install ../../bin/forge.ts dev",
+    "build": "bun --no-install ../../bin/forge.ts build",
+    "start": "bun --no-install ../../bin/forge.ts start",
+    "test": "bun test ./native.test.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-start": "*",
+    "react": "*",
+    "react-dom": "*"
+  },
+  "devDependencies": {
+    "oxc-transform-react": "0.163.0"
+  }
+}

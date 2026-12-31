@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-waku",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "react": "*",
+    "react-dom": "*",
+    "waku": "*"
+  }
+}
