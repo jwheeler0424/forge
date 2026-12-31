@@ -1,0 +1,12 @@
+{
+  "name": "forge-example-nuxt",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "nuxt": "*",
+    "vue": "*"
+  }
+}

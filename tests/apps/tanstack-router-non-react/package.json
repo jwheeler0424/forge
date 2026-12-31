@@ -1,0 +1,14 @@
+{
+  "name": "forge-example-tanstack-router-non-react",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:conformance": "bun --no-install test ./conformance.spec.ts"
+  },
+  "dependencies": {
+    "@tanstack/solid-router": "*",
+    "@tanstack/vue-router": "*",
+    "solid-js": "^1.9.10",
+    "vue": "*"
+  }
+}

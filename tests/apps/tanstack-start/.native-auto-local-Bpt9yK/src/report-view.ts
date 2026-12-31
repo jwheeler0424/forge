@@ -1,0 +1,1 @@
+globalThis.__forgeLocalImportEffect = (globalThis.__forgeLocalImportEffect ?? 0) + 1; export const shared = { label: "import-effect-view-proof" };

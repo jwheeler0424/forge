@@ -1,0 +1,1 @@
+import { createFileRoute } from "@tanstack/vue-router"; export const Route = createFileRoute("/posts/$postId/_layout")({});

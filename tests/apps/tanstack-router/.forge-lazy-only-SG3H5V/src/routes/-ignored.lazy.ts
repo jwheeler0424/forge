@@ -1,0 +1,1 @@
+throw new Error("Ignored lazy route imported");

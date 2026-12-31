@@ -1,0 +1,18 @@
+/* examples/tanstack-start/.native-auto-ssr-cascade-BoUm3Z/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-auto-ssr-cascade-BoUm3Z/src/error.css */
+.route-cascade {
+  color: red;
+}
+
+/* examples/tanstack-start/.native-auto-ssr-cascade-BoUm3Z/src/main.css */
+.route-cascade {
+  color: #00f;
+}

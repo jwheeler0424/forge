@@ -1,2 +1,0 @@
-import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
-       export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeParityChoice = true" }}/></head><body><Outlet/><Scripts/></body></html> });

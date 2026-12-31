@@ -1,0 +1,8 @@
+/* examples/tanstack-start/.native-auto-indirect-runtime-xLLN0B/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}

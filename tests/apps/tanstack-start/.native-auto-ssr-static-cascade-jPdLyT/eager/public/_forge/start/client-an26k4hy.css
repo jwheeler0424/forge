@@ -1,0 +1,18 @@
+/* examples/tanstack-start/.native-auto-ssr-static-cascade-jPdLyT/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-auto-ssr-static-cascade-jPdLyT/src/error.css */
+.static-cascade {
+  color: red;
+}
+
+/* examples/tanstack-start/.native-auto-ssr-static-cascade-jPdLyT/src/main.css */
+.static-cascade {
+  color: #00f;
+}

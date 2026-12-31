@@ -1,0 +1,1 @@
+import { createServerFn } from "@tanstack/react-start"; import { guard } from "middleware-containment-fixture"; export const action = createServerFn().middleware([guard]).handler(() => "ok");

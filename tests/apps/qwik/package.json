@@ -1,0 +1,12 @@
+{
+  "name": "forge-example-qwik",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@builder.io/qwik": "*",
+    "vite": "*"
+  }
+}

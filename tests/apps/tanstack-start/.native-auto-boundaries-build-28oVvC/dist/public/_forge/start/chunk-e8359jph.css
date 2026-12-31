@@ -1,0 +1,8 @@
+/* examples/tanstack-start/.native-auto-boundaries-build-28oVvC/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}

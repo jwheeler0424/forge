@@ -1,1 +1,0 @@
-import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; globalThis.__forgeSharedDevChoice = true; export const getRouter = () => createRouter({ routeTree });

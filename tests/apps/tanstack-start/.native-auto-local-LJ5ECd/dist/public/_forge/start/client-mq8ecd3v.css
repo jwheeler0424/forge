@@ -1,0 +1,13 @@
+/* examples/tanstack-start/.native-auto-local-LJ5ECd/src/routes/home.css */
+:root {
+  --forge-start-color: #204c68;
+}
+
+h1 {
+  color: var(--forge-start-color);
+}
+
+/* examples/tanstack-start/.native-auto-local-LJ5ECd/src/report-view.css */
+.local-report {
+  color: #115395;
+}

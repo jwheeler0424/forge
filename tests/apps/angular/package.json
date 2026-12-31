@@ -1,0 +1,12 @@
+{
+  "name": "forge-example-angular",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@angular/cli": "*",
+    "@angular/core": "*"
+  }
+}

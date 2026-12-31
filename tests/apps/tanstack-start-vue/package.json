@@ -1,0 +1,15 @@
+{
+  "name": "forge-example-tanstack-start-vue",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun --no-install ../../bin/forge.ts build",
+    "start": "bun --no-install ../../bin/forge.ts start",
+    "test": "bun test ./runtime.test.ts"
+  },
+  "dependencies": {
+    "@tanstack/vue-router": "1.170.43",
+    "@tanstack/vue-start": "1.170.1",
+    "vue": "3.5.48"
+  }
+}

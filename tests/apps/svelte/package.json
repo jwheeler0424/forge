@@ -1,0 +1,13 @@
+{
+  "name": "forge-example-svelte",
+  "private": true,
+  "scripts": {
+    "dev": "forge dev",
+    "build": "forge build"
+  },
+  "dependencies": {
+    "@sveltejs/vite-plugin-svelte": "*",
+    "svelte": "*",
+    "vite": "*"
+  }
+}

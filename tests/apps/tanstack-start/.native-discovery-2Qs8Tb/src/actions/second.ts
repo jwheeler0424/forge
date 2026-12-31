@@ -1,0 +1,1 @@
+export { first as selected } from "./first";

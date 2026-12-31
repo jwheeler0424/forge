@@ -1,1 +1,0 @@
-import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({type:"function"}).middleware([createMiddleware({type:"function"}).client(({next})=>next({sendContext:{trace:"browser:"}}))]).client(({next})=>next());

@@ -1,0 +1,1 @@
+export const loader = ({ params }: { params: { postId: string } }) => params.postId.toUpperCase();

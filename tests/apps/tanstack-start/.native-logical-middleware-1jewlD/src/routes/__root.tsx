@@ -1,0 +1,4 @@
+
+      import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
+      export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "\n    globalThis.__forgeLogicalReads = [];\n    for (const [name, value] of [[\"__forgeLogicalFalse\",false],[\"__forgeLogicalNull\",null],[\"__forgeLogicalTrue\",true],[\"__forgeLogicalSkipped\",true],[\"__forgeLogicalSlot\",false]]) {\n      Object.defineProperty(globalThis, name, { configurable: true, get() { globalThis.__forgeLogicalReads.push(name); return value; } });\n    }\n  " }}/></head><body><Outlet/><Scripts/></body></html> });
+    
