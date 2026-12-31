@@ -1,1 +1,0 @@
-export const privateValue = () => "server-only"; globalThis.__forgeVuePrivate = "vue-private-source-marker";

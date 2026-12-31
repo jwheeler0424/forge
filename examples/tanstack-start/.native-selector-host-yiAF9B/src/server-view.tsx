@@ -1,1 +1,0 @@
-/** @jsxImportSource . */ export const choose = <div />;

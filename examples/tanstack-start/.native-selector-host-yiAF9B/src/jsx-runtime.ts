@@ -1,1 +1,0 @@
-export { first } from "./actions"; export const jsx = () => first;

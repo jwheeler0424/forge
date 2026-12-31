@@ -1,1 +1,0 @@
-import { Route } from "./routes/reports"; import { Report } from "./report-view"; export const sameComponent = () => Route.options.component === Report;

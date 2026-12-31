@@ -1,1 +1,0 @@
-import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => [await first(), await second()], component: () => <p>{Route.useLoaderData().join("|")}</p> });

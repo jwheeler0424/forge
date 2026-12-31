@@ -1,1 +1,0 @@
-import "./error.css"; export function Boundary() { return <h1 className="static-cascade">error</h1>; }

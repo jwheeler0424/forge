@@ -1,1 +1,0 @@
-globalThis.__forgeApiEmptyMarker = "forge-api-empty-side-effect";

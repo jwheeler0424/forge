@@ -1,1 +1,0 @@
-import "./main.css"; export function View() { return <h1 className="static-cascade">main</h1>; }

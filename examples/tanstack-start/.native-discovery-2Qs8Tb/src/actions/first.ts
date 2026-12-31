@@ -1,1 +1,0 @@
-export { greet as first } from "./greet.functions";

@@ -1,1 +1,0 @@
-import { h } from "vue"; import { createLazyFileRoute } from "@tanstack/vue-router"; Reflect.set(globalThis, "lazyLoaded", true); export const Route = createLazyFileRoute("/lazy")({ component: () => h("div") });

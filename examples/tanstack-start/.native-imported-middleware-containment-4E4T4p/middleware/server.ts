@@ -1,1 +1,0 @@
-import { createMiddleware } from "@tanstack/react-start"; import { helper } from "./escape/outside"; export const guard = createMiddleware({ type: "function" }).server(({ next }) => next({ context: { value: helper() } }));

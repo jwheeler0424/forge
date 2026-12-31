@@ -1,1 +1,0 @@
-export const choose = "MUTATED_BROWSER";

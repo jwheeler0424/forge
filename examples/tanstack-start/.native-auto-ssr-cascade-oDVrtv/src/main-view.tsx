@@ -1,1 +1,0 @@
-export function View() { void import("./main.css"); return <h1 className="route-cascade">main</h1>; }

@@ -1,4 +1,0 @@
-
-      @import "./base.module.css";
-      .probe { composes: base from "./base.module.css"; color: rgb(12, 34, 56); }
-    
