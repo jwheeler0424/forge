@@ -19,7 +19,7 @@ test("TanStack adapters consume real Flight in Node SSR and Chrome", async () =>
     expect(html).toMatch(/<button\b[^>]*\btype="button"[^>]*>Count: 7<\/button>/);
     expect(html).toContain("Default client export");
 
-    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
     try {
       const page = await browser.newPage();
       page.setDefaultTimeout(5_000);

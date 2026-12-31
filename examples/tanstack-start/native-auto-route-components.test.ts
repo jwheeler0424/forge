@@ -114,7 +114,7 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
 
       requests.length = 0;
       await using chrome = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>
@@ -249,7 +249,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
       expect(report).toContain(`rel="modulepreload" href="${viewAsset.url}"`);
       expect(report).toContain(`rel="stylesheet" href="${styleAsset.url}"`);
       requests.length = 0;
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>
         chrome.evaluate(`new Promise((resolve, reject) => {
@@ -268,7 +268,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
       expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
       expect(requests).toContain(viewAsset.url);
       expect(requests).toContain(styleAsset.url);
-      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using ssrChrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await ssrChrome.navigate(`${origin}/reports`);
       expect(
         await ssrChrome.evaluate(`new Promise((resolve, reject) => {
@@ -374,7 +374,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
       expect(report).toContain(`rel="modulepreload" href="${viewAsset.url}"`);
       expect(report).toContain(`rel="stylesheet" href="${styleAsset.url}"`);
       requests.length = 0;
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>
         chrome.evaluate(`new Promise((resolve, reject) => {
@@ -403,7 +403,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
       expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
       expect(requests).toContain(viewAsset.url);
       expect(requests).toContain(styleAsset.url);
-      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using ssrChrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await ssrChrome.navigate(`${origin}/reports`);
       expect(
         await ssrChrome.evaluate(`new Promise((resolve, reject) => {
@@ -693,7 +693,7 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
       }
       requests.length = 0;
       await using chrome = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>
@@ -747,7 +747,7 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
       );
       expect(await chrome.evaluate("performance.timeOrigin")).toBe(timeOrigin);
 
-      await using ssrChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using ssrChrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await ssrChrome.navigate(`${origin}/reports`);
       await ssrChrome.evaluate(`new Promise((resolve, reject) => {
         const deadline = performance.now() + 5000;
@@ -772,7 +772,7 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
       ).toBe(currentColor);
 
       failedSsrStyle = styleAsset.url;
-      await using retryChrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using retryChrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await retryChrome.navigate(`http://127.0.0.1:${server.port}/reports`);
       await retryChrome.evaluate(`new Promise((resolve, reject) => {
         const deadline = performance.now() + 5000;
@@ -856,7 +856,7 @@ export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["compon
         expect(html).toContain('class="route-cascade">main');
         if (inactiveStyle)
           expect(html).not.toContain(`rel="stylesheet" href="/_forge/start/${inactiveStyle}"`);
-        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await chrome.navigate(`${origin}/reports`);
         expect(
           await chrome.evaluate("getComputedStyle(document.querySelector('.route-cascade')).color"),
@@ -927,17 +927,17 @@ export const Route = createFileRoute("/reports/child")({ component: Child });`,
     });
     try {
       const origin = `http://localhost:${server.port}`;
-      await using eager = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using eager = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await eager.navigate(`http://localhost:${eagerServer.port}/reports/child`);
       const eagerColor = await eager.evaluate(
         "getComputedStyle(document.querySelector('.nested-cascade')).color",
       );
-      await using ssr = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using ssr = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await ssr.navigate(`${origin}/reports/child?ssr-only`);
       const ssrColor = await ssr.evaluate(
         "getComputedStyle(document.querySelector('.nested-cascade')).color",
       );
-      await using hydrated = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using hydrated = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await hydrated.navigate(`${origin}/reports/child`);
       await hydrated.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.childReady === 'true') return resolve(true); if (performance.now() > deadline) return reject(new Error('Nested route did not hydrate')); requestAnimationFrame(check); } check(); })`,
@@ -993,7 +993,7 @@ export const Route = createFileRoute("/reports")({ codeSplitGroupings: [["compon
         expect(await (await fetch(`${origin}/reports`)).text()).toContain(
           'class="static-cascade">main',
         );
-        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await chrome.navigate(`${origin}/reports`);
         colors.push(
           await chrome.evaluate(
@@ -1585,7 +1585,7 @@ createRoot(document.getElementById("root")).render(createElement(RouterProvider,
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       await chrome.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector('#current')) return resolve(true); if (performance.now() > deadline) return reject(new Error('Router did not render')); requestAnimationFrame(check); } check(); })`,
@@ -1700,7 +1700,7 @@ test.each([
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       const result = await chrome.evaluate(
         `(async () => { const { forgeLoadStylesheet } = await import('/styles.js'); try { await forgeLoadStylesheet('/route.css'); return [document.querySelector('link').nonce, getComputedStyle(document.querySelector('.cascade-proof')).color]; } catch (error) { return error.message; } })()`,
@@ -1758,7 +1758,7 @@ test.each(["ssr", "dynamic"])(
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       if (mode === "ssr") {
         await chrome.evaluate("window.__forgeSsrStylesheetFailure");
@@ -1837,7 +1837,7 @@ test("Flight browser reference retries a failed stylesheet dependency", async ()
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     const failure = await chrome.evaluate(
       `(async () => { await import('/decoder.js'); try { await parcelRequire.load('forge:route'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
@@ -1903,7 +1903,7 @@ test("Chrome loads Flight stylesheet dependencies under nonce-only CSP", async (
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     expect(
       await chrome.evaluate(
@@ -1957,7 +1957,7 @@ test("prefetching a shared stylesheet does not change the active cascade", async
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     await chrome.evaluate(`(async () => {
       const { forgeLoadStylesheet } = await import('/styles.js');
@@ -2035,7 +2035,7 @@ test("loads a replacement stylesheet alongside a stale failed link", async () =>
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     await chrome.evaluate(`new Promise(resolve => {
       if (document.readyState === 'complete') resolve();
@@ -2102,7 +2102,7 @@ test.each([
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       const result = await chrome.evaluate(
         `(async () => { const styles = await import('/styles.js'); try { await styles.load('/route.css'); globalThis.matches = [{ routeId: '/route' }]; styles.MatchedStyles({}); return 'loaded'; } catch (error) { return error.message; } })()`,
@@ -2170,7 +2170,7 @@ test("preserves print media while prefetching and activating an SSR route styles
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     await chrome.evaluate(
       `(async () => { const styles = await import('/styles.js'); await styles.forgePrefetchStylesheet('/route.css'); })()`,
@@ -2230,7 +2230,7 @@ test.each(["script", "ambiguous styles", "uncredentialed SSR"])(
       },
     });
     try {
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(`http://localhost:${server.port}`);
       const result = await chrome.evaluate(
         `(async () => { const styles = await import('/styles.js'); try { await styles.forgeLoadStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
@@ -2283,7 +2283,7 @@ test("preserves nonce-only CSP on a newly loaded route stylesheet", async () => 
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     await chrome.evaluate(
       `(async () => { const styles = await import('/styles.js'); await styles.forgeLoadStylesheet('/route.css'); })()`,
@@ -2336,7 +2336,7 @@ test("preserves SSR stylesheet security attributes and cascade position", async 
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     expect(
       await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
@@ -2392,7 +2392,7 @@ test("rejects an SSR replacement that fails integrity without changing the origi
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     await chrome.evaluate("globalThis.originalStylesheet = document.querySelector('link')");
     const result = await chrome.evaluate(
@@ -2448,7 +2448,7 @@ test("preserves the SSR stylesheet nonce when replacing it under CSP", async () 
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     expect(
       await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
@@ -2515,7 +2515,7 @@ test("failed SSR replacement does not leak inactive CSS and can recover", async 
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     expect(
       await chrome.evaluate("getComputedStyle(document.querySelector('.cascade-proof')).color"),
@@ -2591,7 +2591,7 @@ test("failed route stylesheet prefetch can be retried without changing the curre
     },
   });
   try {
-    await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await chrome.navigate(`http://localhost:${server.port}`);
     const failure = await chrome.evaluate(
       `(async () => { const styles = await import('/styles.js'); try { await styles.forgePrefetchStylesheet('/route.css'); return 'unexpected success'; } catch (error) { return error.message; } })()`,
@@ -2840,7 +2840,7 @@ export const Route = createFileRoute("/reports")({
         }
         requests.length = 0;
         await using chrome = new Bun.WebView({
-          backend: { type: "chrome", url: false },
+          backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
         });
         await chrome.navigate(origin);
         const waitFor = (condition: string) =>
@@ -2890,7 +2890,7 @@ export const Route = createFileRoute("/reports")({
           ).toBe(1);
 
           await using reverseChrome = new Bun.WebView({
-            backend: { type: "chrome", url: false },
+            backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
           });
           await reverseChrome.navigate(origin);
           const waitForReverse = (condition: string) =>
@@ -3049,7 +3049,7 @@ createRoot(document.getElementById("root")).render(createElement(RouterProvider,
     });
     try {
       await using chrome = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await chrome.navigate(`http://localhost:${server.port}`);
       await chrome.evaluate(
@@ -3148,7 +3148,7 @@ createRoot(document.getElementById("root")).render(createElement(Route.options.c
     });
     try {
       await using chrome = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await chrome.navigate(`http://localhost:${server.port}`);
       const state = await chrome.evaluate(`new Promise((resolve, reject) => {
@@ -3541,7 +3541,7 @@ export const Route = createFileRoute("/reports")({ component: View });`,
       try {
         const url = `http://localhost:${server.port}/reports`;
         const html = await (await fetch(url)).text();
-        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await chrome.navigate(url);
         const identity = await chrome.evaluate(`new Promise((resolve, reject) => {
           const deadline = performance.now() + 5000;
@@ -3594,7 +3594,7 @@ export const Route = createFileRoute("/reports")({ component: View });`,
       const url = `http://localhost:${server.port}/reports`;
       const html = await (await fetch(url)).text();
       expect(html).toContain('<h1 id="helper-identity">true</h1>');
-      await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await chrome.navigate(url);
       const identity = await chrome.evaluate(`new Promise((resolve, reject) => {
         const deadline = performance.now() + 5000;
@@ -3670,7 +3670,7 @@ export const Route = createFileRoute("/reports")({ component: View });`,
         const origin = `http://localhost:${server.port}`;
         const html = await (await fetch(`${origin}/reports`)).text();
         expect(html).toContain(`<h1 id="runtime-proof">${expected}</h1>`);
-        await using chrome = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using chrome = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await chrome.navigate(origin);
         const waitFor = (condition: string) =>
           chrome.evaluate(`new Promise((resolve, reject) => {
@@ -3932,7 +3932,7 @@ export const Route = createFileRoute("/cases/$case")({
       expect(missing).toContain("boundary-missing:");
       requests.length = 0;
       await using chrome = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await chrome.navigate(origin);
       const waitFor = (condition: string) =>

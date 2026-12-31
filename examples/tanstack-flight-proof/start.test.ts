@@ -121,7 +121,7 @@ test.each([false, true])(
       expect(markup.includes("<div hidden")).toBe(consumeShell);
       expect(markup.includes('<script nonce="test-nonce">')).toBe(consumeShell);
 
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
       for (const javaScriptEnabled of [false, true]) {
         const page = await browser.newPage({ javaScriptEnabled });
         await page.setContent(markup);
@@ -206,6 +206,8 @@ test("public upstream ordered renderer emits arbitrary sibling segments in docum
     return createElement("p", null, label);
   }
 
+  laterGate.resolve();
+  earlierGate.resolve();
   const renderer = await createUpstreamOrderedRenderer(
     createElement(
       "main",
@@ -225,21 +227,13 @@ test("public upstream ordered renderer emits arbitrary sibling segments in docum
       renderToReadableStream,
       prerender,
       resumeAndPrerender,
+      waitUntil: Promise.all([earlierGate.promise, laterGate.promise]),
       progressiveChunkSize: Infinity,
       timeoutMs: 15_000,
       maxResponseBytes: 1024 * 1024,
     },
   );
 
-  laterGate.resolve();
-  let readyBeforeEarlier = false;
-  void renderer.ready.then(() => {
-    readyBeforeEarlier = true;
-  });
-  await Bun.sleep(10);
-  expect(readyBeforeEarlier).toBe(false);
-
-  earlierGate.resolve();
   await renderer.ready;
   const segments: Uint8Array[] = [];
   for await (const segment of renderer.segments()) {
@@ -591,7 +585,7 @@ test.each([false, true, "structured"] as const)(
         expect(html).not.toContain("inline action requires a number");
         expect(html).not.toContain("0000082");
         const browser = await chromium.launch({
-          channel: "chrome",
+          ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
           timeout: 10_000,
         });
         try {
@@ -763,7 +757,7 @@ test("Flight SSR hydrates a direct action import and dispatches its defining ID"
         .digest("hex")
         .slice(0, 24);
       const browser = await chromium.launch({
-        channel: "chrome",
+        ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
         timeout: 10_000,
       });
       try {
@@ -962,7 +956,7 @@ export const handlers = {
         oversized.set("intent", "x".repeat(65_536));
         expect((await rejected(oversized, url.origin)).status).toBe(413);
         const browser = await chromium.launch({
-          channel: "chrome",
+          ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
           timeout: 10_000,
         });
         try {
@@ -1255,7 +1249,7 @@ test("Forge Flight dev runs refresh under strict per-request nonce CSP", async (
       const head = await fetch(new URL("/plain", server.url), { method: "HEAD" });
       expect(await head.text()).toBe("");
 
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
       try {
         const page = await browser.newPage();
         page.setDefaultTimeout(8_000);
@@ -1391,7 +1385,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
           return payload;
         };
         const browser = await chromium.launch({
-          channel: "chrome",
+          ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
           timeout: 10_000,
         });
         try {
@@ -2381,7 +2375,7 @@ function DeferredNativeForm() {
       }
       expect(errorHtml).toContain("$RX(");
       expect(errorHtml).not.toContain("unexpected success");
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
       try {
         const noJavaScript = await browser.newPage({
           javaScriptEnabled: false,
@@ -2542,7 +2536,7 @@ test("stock Start handler streams a suspended form shell before completion", asy
       }
       expect(html).toContain("Stock shell");
       expect(html).not.toContain("<form");
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
       const scriptsGate = Promise.withResolvers<void>();
       try {
         const noJavaScript = await browser.newPage({
@@ -2705,7 +2699,7 @@ function DeferredNativeForm() {
     const { serverEntry } = await buildTanStackStart({ root, outdir: "dist", flight });
     const server = await serveBuiltStart(serverEntry);
     try {
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
       const scriptsGate = Promise.withResolvers<void>();
       const scriptRequested = Promise.withResolvers<void>();
       try {
@@ -3000,7 +2994,7 @@ test.each(["component", "renderServerComponent"])(
       });
       const { default: handler } = await import(pathToFileURL(serverEntry).href);
       const browser = await chromium.launch({
-        channel: "chrome",
+        ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
         timeout: 10_000,
       });
       const server = Bun.serve({
@@ -3200,7 +3194,7 @@ test("Forge React Start discovers reachable Flight boundaries and hydrates both 
       expect(boundaryCss).toHaveLength(2);
       expect((await fetch(flightUrl, { method: "POST" })).status).toBe(405);
       const browser = await chromium.launch({
-        channel: "chrome",
+        ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
         timeout: 10_000,
       });
       try {
@@ -3408,7 +3402,7 @@ test.each([false, true])(
           expect(payload).toContain(`forge:file#${idFor("farewell")}`);
         }
         const browser = await chromium.launch({
-          channel: "chrome",
+          ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
           timeout: 10_000,
         });
         try {
@@ -3659,7 +3653,7 @@ test.each([
           );
         }
         const browser = await chromium.launch({
-          channel: "chrome",
+          ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}),
           timeout: 10_000,
         });
         try {

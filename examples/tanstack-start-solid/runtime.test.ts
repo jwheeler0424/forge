@@ -86,7 +86,7 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
     }
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate("about:blank");
       await browser.cdp("Runtime.enable");
       const exceptions: unknown[] = [];
@@ -260,7 +260,7 @@ test("Forge supplies Solid defaults and compiles TSX", async () => {
     expect((await handler.fetch(new Request(`http://localhost${clientUrl}`))).status).toBe(200);
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(listening.url.href);
       await browser.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);
@@ -417,7 +417,7 @@ test.each(["explicit", "automatic"] as const)(
       const api = await fetch(server.url, { method: "POST", body: "body" });
       expect(api.status).toBe(201);
       expect(await api.text()).toBe("solid-handler-private:body");
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(server.url.href);
       const waitFor = async (expression: string, expected: string) => {
         const deadline = AbortSignal.timeout(5_000);

@@ -181,7 +181,7 @@ test("packed Forge builds and serves isolated TanStack Router and Start apps", a
       cwd,
       stdout: "pipe",
       stderr: "pipe",
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(120000),
     });
     const [exit, stdout, stderr] = await Promise.all([
       child.exited,

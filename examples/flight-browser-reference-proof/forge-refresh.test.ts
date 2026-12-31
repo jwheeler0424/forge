@@ -119,7 +119,7 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     hmr = new WebSocket(new URL("/_hmr", url.replace(/^http:/, "ws:")));
     hmr.addEventListener("message", (event) => events.push(JSON.parse(event.data)));
     await expect.poll(() => hmr?.readyState).toBe(WebSocket.OPEN);
-    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await view.navigate(url);
     const text = () => view.evaluate('document.querySelector("#counter")?.textContent');
     const request = () => view.evaluate('document.querySelector("#counter")?.dataset.request');

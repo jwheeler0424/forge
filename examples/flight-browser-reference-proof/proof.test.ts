@@ -27,7 +27,7 @@ test("encodes production Flight and renders its client reference in Node SSR", a
 test("Chrome hydrates both Flight references, handles a click, and rejects an unknown token", async () => {
   const proof = await startProof();
   try {
-    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
     try {
       const page = await browser.newPage();
       page.setDefaultTimeout(10_000);

@@ -17,7 +17,6 @@ const chrome = [
 
 async function checkCssModules(browserPath?: string) {
   const root = await mkdtemp(join(import.meta.dir, ".native-css-modules-test-"));
-  let browser: ReturnType<typeof Bun.spawn> | undefined;
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
     await cp(join(import.meta.dir, "src"), join(root, "src"), { recursive: true });
@@ -87,26 +86,21 @@ async function checkCssModules(browserPath?: string) {
         return handler.fetch(request);
       },
     });
-    browser = Bun.spawn(
-      [
-        browserPath,
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        `--user-data-dir=${join(root, "profile")}`,
-        server.url.href,
-      ],
-      {
-        stdout: "ignore",
-        stderr: "ignore",
-      },
-    );
+    await using view = new Bun.WebView({
+      backend:
+        globalThis.process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              url: false,
+            }
+          : { type: "chrome", url: false },
+    });
+    await view.navigate(server.url.href);
     expect(
       await Promise.race([
         observation.promise,
-        browser.exited.then((code) => {
-          throw new Error(`Chrome exited before hydration: ${code}`);
-        }),
         Bun.sleep(8_000).then(() => {
           throw new Error("Chrome did not hydrate the CSS module fixture");
         }),
@@ -119,8 +113,6 @@ async function checkCssModules(browserPath?: string) {
       stylesheets: 1,
     });
   } finally {
-    browser?.kill();
-    await browser?.exited;
     await server?.stop(true);
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

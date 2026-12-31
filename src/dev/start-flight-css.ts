@@ -160,10 +160,12 @@ export async function startFlightStylesheetUpdate(
   )
     return;
   return stylesheetUpdate(
-    css.map(([name]) => ({
-      from: before.prefix + name,
-      to: after.prefix + name,
-    })),
+    [...css]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name]) => ({
+        from: before.prefix + name,
+        to: after.prefix + name,
+      })),
   );
 }
 

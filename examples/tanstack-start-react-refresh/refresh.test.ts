@@ -75,7 +75,7 @@ test("ordinary Start refreshes a loaded React leaf in place and reloads for a ho
     } finally {
       reader.releaseLock();
     }
-    await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    await using view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     const hmr = new WebSocket(new URL("/_hmr", url.replace(/^http:/, "ws:")));
     const events: unknown[] = [];
     hmr.addEventListener("message", (event) => events.push(JSON.parse(event.data)));

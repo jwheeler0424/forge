@@ -1021,7 +1021,7 @@ test.each([
         },
       });
       try {
-        await using browser = new Bun.WebView({ backend: "chrome" });
+        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
         await browser.navigate(server.url.href);
         for (let attempt = 0; attempt < 30; attempt++) {
           if (await browser.evaluate("Array.isArray(globalThis.middlewareOrder)")) break;
@@ -1193,7 +1193,7 @@ test("dev watches only the current imported middleware graph and recovers after 
       ]);
       expect(JSON.parse((received as MessageEvent).data).type).toBe(type);
     };
-    browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await browser.navigate(url);
     const view = browser;
     const waitFor = (expression: string) =>
@@ -1597,7 +1597,7 @@ test.each(["solid", "vue"] as const)(
       const html = await (await fetch(server.url)).text();
       expect(html).toContain("ssr-condition:private-provider:private-action");
       expect(html).toContain('id="identity">true</p>');
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(server.url.href);
       for (let attempt = 0; attempt < 100; attempt++) {
         if ((await browser.evaluate('document.querySelector("#rpc")?.dataset.ready')) === "true")

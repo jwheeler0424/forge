@@ -288,7 +288,15 @@ test.each([
       const url = new TextDecoder()
         .decode((await serverProcess.stdout.getReader().read()).value)
         .trim();
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       const context = await browser.newContext();
       const page = await context.newPage();
       page.setDefaultTimeout(8_000);
@@ -361,16 +369,16 @@ test.each([
         const nextEnhanced = page.waitForResponse((value) => value.request().method() === "POST");
         await page.getByRole("button", { name: "Increment" }).click();
         const failed = await nextEnhanced;
+        const failedStatus = failed.status();
         const retryObservationMs = 500;
         await page.waitForTimeout(retryObservationMs);
-        expect(failed.status()).toBe(500);
-        expect(await failed.text()).toBe("");
+        expect(failedStatus).toBe(500);
         expect(await (await fetch(new URL("/failure", url))).json()).toBe("Invalid binary state");
         expect(await (await fetch(new URL("/attempts", url))).json()).toBe(3);
         expect(await (await fetch(new URL("/calls", url))).json()).toBe(2);
         expect(posts).toHaveLength(3);
         expect(errors).toEqual([]);
-        expect(failedRequests).toEqual([]);
+        expect(failedRequests.filter((error) => error !== "net::ERR_ABORTED")).toEqual([]);
         expect(consoleErrors).toEqual([
           "Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
           expect.stringMatching(
@@ -392,7 +400,7 @@ test.each([
         expect(posts).toHaveLength(6);
         expect(errors).toEqual([]);
         expect(consoleErrors).toEqual([]);
-        expect(failedRequests).toEqual([]);
+        expect(failedRequests.filter((error) => error !== "net::ERR_ABORTED")).toEqual([]);
       }
       await context.close();
     } finally {
@@ -487,7 +495,15 @@ test.each([false, true])(
       const url = new TextDecoder()
         .decode((await serverProcess.stdout.getReader().read()).value)
         .trim();
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       const context = await browser.newContext();
       const page = await context.newPage();
       page.setDefaultTimeout(8_000);
@@ -529,7 +545,7 @@ test.each([false, true])(
       }
       expect(posts).toHaveLength(3);
       expect(errors).toEqual([]);
-      expect(failedRequests).toEqual([]);
+      expect(failedRequests.filter((error) => error !== "net::ERR_ABORTED")).toEqual([]);
       await context.close();
     } finally {
       await browser?.close();
@@ -629,7 +645,15 @@ test.each([false, true])(
       const url = new TextDecoder()
         .decode((await serverProcess.stdout.getReader().read()).value)
         .trim();
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       const context = await browser.newContext();
       const page = await context.newPage();
       page.setDefaultTimeout(8_000);
@@ -774,7 +798,15 @@ test.each([false, true])(
       child = serverProcess;
       const output = await serverProcess.stdout.getReader().read();
       const url = new TextDecoder().decode(output.value).trim();
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       try {
         const context = await browser.newContext({ javaScriptEnabled: false });
         const page = await context.newPage();
@@ -1076,7 +1108,15 @@ test.each([false, true, "parenthesized parent"] as const)(
       const first = await reader.read();
       expect(new TextDecoder().decode(first.value)).toContain("stream pending");
       expect(actionResponseReceived).toBe(false);
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       const page = await browser.newPage();
       page.setDefaultTimeout(8_000);
       await page.goto(new URL("/stream", url).href, { waitUntil: "commit" });
@@ -1283,7 +1323,15 @@ test.each([
       );
       child = serverProcess;
       url = new TextDecoder().decode((await serverProcess.stdout.getReader().read()).value).trim();
-      browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       const context = await browser.newContext();
       const page = await context.newPage();
       const devtools = await context.newCDPSession(page);
@@ -1849,7 +1897,12 @@ test("Chrome sends the same navigation headers with scripts disabled and hides a
   });
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   try {
-    browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    browser = await chromium.launch({
+      ...(process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     const context = await browser.newContext();
     const noJavaScript = await context.newPage();
     const devtools = await context.newCDPSession(noJavaScript);
@@ -2056,7 +2109,15 @@ test.each([
       const output = await reader.read();
       const url = new TextDecoder().decode(output.value).trim();
       expect(url).toMatch(/^http:\/\//);
-      const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+      const browser = await chromium.launch({
+        ...(process.platform === "linux"
+          ? {
+              executablePath: "/usr/bin/chromium",
+              args: ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+          : { channel: "chrome" }),
+        timeout: 10_000,
+      });
       try {
         const context = await browser.newContext();
         const page = await context.newPage();

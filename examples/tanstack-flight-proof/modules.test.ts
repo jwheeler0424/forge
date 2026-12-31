@@ -241,7 +241,12 @@ test("round-trips a rich captured server reference in Chrome", async () => {
     },
   });
   try {
-    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const browser = await chromium.launch({
+      ...(globalThis.process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     try {
       const page = await browser.newPage();
       const errors: string[] = [];
@@ -998,7 +1003,12 @@ test.each([
       renderer.exited,
     ]);
     expect({ renderExit, renderError }).toEqual({ renderExit: 0, renderError: "" });
-    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const browser = await chromium.launch({
+      ...(globalThis.process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     let fields: string;
     try {
       const page = await browser.newPage();

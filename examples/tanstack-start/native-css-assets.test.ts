@@ -166,7 +166,7 @@ test.skipIf(!chrome || !realFont)(
         },
       });
       try {
-        await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await browser.navigate(server.url.href);
         expect(
           await browser.evaluate(`document.fonts.ready.then(() =>

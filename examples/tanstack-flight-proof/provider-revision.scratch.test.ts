@@ -4,7 +4,7 @@ import { startRevisionProof } from "./provider-revision.scratch";
 
 test("Chrome applies only an exact pinned provider revision", async () => {
   await using proof = await startRevisionProof();
-  const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+  const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(8_000);

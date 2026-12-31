@@ -315,7 +315,7 @@ test("Chrome distinguishes Flight leaf Refresh, same-route payload replacement, 
       },
     });
 
-    const browser = await chromium.launch({ channel: "chrome", timeout: 10_000 });
+    const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
     try {
       const control = await browser.newPage();
       try {

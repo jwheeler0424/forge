@@ -143,7 +143,7 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
     expect(css).toContain(`[${scope}]`);
 
     using listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
-    await using browser = new Bun.WebView({ backend: "chrome" });
+    await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
     await browser.navigate(listening.url.href);
     const counter = 'document.querySelector("#sfc-counter")';
     const deadline = AbortSignal.timeout(5_000);
@@ -336,7 +336,7 @@ test.each(["explicit", "automatic"] as const)(
       const api = await fetch(new URL("/api/item", server.url));
       expect(api.status).toBe(200);
       expect(await api.text()).toBe("vue-handler-private:item");
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(server.url.href);
       const waitFor = async (expression: string, expected: string) => {
         const deadline = AbortSignal.timeout(5_000);
@@ -384,7 +384,7 @@ test("Forge detects, builds and renders the Vue Start fixture", async () => {
     ).toContain("font-family");
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(listening.url.href);
       expect(await browser.evaluate('document.querySelector("#counter") !== null')).toBe(true);
       const deadline = AbortSignal.timeout(5_000);
@@ -576,7 +576,7 @@ test("Forge links Vue file routes without a React router dependency", async () =
     );
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(listening.url.href);
       const navigationStart = await browser.evaluate("performance.timeOrigin");
       await browser.click("#counter");

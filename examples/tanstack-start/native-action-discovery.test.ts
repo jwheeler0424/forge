@@ -182,7 +182,7 @@ test("multiple actions in one module run in production SSR and browser RPC", asy
       expect(browserBytes.includes(Buffer.from("forge-multiple-first-private"))).toBe(false);
       expect(browserBytes.includes(Buffer.from("forge-multiple-second-private"))).toBe(false);
 
-      view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await view.navigate(server.url.href);
       await view.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);
@@ -293,7 +293,7 @@ test("named reexports retain the defining action ID across runtime targets", asy
     });
     let view: Bun.WebView | undefined;
     try {
-      view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await view.navigate(`http://localhost:${serverRuntime.port}`);
       await view.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);

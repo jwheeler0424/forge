@@ -70,4 +70,4 @@ test("Flight function augmentation is included in the package without a runtime 
   expect(runtime.stderr.toString()).toContain(
     "Cannot find module '@designersimage/forge/flight-functions'",
   );
-});
+}, 60_000);

@@ -231,7 +231,7 @@ test.each([
       expect(serverSource).not.toContain("first-client-private");
       expect(serverSource).not.toContain("second-client-private");
       expect(serverSource).not.toContain("browser-branch");
-      await using browser = new Bun.WebView({ backend: "chrome" });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
       await browser.navigate(server.url.href);
       const waitFor = async (expression: string, expected: string) => {
         const deadline = AbortSignal.timeout(5_000);

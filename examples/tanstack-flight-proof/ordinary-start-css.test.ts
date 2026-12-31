@@ -95,7 +95,7 @@ test.each([false, true])(
         } finally {
           reader.releaseLock();
         }
-        await using view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         const socket = new URL("/_hmr", url);
         socket.protocol = "ws:";
         const hmr = new WebSocket(socket);

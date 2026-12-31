@@ -322,7 +322,7 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
           /private-(middleware|client-server|first|second)/,
         );
       }
-      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -545,7 +545,7 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
 
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -1010,7 +1010,7 @@ test.each([
             await Bun.file(join(root, "dist/public", asset)).text(),
             /private-(selector-secret|middleware|first|second)/,
           );
-        await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2026,7 +2026,7 @@ test("preserves shared middleware observations in SSR and browser RPC", async ()
     expect(await response.text()).toContain("function:function:private-observation");
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2154,7 +2154,7 @@ test("matches pinned upstream constructor literals in Forge SSR and browser RPC"
     expect(await response.text()).toContain(`<p id="ssr">${upstreamResults.join(",")}</p>`);
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2543,7 +2543,7 @@ test.each([false, true])(
       expect(events).toEqual(["selector:false", "selector:true"]);
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
       try {
-        await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2634,7 +2634,7 @@ for (const shared of [false, true]) {
       expect(await response.text()).toContain('<p id="ssr">private-options</p>');
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
       try {
-        await using browser = new Bun.WebView({ backend: { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2845,7 +2845,7 @@ test("preserves logical predicate short-circuiting across SSR and browser caller
     });
     try {
       await using browser = new Bun.WebView({
-        backend: { type: "chrome", url: false },
+        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
       });
       await browser.navigate(server.url.href);
       await browser.evaluate(`new Promise((resolve, reject) => {

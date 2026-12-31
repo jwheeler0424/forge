@@ -172,7 +172,7 @@ test.each(["installed", "linked workspace"])(
       );
       expect(requests).toEqual([]);
 
-      view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+      view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
       await view.navigate(server.url.href);
       await view.evaluate(`new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { observer.disconnect(); reject(new Error("hydration timed out")); }, 5000);

@@ -28,6 +28,7 @@ export interface UpstreamOrderedRendererOptions {
   nonce?: string;
   progressiveChunkSize?: number;
   timeoutMs?: number;
+  waitUntil?: Promise<unknown>;
   maxResponseBytes?: number;
   formState?: unknown;
   bootstrapScriptContent?: string;
@@ -97,7 +98,7 @@ export async function createUpstreamOrderedRenderer(
 
   const timeoutController = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  if (options.timeoutMs !== undefined) {
+  if (typeof options.timeoutMs === "number") {
     timeout = setTimeout(
       () =>
         timeoutController.abort(
@@ -112,6 +113,18 @@ export async function createUpstreamOrderedRenderer(
   let ready: Promise<void>;
 
   if (prerender) {
+    if (options.waitUntil)
+      await Promise.race([
+        options.waitUntil,
+        new Promise<never>((_, reject) => {
+          if (timeoutController.signal.aborted) reject(timeoutController.signal.reason);
+          timeoutController.signal.addEventListener(
+            "abort",
+            () => reject(timeoutController.signal.reason),
+            { once: true },
+          );
+        }),
+      ]);
     const prerenderResult = prerender(element, {
       signal,
       nonce: options.nonce,
@@ -194,7 +207,7 @@ export async function createUpstreamOrderedRenderer(
 
   const account = (bytes: Uint8Array) => {
     bytesRead += bytes.byteLength;
-    if (options.maxResponseBytes !== undefined && bytesRead > options.maxResponseBytes) {
+    if (typeof options.maxResponseBytes === "number" && bytesRead > options.maxResponseBytes) {
       throw new Error(`Ordered renderer response exceeded ${options.maxResponseBytes} bytes`);
     }
   };

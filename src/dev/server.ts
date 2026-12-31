@@ -105,9 +105,11 @@ export class ForgeDevServer {
             } catch {}
             return classifyWatcherEvent(event, exists);
           });
-          const payload = kinds.some((kind) => kind === "delete-or-rename")
-            ? { type: "restart" as const, paths: changed }
-            : await this.options.onChange?.(changed);
+          const payload =
+            (await this.options.onChange?.(changed)) ??
+            (kinds.some((kind) => kind !== "change")
+              ? { type: "restart" as const, paths: changed }
+              : { type: "update" as const, paths: changed });
           if (payload) {
             browserReload?.record(payload);
             this.hmr.broadcast(payload);

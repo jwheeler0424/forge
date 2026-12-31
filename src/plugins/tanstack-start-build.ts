@@ -682,6 +682,7 @@ function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
 const namespace = "forge-start";
 const clientEntryId = "forge-start:client";
 const serverEntryId = "forge-start:server";
+const orderedRendererId = "forge-start:ordered-renderer";
 const routerId = "#tanstack-router-entry";
 const startId = "#tanstack-start-entry";
 const adaptersId = "#tanstack-start-plugin-adapters";
@@ -1630,6 +1631,13 @@ function nativePlugin(
         );
       }
       builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
+        const orderedRendererPath = resolve(import.meta.dir, "../renderer/upstream-ordered.ts");
+        if (
+          (await realpath(resolvedPath).catch(() => resolvedPath)) ===
+          (await realpath(orderedRendererPath).catch(() => orderedRendererPath))
+        ) {
+          return loadLowered(resolvedPath, await Bun.file(resolvedPath).text());
+        }
         if (!browser && verifiedServerMiddleware?.size && scriptFile.test(resolvedPath)) {
           const contents =
             verifiedServerMiddleware.get(resolvedPath) ??
@@ -5018,6 +5026,10 @@ export async function buildTanStackStart({
           router,
           runtime,
           new Map<string, string | ProviderModule>([
+            [
+              orderedRendererId,
+              `export { createUpstreamOrderedRenderer } from ${JSON.stringify(resolve(import.meta.dir, "../renderer/upstream-ordered.ts"))};`,
+            ],
             ...shared,
             ...(rsc
               ? ([
@@ -5178,6 +5190,8 @@ export async function buildTanStackStart({
         import { createStartHandler, StartServer, defaultStreamHandler } from "@tanstack/react-start/server";
         import { createSsrStreamResponse, getSsrStatus, transformReadableStreamWithRouter, waitForRequest } from "@tanstack/react-router/ssr/server";
         import { renderToReadableStream } from "react-dom/server";
+        import { prerender, resumeAndPrerender } from "react-dom/static";
+        import { createUpstreamOrderedRenderer } from "forge-start:ordered-renderer";
         ${flightIsbot ? `import { isbot } from ${JSON.stringify(flightIsbot)};` : ""}
         import { AsyncLocalStorage } from "node:async_hooks";
         ${flightIsbot ? "const prerenderScope = new AsyncLocalStorage();" : ""}
@@ -5195,10 +5209,20 @@ export async function buildTanStackStart({
               bootstrapScriptContent: formState && "globalThis.__forgeNativeFormState=" + await encodeFlightFormState(formState) + ";",
               ${flightIsbot ? 'onError: (error, info) => { if (!rendererTeardown && !request.signal.aborted) console.error("Error in renderToReadableStream:", error, info); },' : ""}
             };
-            const stream = await renderToReadableStream(<StartServer router={router} />, options);
+            const orderedRenderer = ${flight?.streaming === "ordered" ? "true" : "false"}
+              ? await createUpstreamOrderedRenderer(<StartServer router={router} />, {
+                  ...options,
+                  renderToReadableStream,
+                  prerender,
+                  resumeAndPrerender,
+                  timeoutMs: ${flight?.resources?.timeoutMs === undefined ? "undefined" : JSON.stringify(flight.resources.timeoutMs)},
+                  maxResponseBytes: ${flight?.resources?.maxResponseBytes === undefined ? "undefined" : JSON.stringify(flight.resources.maxResponseBytes)},
+                })
+              : undefined;
+            const stream = orderedRenderer?.stream ?? await renderToReadableStream(<StartServer router={router} />, options);
             ${
               flight?.streaming === "ordered"
-                ? `await waitForRequest(stream.allReady, request.signal);`
+                ? `await orderedRenderer.ready;`
                 : flightIsbot
                   ? `const rendererAbort = prerenderScope.getStore() === true || isbot(request.headers.get("user-agent")) ? new AbortController() : undefined;
             const responseStream = transformReadableStreamWithRouter(router, stream, {
@@ -5232,7 +5256,20 @@ export async function buildTanStackStart({
           }
         }) };
         `
-            : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};`
+            : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};
+            const routeCss = ${JSON.stringify(
+              Object.fromEntries(
+                [...(artifacts?.routePreloads ?? [])].map(([id, route]) => [id, route.css]),
+              ),
+            )};
+            const routeMatches = (routeId, pathname) => {
+              const routeSegments = routeId.split("/").filter(Boolean);
+              const pathSegments = pathname.split("/").filter(Boolean);
+              if (routeSegments.length !== pathSegments.length) return false;
+              return routeSegments.every((segment, index) =>
+                segment.startsWith("$") || segment === "*" || segment === pathSegments[index]);
+            };
+            `
         }
         ${rsc ? 'import { dispatchFlightServerFunction, encodeFlightFormState, openFlight, requestMayRenderActions, withFlightRequest } from "forge-start:flight-stream";' : ""}
         ${flightDevGeneration ? 'export { withFlightRevision } from "forge-start:flight-stream";' : ""}
@@ -5275,7 +5312,28 @@ export async function buildTanStackStart({
               }
             return response;
           })()`
-              : "handler.fetch(request, ...options)"
+              : `(async () => {
+            const response = await handler.fetch(request, ...options);
+            if (!response.headers.get("content-type")?.includes("text/html")) return response;
+            const pathname = new URL(request.url).pathname;
+            const css = [...new Set(Object.entries(routeCss)
+              .filter(([routeId]) => routeMatches(routeId, pathname))
+              .flatMap(([, hrefs]) => hrefs))];
+            if (!css.length) return response;
+            const pending = new Set(css);
+            return new HTMLRewriter()
+              .on("head", { element(head) {
+                for (const href of css) head.append('<link rel="stylesheet" href="' + href + '">');
+              } })
+              .on('link[rel="stylesheet"]', { element(link) {
+                const href = link.getAttribute("href");
+                if (href && pending.has(href)) {
+                  pending.delete(href);
+                  link.remove();
+                }
+              } })
+              .transform(response);
+          })()`
           };
         }
         export default ${

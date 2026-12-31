@@ -121,7 +121,7 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
       await edit();
       expect(JSON.parse(((await event) as MessageEvent).data).type).toBe(type);
     };
-    view = new Bun.WebView({ backend: { type: "chrome", url: false } });
+    view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
     await view.navigate(url);
     const browser = view;
     const waitFor = (expression: string) =>

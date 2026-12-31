@@ -206,6 +206,24 @@ describe("Phase 1 config", () => {
           ?.flight?.streaming,
       ).toBe(streaming);
     }
+    expect(
+      validateForgeConfig({
+        tanstackStart: {
+          flight: {
+            entry,
+            streaming: "ordered",
+            resources: { timeoutMs: 30_000, maxResponseBytes: 1024 * 1024 },
+          },
+        },
+      }).tanstackStart?.flight?.resources,
+    ).toEqual({ timeoutMs: 30_000, maxResponseBytes: 1024 * 1024 });
+    for (const resources of [{ timeoutMs: 0 }, { maxResponseBytes: -1 }, { unknown: 1 }]) {
+      expect(() =>
+        validateForgeConfig({
+          tanstackStart: { flight: { entry, streaming: "ordered", resources } },
+        }),
+      ).toThrow(/tanstackStart\.flight\.resources/);
+    }
     for (const streaming of [null, false, true, "", "UPSTREAM", 1, {}]) {
       expect(() =>
         validateForgeConfig({ tanstackStart: { flight: { entry, streaming } } }),

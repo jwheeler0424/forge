@@ -39,7 +39,7 @@ export interface TanStackStartFlightConfig {
   clientBoundary?: string;
   /** Exact document paths mapped to app-relative `use server` module#export targets. */
   nativeForms?: Readonly<Record<string, string>>;
-  /** Select upstream early shell streaming, buffered stock rendering, or document-ordered allReady rendering. */
+  /** Select upstream shell streaming, buffered stock rendering, or public upstream document-ordered rendering. */
   streaming?: "upstream" | "buffered" | "ordered";
   resources?: {
     timeoutMs?: number;

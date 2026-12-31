@@ -163,6 +163,37 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
           }
         }
       }
+      if (flight.resources !== undefined) {
+        if (!isRecord(flight.resources)) {
+          fail(file, "tanstackStart.flight.resources", "expected an object");
+        }
+        if (
+          flight.resources.timeoutMs !== undefined &&
+          (typeof flight.resources.timeoutMs !== "number" || flight.resources.timeoutMs < 1)
+        ) {
+          fail(file, "tanstackStart.flight.resources.timeoutMs", "expected a positive number");
+        }
+        if (
+          flight.resources.maxResponseBytes !== undefined &&
+          (typeof flight.resources.maxResponseBytes !== "number" ||
+            flight.resources.maxResponseBytes < 1)
+        ) {
+          fail(
+            file,
+            "tanstackStart.flight.resources.maxResponseBytes",
+            "expected a positive number",
+          );
+        }
+        for (const key of Object.keys(flight.resources)) {
+          if (key !== "timeoutMs" && key !== "maxResponseBytes") {
+            fail(
+              file,
+              `tanstackStart.flight.resources.${key}`,
+              "unsupported resource budget option",
+            );
+          }
+        }
+      }
       if (
         flight.streaming !== undefined &&
         flight.streaming !== "upstream" &&
@@ -180,7 +211,8 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
           key !== "entry" &&
           key !== "clientBoundary" &&
           key !== "nativeForms" &&
-          key !== "streaming"
+          key !== "streaming" &&
+          key !== "resources"
         ) {
           fail(file, `tanstackStart.flight.${key}`, "unsupported Flight option");
         }
