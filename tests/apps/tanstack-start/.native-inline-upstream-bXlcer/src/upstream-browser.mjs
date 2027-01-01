@@ -1,0 +1,1 @@
+import { first, second } from "./upstream-client.mjs"; for (const [name, action] of [["first", first], ["second", second]]) document.getElementById(name).onclick = async () => { try { document.querySelector("output").textContent = await action(); } catch { document.querySelector("output").textContent = "denied:" + name; } }; document.body.dataset.ready = "true";

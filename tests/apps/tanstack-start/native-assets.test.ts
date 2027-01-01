@@ -370,21 +370,36 @@ test("builds CSS URL bare nested local and package imports", async () => {
     await Bun.write(join(root, "src/probe.css"), '@import "nested/base.css";');
     await Bun.write(
       join(root, "src/nested/base.css"),
-      '@import "leaf.css"; @import "asset-fixture/theme.css";',
+      '@import "leaf.css"; @import "asset-fixture/theme.css"; @import "other-fixture/theme.css";',
     );
     await Bun.write(join(root, "src/nested/leaf.css"), ".local-leaf { color: red; }");
+    await Bun.write(
+      join(root, "src/nested/asset-fixture/theme.css"),
+      ".local-choice { color: green; }",
+    );
     await Bun.write(
       join(root, "node_modules/asset-fixture/package.json"),
       '{"exports":{"./theme.css":"./theme.css"}}',
     );
     await Bun.write(
       join(root, "node_modules/asset-fixture/theme.css"),
+      ".package-choice { color: blue; }",
+    );
+    await Bun.write(
+      join(root, "node_modules/other-fixture/package.json"),
+      '{"exports":{"./theme.css":"./theme.css"}}',
+    );
+    await Bun.write(
+      join(root, "node_modules/other-fixture/theme.css"),
       ".package-leaf { color: blue; }",
     );
     await Bun.write(
       join(root, "src/client.tsx"),
       'import css from "./probe.css?url"; document.documentElement.dataset.css = css;',
     );
+    const direct = await Bun.build({ entrypoints: [join(root, "src/probe.css")] });
+    expect(direct.success).toBe(true);
+    const directCss = await direct.outputs.find((output) => output.path.endsWith(".css"))!.text();
     const { serverEntry, clientUrl } = await buildTanStackStart({ root, outdir: "dist" });
     const { default: handler } = await import(pathToFileURL(serverEntry).href);
     const script = await (
@@ -397,6 +412,9 @@ test("builds CSS URL bare nested local and package imports", async () => {
     ).text();
     expect(css).toContain(".local-leaf");
     expect(css).toContain(".package-leaf");
+    for (const marker of [".local-choice", ".package-choice"]) {
+      expect(css.includes(marker)).toBe(directCss.includes(marker));
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

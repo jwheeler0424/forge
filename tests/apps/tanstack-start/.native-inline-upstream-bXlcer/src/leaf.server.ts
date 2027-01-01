@@ -1,0 +1,1 @@
+import { writeFileSync } from "node:fs"; writeFileSync("C:\\Users\\Jonathan\\Projects\\forge\\tests\\apps\\tanstack-start\\.native-inline-upstream-bXlcer\\application-executed", "executed"); export function secret(value) { const marker = "private-inline-leaf-marker"; if (value === marker) throw new Error("unexpected"); return "private-inline-" + value; }

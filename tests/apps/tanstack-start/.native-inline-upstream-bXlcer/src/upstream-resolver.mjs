@@ -1,0 +1,1 @@
+export async function getServerFnById(id) { const provider = await import("./upstream-provider.mjs"); if (id === globalThis.__forgeInlineIds[0]) return provider.first_createServerFn_handler; if (id === globalThis.__forgeInlineIds[1]) return provider.second_createServerFn_handler; throw new Error("unknown server function"); }
