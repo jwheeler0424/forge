@@ -70,7 +70,7 @@ An example qualifies only when a real app exercises the supported framework vers
 | Production and release     | Build, start or serve the emitted output, assert HTTP and asset behavior, and use packed Forge in an isolated install. Run supported runtime ranges on Linux and Windows before promotion.                               |
 | Regression and performance | Retain a test for each fixed failure. Track representative startup, rebuild and resource budgets; add concurrency, repeated-edit and artifact-isolation cases where applicable.                                          |
 
-Start with Router and Start before promoting the remaining frameworks. The [Router app](../examples/tanstack-router/README.md) has an explicit `bun run test:conformance` command for browser bundle output and real Router memory-history scenarios. Missing dependencies fail the command rather than silently skipping coverage. It is not a browser E2E suite. The [Start app](../examples/tanstack-start/README.md) has real build-and-serve coverage, but has not passed every qualification gate.
+Start with Router and Start before promoting the remaining frameworks. The [Router app](../tests/apps/tanstack-router/README.md) has an explicit `bun run test:conformance` command for browser bundle output and real Router memory-history scenarios. Missing dependencies fail the command rather than silently skipping coverage. It is not a browser E2E suite. The [Start app](../tests/apps/tanstack-start/README.md) has real build-and-serve coverage, but has not passed every qualification gate.
 
 ### Selected Linux Gates
 
@@ -85,16 +85,16 @@ bun test --no-env-file ./tests/tanstack-native.test.ts ./tests/tanstack-rust-tra
 
 The commands cover Router non-browser (5), Vue Start (7), Solid Start non-browser (4), and TanStack native/transport (32). These are selected gates, not unrestricted framework qualification or complete suite results.
 
-The [Router browser conformance suite](../examples/tanstack-router/browser-conformance.spec.ts) also passed three tests with Chromium 156.0.8078.159 in an isolated Linux container. Selected Start browser tests passed for React (4), Vue (5), and Solid (4), using Bun 1.5.0 and Rust 1.98.1. The temporary test snapshots configured `/usr/bin/chromium` with `--no-sandbox`; these were not runs of the unmodified browser configuration.
+The [Router browser conformance suite](../tests/apps/tanstack-router/browser-conformance.spec.ts) also passed three tests with Chromium 156.0.8078.159 in an isolated Linux container. Selected Start browser tests passed for React (4), Vue (5), and Solid (4), using Bun 1.5.0 and Rust 1.98.1. The temporary test snapshots configured `/usr/bin/chromium` with `--no-sandbox`; these were not runs of the unmodified browser configuration.
 
 Subsequent unfiltered runs in an isolated Linux x86_64 `oven/bun:1.5.0` container with Rust 1.98.1 and Chromium 156 passed these suites (commands shown from the repository root):
 
 ```bash
-bun test --no-env-file ./examples/tanstack-router-non-react/conformance.spec.ts
-bun test --no-env-file ./examples/tanstack-start-vue/runtime.test.ts
-bun test --no-env-file ./examples/tanstack-start-solid/runtime.test.ts
-bun test --no-env-file ./examples/tanstack-start/browser-conformance.spec.ts
-bun test --no-env-file ./examples/tanstack-start/browser-chunks.spec.ts
+bun test --no-env-file ./tests/apps/tanstack-router-non-react/conformance.spec.ts
+bun test --no-env-file ./tests/apps/tanstack-start-vue/runtime.test.ts
+bun test --no-env-file ./tests/apps/tanstack-start-solid/runtime.test.ts
+bun test --no-env-file ./tests/apps/tanstack-start/browser-conformance.spec.ts
+bun test --no-env-file ./tests/apps/tanstack-start/browser-chunks.spec.ts
 ```
 
 Respectively, these passed 10 tests / 108 assertions, 12 / 97, 8 / 71, 3 / 11, and 1 / 26. The read-only container used a writable tmpfs snapshot and a temporary Chromium `--no-sandbox` launcher. Dependencies were reused, not freshly installed; root Bun types were initially missing and were copied into the temporary snapshot. These are suite-specific results, not qualification of all Linux frameworks, runtime versions, or edge cases, and not full parity.

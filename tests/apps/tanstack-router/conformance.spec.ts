@@ -1,9 +1,9 @@
 import { beforeAll, expect, test } from "bun:test";
 import { basename, join } from "node:path";
 
-import { buildProject } from "../../src/build/bundler.ts";
-import { ForgePluginHost } from "../../src/core/plugin-host.ts";
-import { tanstackRouterPlugin } from "../../src/plugins/tanstack-router.ts";
+import { buildProject } from "../../../src/build/bundler.ts";
+import { ForgePluginHost } from "../../../src/core/plugin-host.ts";
+import { tanstackRouterPlugin } from "../../../src/plugins/tanstack-router.ts";
 
 const root = import.meta.dir;
 let createAppRouter: typeof import("./src/router.ts").createAppRouter;

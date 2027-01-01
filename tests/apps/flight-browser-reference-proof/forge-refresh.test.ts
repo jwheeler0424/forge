@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dependencies = join(import.meta.dir, "../tanstack-flight-proof/node_modules");
-const plugin = pathToFileURL(join(import.meta.dir, "../../src/plugins/tanstack-start.ts"));
+const plugin = pathToFileURL(join(import.meta.dir, "../../../src/plugins/tanstack-start.ts"));
 const counter = (label: string) => `"use client";
 import { useState } from "react";
 export function Counter({ request }) {
@@ -94,7 +94,7 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
       Bun.write(stylesheet, "#counter { color: red; }"),
     ]);
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdin: "ignore",

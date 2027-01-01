@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("collects target-specific native compiler inputs without publishing them", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-analysis-"));

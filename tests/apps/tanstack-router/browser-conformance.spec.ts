@@ -23,7 +23,7 @@ async function browserNavigation<T>(
 
 test("Chrome uses Forge dev for deep links, reloads, and client navigation", async () => {
   const server = Bun.spawn(
-    [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+    [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
     {
       cwd: import.meta.dir,
       stdout: "pipe",
@@ -119,7 +119,7 @@ test.each(["project", "external"] as const)(
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackRouterPlugin } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../src/plugins/tanstack-router.ts")).href)};
+      import { tanstackRouterPlugin } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "../../../src/plugins/tanstack-router.ts")).href)};
       export default { server: { html: "index.html", port: 0 }, plugins: [tanstackRouterPlugin] };
     `,
     );
@@ -151,7 +151,7 @@ test.each(["project", "external"] as const)(
     await Bun.write(hello, route("/docs/hello", "Hello initial"));
 
     const server = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdout: "pipe",

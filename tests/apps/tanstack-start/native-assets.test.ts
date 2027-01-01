@@ -3,7 +3,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("serves a fingerprinted PNG imported by a real Start browser entry", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-assets-test-"));

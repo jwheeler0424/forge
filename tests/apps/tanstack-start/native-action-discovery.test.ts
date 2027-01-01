@@ -3,12 +3,12 @@ import { mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { validateForgeConfig } from "../../src/config/schema.ts";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { validateForgeConfig } from "../../../src/config/schema.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 const rustCompiler = join(
   import.meta.dir,
-  "../../crates/forge-start-compiler/target/debug",
+  "../../../crates/forge-start-compiler/target/debug",
   `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
 );
 
@@ -69,7 +69,7 @@ test("native action discovery lowers only direct conventional modules in the opt
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      import { tanstackStartPlugin } from "../../../../src/plugins/tanstack-start.ts";
       export default {
         plugins: [tanstackStartPlugin],
         tanstackStart: { rustCompiler: ${JSON.stringify(rustCompiler)}, serverFunctionDirectory: "src/actions" },
@@ -77,7 +77,7 @@ test("native action discovery lowers only direct conventional modules in the opt
     `,
     );
     const build = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "../../bin/forge.ts"), "build"],
+      [process.execPath, join(import.meta.dir, "../../../bin/forge.ts"), "build"],
       {
         cwd: root,
         stdout: "pipe",
@@ -337,7 +337,7 @@ test("the CLI does not fall back from discovery to a non-native build", async ()
       JSON.stringify({ tanstackStart: { rustCompiler, serverFunctionDirectory: "src/actions" } }),
     );
     const build = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "../../bin/forge.ts"), "build"],
+      [process.execPath, join(import.meta.dir, "../../../bin/forge.ts"), "build"],
       { cwd: root, stderr: "pipe", stdout: "pipe" },
     );
     expect(build.exitCode).toBe(1);

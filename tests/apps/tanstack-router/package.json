@@ -2,8 +2,8 @@
   "name": "forge-example-tanstack-router",
   "private": true,
   "scripts": {
-    "dev": "bun --no-install ../../bin/forge.ts dev",
-    "build": "bun --no-install ../../bin/forge.ts build",
+    "dev": "bun --no-install ../../../bin/forge.ts dev",
+    "build": "bun --no-install ../../../bin/forge.ts build",
     "test:conformance": "bun --no-install test ./conformance.spec.ts"
   },
   "dependencies": {

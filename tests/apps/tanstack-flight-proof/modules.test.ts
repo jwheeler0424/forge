@@ -7,7 +7,7 @@ import {
   createTanStackFlightModules,
   loadFlightParser,
   lowerFlightServerFile,
-} from "../../src/plugins/tanstack-flight-modules";
+} from "../../../src/plugins/tanstack-flight-modules";
 
 const root = import.meta.dir;
 

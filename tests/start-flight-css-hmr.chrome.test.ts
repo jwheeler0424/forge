@@ -298,7 +298,7 @@ for (const flight of [false, true])
     `Chrome preserves real ${flight ? "Flight" : "Start"} state through two CSS outputs`,
     async () => {
       const example = flight ? "tanstack-flight-proof" : "tanstack-start";
-      const root = await mkdtemp(resolve(import.meta.dir, `../examples/${example}/.css-hmr-`));
+      const root = await mkdtemp(resolve(import.meta.dir, `./apps/${example}/.css-hmr-`));
       const repo = resolve(import.meta.dir, "..");
       const plugin = pathToFileURL(join(repo, "src/plugins/tanstack-start.ts")).href;
       const shell = join(root, flight ? "shell.css" : "src/shell.css");

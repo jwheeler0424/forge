@@ -1,4 +1,4 @@
-import { tanstackRouterPlugin } from "../../src/plugins/tanstack-router.ts";
+import { tanstackRouterPlugin } from "../../../src/plugins/tanstack-router.ts";
 
 export default {
   mode: "development",

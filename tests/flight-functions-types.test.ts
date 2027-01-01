@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const fixtures = join(import.meta.dir, "fixtures", "flight-functions");
-const reactTypes = join(root, "examples", "tanstack-router", "node_modules", "@types");
+const reactTypes = join(root, "tests", "apps", "tanstack-router", "node_modules", "@types");
 
 function check(file: string, module: string, resolution: string, extra: string[] = []) {
   const result = Bun.spawnSync({

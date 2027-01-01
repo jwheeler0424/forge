@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-modules";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import { createTanStackFlightModules } from "../../../src/plugins/tanstack-flight-modules";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build";
 import config from "./forge.config";
 
 function decodeFormState(wire: unknown) {

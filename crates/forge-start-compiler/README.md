@@ -145,7 +145,7 @@ middleware graph with a runtime global selector can share a canonical provider.
 In this shared dynamic case, the SSR caller retains server callbacks and action
 validators, matching pinned upstream; the browser projection excludes server
 code and private imports.
-The [multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
+The [multi-action fixture](../../tests/apps/tanstack-start/native-multi-action-middleware.test.ts)
 compares upstream and Forge selector evaluation order, middleware identity, and
 calls across SSR, browser, and provider projections. It also checks SSR and
 browser RPC, including an action named `options`. A global-loader case matches
@@ -197,11 +197,11 @@ expressions, including supported aliases, negation, and short-circuit expression
 Loose comparisons, non-boolean operands, calls, and unproven dynamic operands
 are not supported in these comparisons. An eagerly evaluated dynamic alias
 remains unstable even if a later expression short-circuits. The
-[multi-action fixture](../../examples/tanstack-start/native-multi-action-middleware.test.ts)
+[multi-action fixture](../../tests/apps/tanstack-start/native-multi-action-middleware.test.ts)
 checks that a getter-based unstable predicate is rejected before it or application
 code executes. Other opaque selector shapes can be rejected as unsupported.
 
-The [imported middleware fixture](../../examples/tanstack-start/native-imported-middleware.test.ts)
+The [imported middleware fixture](../../tests/apps/tanstack-start/native-imported-middleware.test.ts)
 also exercises isolated actions with named imported middleware, static
 re-exports, browser mappings, and conditional package exports across React,
 Vue, and Solid. Its React browser-mapping case includes a bounded cyclic
@@ -251,7 +251,7 @@ Separately, Forge's opt-in ordinary React Start route splitting groups eligible
 `component`, `errorComponent`, and `notFoundComponent` closures into separate
 lazy entries by default, keeping `pendingComponent` and the loader eager. Static
 `codeSplitGroupings` can include `pendingComponent` and eligible named loaders
-in explicit groups. The [route split fixture](../../examples/tanstack-start/native-auto-route-components.test.ts)
+in explicit groups. The [route split fixture](../../tests/apps/tanstack-start/native-auto-route-components.test.ts)
 checks matched SSR entry preloads and stylesheets, styled browser navigation,
 and explicit loader/component build groups. Transform and runtime cases cover a
 separate loader group with local component closures, as well as a private

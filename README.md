@@ -250,7 +250,7 @@ forge/
 
 ## Framework Examples
 
-The [examples](./examples/README.md) are integration fixtures, not proof that Forge compiles full applications. Use [framework scripts](./docs/CONFIGURATION.md#framework-scripts) to keep running your framework's compiler through Forge, or configure `server.entry` to serve a native Bun fetch handler.
+The [examples](./tests/apps/README.md) are integration fixtures, not proof that Forge compiles full applications. Use [framework scripts](./docs/CONFIGURATION.md#framework-scripts) to keep running your framework's compiler through Forge, or configure `server.entry` to serve a native Bun fetch handler.
 
 See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
 

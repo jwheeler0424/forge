@@ -3,7 +3,7 @@ import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("serves linked browser chunks and keeps dynamic imports out of SSR preloads", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".browser-chunks-"));

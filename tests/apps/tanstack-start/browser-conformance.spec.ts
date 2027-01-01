@@ -3,7 +3,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("projects React environment helpers for SSR and Chrome", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-environment-"));
@@ -41,7 +41,7 @@ test("projects React environment helpers for SSR and Chrome", async () => {
     const dist = join(root, "dist");
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     const { clientEntry, serverEntry } = await buildTanStackStart({
       root,
@@ -81,7 +81,7 @@ test("projects React environment helpers for SSR and Chrome", async () => {
 }, 15_000);
 
 test("Chrome hydrates the real Start document served by Forge", async () => {
-  const cli = join(import.meta.dir, "../../bin/forge.ts");
+  const cli = join(import.meta.dir, "../../../bin/forge.ts");
   const options = { cwd: import.meta.dir, stderr: "inherit" } as const;
   const build = Bun.spawn([process.execPath, "--no-install", cli, "build"], options);
   expect(await build.exited).toBe(0);
@@ -126,11 +126,11 @@ test("Chrome reloads after a successful Start dev rebuild", async () => {
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      import { tanstackStartPlugin } from "../../../../src/plugins/tanstack-start.ts";
       export default { server: { port: 0 }, plugins: [tanstackStartPlugin] };
     `,
     );
-    const cli = join(import.meta.dir, "../../bin/forge.ts");
+    const cli = join(import.meta.dir, "../../../bin/forge.ts");
     const child = Bun.spawn([process.execPath, "--no-install", cli, "dev"], {
       cwd: root,
       stdout: "pipe",

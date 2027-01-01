@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
-import { createMiddlewareGraphResolver } from "../../src/plugins/tanstack-start-middleware.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
+import { createMiddlewareGraphResolver } from "../../../src/plugins/tanstack-start-middleware.ts";
 import {
   lowerRustStartSelector,
   parseRustStartSelectorFrame,
-} from "../../src/plugins/tanstack-start-rust.ts";
+} from "../../../src/plugins/tanstack-start-rust.ts";
 
 test("selector lowering sends source snapshots using the byte-framed compiler contract", async () => {
   const source = "// café\nexport const first = 1;";
@@ -73,7 +73,7 @@ test("selector proof frame validates byte spans and exact source slices", () => 
 
 function compilerPath(targetDir: string | null | undefined = process.env.CARGO_TARGET_DIR) {
   return resolve(
-    targetDir ?? join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    targetDir ?? join(import.meta.dir, "../../../crates/forge-start-compiler/target"),
     "debug",
     `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
   );
@@ -81,7 +81,7 @@ function compilerPath(targetDir: string | null | undefined = process.env.CARGO_T
 
 test("imported middleware compiler selection does not bypass CARGO_TARGET_DIR", async () => {
   const source = await Bun.file(import.meta.path).text();
-  expect(source.includes(["../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
+  expect(source.includes(["../../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
     false,
   );
   const executable = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
@@ -91,7 +91,7 @@ test("imported middleware compiler selection does not bypass CARGO_TARGET_DIR", 
   const absoluteTarget = join(process.cwd(), "absolute-target");
   expect(compilerPath(absoluteTarget)).toBe(join(absoluteTarget, "debug", executable));
   expect(compilerPath(null)).toBe(
-    join(import.meta.dir, "../../crates/forge-start-compiler/target", "debug", executable),
+    join(import.meta.dir, "../../../crates/forge-start-compiler/target", "debug", executable),
   );
 });
 
@@ -415,7 +415,7 @@ test("bare browser selector manifest watches stay within the canonical boundary"
 
 test("dev rebuilds bare browser selector mappings and recovers from a failed build", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".middleware-bare-selector-dev-"));
-  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const manifest = join(root, "package.json");
   const mapping = (target: string) =>
     JSON.stringify({
@@ -448,7 +448,7 @@ test("dev rebuilds bare browser selector mappings and recovers from a failed bui
       }).map(([file, source]) => Bun.write(file, source)),
     );
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdin: "ignore",
@@ -1085,7 +1085,7 @@ test("dev watches only the current imported middleware graph and recovers after 
   const namedHelper = join(member, "named.ts");
   const dynamicHelper = join(member, "dynamic.ts");
   const rustCompiler = compilerPath();
-  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const middleware = (value: string) => `
     import { createMiddleware } from "@tanstack/react-start";
     export const guard = createMiddleware({ type: "function" })
@@ -1144,7 +1144,7 @@ test("dev watches only the current imported middleware graph and recovers after 
       "junction",
     );
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdin: "ignore",

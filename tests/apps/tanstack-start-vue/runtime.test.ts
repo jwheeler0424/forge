@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart, tanstackStartPlugin } from "../../src/plugins/tanstack-start.ts";
+import { buildTanStackStart, tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
 
 test("Forge renders and hydrates a Vue Start SFC companion with external blocks and CSS modules", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
@@ -100,7 +100,7 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
 
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     const result = await buildTanStackStart({ root, outdir: join(root, "dist"), rustCompiler });
     expect(await Bun.file(result.clientEntry).exists()).toBe(true);
@@ -217,7 +217,7 @@ test.each([
         kind === "unproven helper"
           ? join(
               import.meta.dir,
-              `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+              `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
             )
           : undefined;
       await expect(
@@ -235,7 +235,7 @@ test.each(["explicit", "automatic"] as const)(
     const root = await mkdtemp(join(import.meta.dir, ".forge-rpc-"));
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     try {
       await Bun.write(
@@ -483,11 +483,11 @@ test("Forge CLI builds and starts the Vue fixture", async () => {
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../../src/plugins/tanstack-start.ts"))};
+      import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../../../src/plugins/tanstack-start.ts"))};
       export default { plugins: [tanstackStartPlugin], server: { port: 0 } };
     `,
     );
-    const cli = join(import.meta.dir, "../../bin/forge.ts");
+    const cli = join(import.meta.dir, "../../../bin/forge.ts");
     const build = Bun.spawn([process.execPath, "--no-install", cli, "build"], {
       cwd: root,
       stderr: "pipe",

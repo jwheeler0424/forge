@@ -13,8 +13,8 @@ export function Counter() {
 
 test("ordinary Start refreshes a loaded React leaf in place and reloads for a hook change", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".refresh-"));
-  const bin = join(import.meta.dir, "../../bin/forge.ts");
-  const plugin = pathToFileURL(join(import.meta.dir, "../../src/plugins/tanstack-start.ts"));
+  const bin = join(import.meta.dir, "../../../bin/forge.ts");
+  const plugin = pathToFileURL(join(import.meta.dir, "../../../src/plugins/tanstack-start.ts"));
   const leaf = join(root, "src/Counter.tsx");
   const stylesheet = join(root, "src/app.css");
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;

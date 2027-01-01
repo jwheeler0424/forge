@@ -695,7 +695,7 @@ test("opts in to generating a React route tree from the native Router build", as
   }
 });
 
-const routerExample = join(import.meta.dir, "../examples/tanstack-router");
+const routerExample = join(import.meta.dir, "./apps/tanstack-router");
 const hasReactRouter = await Bun.file(
   join(routerExample, "node_modules/@tanstack/react-router/package.json"),
 ).exists();

@@ -3,8 +3,8 @@ import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
-import { startRouteCssClient } from "../../src/plugins/tanstack-start-route-css-client.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
+import { startRouteCssClient } from "../../../src/plugins/tanstack-start-route-css-client.ts";
 
 test("Chrome preserves shared-before-exclusive cascade after a stylesheet retry", async () => {
   const generated = startRouteCssClient(new Map([["/route", ["/shared.css", "/exclusive.css"]]]));
@@ -324,9 +324,9 @@ function Page() {
 export const Route = createLazyFileRoute("/${id}")({ component: Page });`,
       );
     }
-    const forge = resolve(import.meta.dir, "../../bin/forge.ts");
+    const forge = resolve(import.meta.dir, "../../../bin/forge.ts");
     const plugin = pathToFileURL(
-      resolve(import.meta.dir, "../../src/plugins/tanstack-start.ts"),
+      resolve(import.meta.dir, "../../../src/plugins/tanstack-start.ts"),
     ).href;
     await Bun.write(
       join(root, "forge.config.ts"),
@@ -545,9 +545,9 @@ export const Route = createFileRoute("/reports")({});`,
       };
       const output = owned
         ? await (async () => {
-            const forge = resolve(import.meta.dir, "../../bin/forge.ts");
+            const forge = resolve(import.meta.dir, "../../../bin/forge.ts");
             const plugin = pathToFileURL(
-              resolve(import.meta.dir, "../../src/plugins/tanstack-start.ts"),
+              resolve(import.meta.dir, "../../../src/plugins/tanstack-start.ts"),
             ).href;
             await Bun.write(
               join(root, "forge.config.ts"),

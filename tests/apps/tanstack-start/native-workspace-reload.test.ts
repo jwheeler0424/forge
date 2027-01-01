@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("Start dev reloads exact linked workspace inputs and retains the last good generation", async () => {
   const workspace = await mkdtemp(join(import.meta.dir, ".native-workspace-reload-"));
@@ -14,10 +14,10 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
   const replacement = join(member, "src/second/greeting.server.ts");
   const rustCompiler = join(
     import.meta.dir,
-    "../../crates/forge-start-compiler/target/debug",
+    "../../../crates/forge-start-compiler/target/debug",
     `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
   );
-  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const actionSource = (directory: string) => `
     import { createServerFn } from "@tanstack/react-start";
     import { greeting } from "./${directory}/greeting.server";
@@ -75,7 +75,7 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
     );
 
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdin: "ignore",

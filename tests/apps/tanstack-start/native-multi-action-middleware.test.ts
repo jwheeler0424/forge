@@ -5,15 +5,15 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 import {
   lowerRustStartFunctions,
   parseRustStartSelectorFrame,
-} from "../../src/plugins/tanstack-start-rust.ts";
+} from "../../../src/plugins/tanstack-start-rust.ts";
 
 function compilerPath(targetDir: string | null | undefined = process.env.CARGO_TARGET_DIR) {
   return resolve(
-    targetDir ?? join(import.meta.dir, "../../crates/forge-start-compiler/target"),
+    targetDir ?? join(import.meta.dir, "../../../crates/forge-start-compiler/target"),
     "debug",
     `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
   );
@@ -23,7 +23,7 @@ const rustCompiler = compilerPath();
 
 test("compiler selection does not bypass CARGO_TARGET_DIR", async () => {
   const source = await Bun.file(import.meta.path).text();
-  expect(source.includes(["../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
+  expect(source.includes(["../../../crates/forge-start-compiler/target", "debug"].join("/"))).toBe(
     false,
   );
   const executable = `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`;
@@ -33,7 +33,7 @@ test("compiler selection does not bypass CARGO_TARGET_DIR", async () => {
   const absoluteTarget = join(process.cwd(), "absolute-target");
   expect(compilerPath(absoluteTarget)).toBe(join(absoluteTarget, "debug", executable));
   expect(compilerPath(null)).toBe(
-    join(import.meta.dir, "../../crates/forge-start-compiler/target", "debug", executable),
+    join(import.meta.dir, "../../../crates/forge-start-compiler/target", "debug", executable),
   );
 });
 
@@ -573,7 +573,7 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
 
 test("dev rebuilds shared imported middleware when the server leaf changes", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-dev-"));
-  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   const guard = (value: string) =>
     `import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: ${JSON.stringify(value)} } }));`;
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
@@ -596,7 +596,7 @@ test("dev rebuilds shared imported middleware when the server leaf changes", asy
       }).map(([file, source]) => Bun.write(file, source)),
     );
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },
@@ -923,7 +923,7 @@ test.each(["direct", "transitive", "dynamic"])(
 
 test("Bun server bundles permit builtin named imports to be redirected to application code", async () => {
   const applicationModule = pathToFileURL(
-    join(import.meta.dir, "../../src/plugins/tanstack-start-rust.ts"),
+    join(import.meta.dir, "../../../src/plugins/tanstack-start-rust.ts"),
   ).href;
   const script = `
     import path from "node:path";
@@ -1035,7 +1035,7 @@ test.each([
 
 test("dev rebuilds mapped boolean selectors when browser and server snapshots change", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-selector-dev-"));
-  const plugin = join(import.meta.dir, "../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
   let socket: WebSocket | undefined;
   try {
@@ -1058,7 +1058,7 @@ test("dev rebuilds mapped boolean selectors when browser and server snapshots ch
       }).map(([file, contents]) => Bun.write(join(root, file), contents)),
     );
     child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },

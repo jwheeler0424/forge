@@ -1,4 +1,4 @@
-import { buildTanStackStart } from "../../src/plugins/tanstack-start.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start.ts";
 
 const { serverEntry, clientEntry } = await buildTanStackStart({
   root: import.meta.dir,

@@ -418,7 +418,7 @@ dev rebuilds that retain the last good generation on failure. They also check
 ordinary RPC, coexisting renderable and composite RPC results with a named slot
 and a stateful client child, and the separate hydrated React Server Function call.
 These fixtures do not prove full HTML streaming in every case. The isolated
-[packed-package smoke test](../../tests/release-e2e.test.ts) has passed on Linux
+[packed-package smoke test](../../../tests/release-e2e.test.ts) has passed on Linux
 and Windows for Router and Start build-and-serve paths; it does not establish
 complete platform or framework parity or full Linux framework and browser gates.
 
@@ -426,8 +426,8 @@ Verified CSS-only dev updates can replace one or more emitted stylesheets
 without losing client state. Forge parses the candidate sheets with Bun before
 publication, and the browser applies them as one batch after all replacements
 load. Parser errors retain the last good generation; links that cannot be safely
-replaced fall back to a document reload. See the [CSS transaction tests](../../tests/start-flight-css-hmr.test.ts)
-and [Chrome CSS tests](../../tests/start-flight-css-hmr.chrome.test.ts). Ordinary
+replaced fall back to a document reload. See the [CSS transaction tests](../../../tests/start-flight-css-hmr.test.ts)
+and [Chrome CSS tests](../../../tests/start-flight-css-hmr.chrome.test.ts). Ordinary
 React Start has separate [SSR/browser CSS Modules coverage](../tanstack-start/native-css-modules.test.ts)
 and [loaded-leaf React Refresh coverage](../tanstack-start-react-refresh/refresh.test.ts).
 In dev, a route can opt in to provider revisions with `registerFlightRevision`.
@@ -440,7 +440,7 @@ matching mounted route still reload. Eligible Flight client leaves have separate
 [React Refresh coverage](../flight-browser-reference-proof/forge-refresh.test.ts).
 
 Start file-route handlers and `createServerFn` middleware use a separate compiler
-path. See the [handler and middleware bounds](../../docs/CONFIGURATION.md#tanstack-start-server-handlers-and-middleware)
+path. See the [handler and middleware bounds](../../../docs/CONFIGURATION.md#tanstack-start-server-handlers-and-middleware)
 for the proven dynamic handler and static middleware shapes. The
 [imported middleware fixture](../tanstack-start/native-imported-middleware.test.ts)
 also verifies isolated actions with target-specific browser and SSR resolution
@@ -477,7 +477,7 @@ behavior. TypeScript enums or namespaces,
 and `Route` uses other than supported hook calls, force conservative fallback
 for local splitting. Ambiguous or unsupported closures remain eager; a failed
 explicit group keeps all groups eager. Arbitrary route-property
-splitting is not supported. The [compiler tests](../../crates/forge-start-compiler/tests/analysis.rs)
+splitting is not supported. The [compiler tests](../../../crates/forge-start-compiler/tests/analysis.rs)
 cover stable middleware selectors, including proven short-circuits such as
 `true || globalThis.mustNotRun` and `false && globalThis.mustNotRun`. An eagerly
 evaluated dynamic alias remains unstable despite a later short-circuit. The

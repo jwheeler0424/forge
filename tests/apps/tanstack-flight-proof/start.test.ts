@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { validateForgeConfig } from "../../src/config/schema";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
-import { createUpstreamOrderedRenderer } from "../../src/renderer/upstream-ordered";
+import { validateForgeConfig } from "../../../src/config/schema";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build";
+import { createUpstreamOrderedRenderer } from "../../../src/renderer/upstream-ordered";
 import config from "./forge.config";
 
 const flight = config.tanstackStart.flight;
@@ -379,7 +379,7 @@ test("pinned React prerender and resume do not restore native formState", async 
 });
 
 test("Flight native form fallback preserves handler next options", async () => {
-  const { wrapNativeFormHandler } = await import("../../src/plugins/tanstack-flight-native-next");
+  const { wrapNativeFormHandler } = await import("../../../src/plugins/tanstack-flight-native-next");
   const state = [1, "p/native-form", "forge:file#action", 0] as const;
   const form = new FormData();
   form.set("field", "value");
@@ -410,7 +410,7 @@ test("Flight native form fallback preserves handler next options", async () => {
 });
 
 test("Flight native form fallback forwards unrelated requests and never retries", async () => {
-  const { wrapNativeFormHandler } = await import("../../src/plugins/tanstack-flight-native-next");
+  const { wrapNativeFormHandler } = await import("../../../src/plugins/tanstack-flight-native-next");
   let delegated = 0;
   let forwarded = 0;
   const downstream = async (options?: { context?: Record<string, unknown> }) => {
@@ -830,7 +830,7 @@ test.each(["POST", "ANY"] as const)(
       const packageJson = await Bun.file(packagePath).json();
       await Promise.all([
         cp(
-          join(import.meta.dir, "../../src/plugins/tanstack-flight-native-next.ts"),
+          join(import.meta.dir, "../../../src/plugins/tanstack-flight-native-next.ts"),
           join(root, "src/native-next.ts"),
         ),
         Bun.write(
@@ -1213,7 +1213,7 @@ test("Forge Flight dev runs refresh under strict per-request nonce CSP", async (
         "  return createRouter({\n    ssr: { nonce },",
       );
     await Bun.write(routerPath, router);
-    const server = await serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root);
+    const server = await serveStart([join(import.meta.dir, "../../../bin/forge.ts"), "dev"], root);
     try {
       const responses = await Promise.all(
         Array.from({ length: 4 }, (_, index) =>
@@ -1332,7 +1332,7 @@ test("Forge dev hot swaps Flight CSS in Chrome and retains the last good generat
       ),
     ]);
     const child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdin: "ignore",
@@ -1815,7 +1815,7 @@ test.each(["production", "dev"] as const)(
       );
       const server =
         mode === "dev"
-          ? await serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root)
+          ? await serveStart([join(import.meta.dir, "../../../bin/forge.ts"), "dev"], root)
           : await serveBuiltStart(
               (
                 await buildTanStackStart({
@@ -3570,7 +3570,7 @@ test.each([
         ...(!automatic && { serverFunctionModules: [action] }),
         rustCompiler: join(
           import.meta.dir,
-          "../../crates/forge-start-compiler/target/debug",
+          "../../../crates/forge-start-compiler/target/debug",
           compiler,
         ),
       };
@@ -3625,7 +3625,7 @@ test.each([
         );
       }
       const server = await (dev
-        ? serveStart([join(import.meta.dir, "../../bin/forge.ts"), "dev"], root)
+        ? serveStart([join(import.meta.dir, "../../../bin/forge.ts"), "dev"], root)
         : serveBuiltStart(serverEntry));
       try {
         const plain = new URL("/plain", server.url);

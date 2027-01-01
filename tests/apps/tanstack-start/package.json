@@ -2,9 +2,9 @@
   "name": "forge-example-tanstack-start",
   "private": true,
   "scripts": {
-    "dev": "bun --no-install ../../bin/forge.ts dev",
-    "build": "bun --no-install ../../bin/forge.ts build",
-    "start": "bun --no-install ../../bin/forge.ts start",
+    "dev": "bun --no-install ../../../bin/forge.ts dev",
+    "build": "bun --no-install ../../../bin/forge.ts build",
+    "start": "bun --no-install ../../../bin/forge.ts start",
     "test": "bun test ./native.test.ts"
   },
   "dependencies": {

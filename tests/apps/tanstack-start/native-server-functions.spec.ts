@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("runs an isolated Rust-compiled action during SSR and in Chrome", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-rpc-"));
@@ -107,7 +107,7 @@ test("runs an isolated Rust-compiled action during SSR and in Chrome", async () 
     const suffix = process.platform === "win32" ? ".exe" : "";
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${suffix}`,
     );
     const result = await buildTanStackStart({
       root,

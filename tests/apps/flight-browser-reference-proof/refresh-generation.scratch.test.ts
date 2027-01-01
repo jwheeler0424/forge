@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { rebaseFlightRefreshLeaf } from "../../src/dev/flight-refresh-rebase.ts";
+import { rebaseFlightRefreshLeaf } from "../../../src/dev/flight-refresh-rebase.ts";
 
 const token = "forge:refresh-counter";
 const original = "/_forge/start/dev-original/";
 const candidate = "/_forge/start/dev-candidate/";
-const browserReferences = join(import.meta.dir, "../../src/plugins/flight-browser-references.ts");
+const browserReferences = join(import.meta.dir, "../../../src/plugins/flight-browser-references.ts");
 const refreshRuntime = Bun.resolveSync(
   "react-refresh/runtime",
   join(import.meta.dir, "../tanstack-start-react-refresh"),

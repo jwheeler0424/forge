@@ -3,11 +3,11 @@ import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 const rustCompiler = join(
   import.meta.dir,
-  "../../crates/forge-start-compiler/target/debug",
+  "../../../crates/forge-start-compiler/target/debug",
   `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
 );
 

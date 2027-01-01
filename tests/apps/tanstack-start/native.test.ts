@@ -3,8 +3,8 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start.ts";
-import { validateForgeConfig } from "../../src/config/schema.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start.ts";
+import { validateForgeConfig } from "../../../src/config/schema.ts";
 
 test("validates Start prerender crawler options", () => {
   expect(
@@ -63,7 +63,7 @@ test("Forge CLI crawls configured Start paths with bounded redirects and an opt-
       Bun.write(
         config,
         `
-      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      import { tanstackStartPlugin } from "../../../../src/plugins/tanstack-start.ts";
       export default { plugins: [tanstackStartPlugin], tanstackStart: { prerenderPaths: ["/"], ${options} } };
     `,
       );
@@ -73,7 +73,7 @@ test("Forge CLI crawls configured Start paths with bounded redirects and an opt-
           process.execPath,
           "--no-env-file",
           "--no-install",
-          join(example, "../../bin/forge.ts"),
+          join(example, "../../../bin/forge.ts"),
           "build",
           "--config",
           config,
@@ -151,7 +151,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
     const config = join(root, "forge.config.ts");
     await Bun.write(
       config,
-      `import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      `import { tanstackStartPlugin } from "../../../../src/plugins/tanstack-start.ts";
       export default {
         plugins: [tanstackStartPlugin],
         server: { port: 0 },
@@ -164,7 +164,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
           process.execPath,
           "--no-env-file",
           "--no-install",
-          join(example, "../../bin/forge.ts"),
+          join(example, "../../../bin/forge.ts"),
           command,
           "--config",
           config,
@@ -237,7 +237,7 @@ test("Forge CLI prerenders configured Start documents into static HTML", async (
 
 test("Forge CLI builds and serves the Start app in dev and production", async () => {
   const root = import.meta.dir;
-  const cli = join(root, "../../bin/forge.ts");
+  const cli = join(root, "../../../bin/forge.ts");
   const build = Bun.spawn([process.execPath, "--no-install", cli, "build"], {
     cwd: root,
     stdout: "inherit",
@@ -278,12 +278,12 @@ test("Forge Start dev swaps successful rebuilds and retains the last working pag
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+      import { tanstackStartPlugin } from "../../../../src/plugins/tanstack-start.ts";
       export default { server: { port: 0 }, plugins: [tanstackStartPlugin] };
     `,
     );
     const child = Bun.spawn(
-      [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+      [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
       {
         cwd: root,
         stdout: "pipe",

@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 
-import { buildProject } from "../../src/build/bundler.ts";
-import { ForgePluginHost } from "../../src/core/plugin-host.ts";
-import { ForgeDevServer } from "../../src/dev/server.ts";
-import { tanstackRouterPlugin } from "../../src/plugins/tanstack-router.ts";
-import { compileVueSfc } from "../../src/plugins/tanstack-router-vue.ts";
+import { buildProject } from "../../../src/build/bundler.ts";
+import { ForgePluginHost } from "../../../src/core/plugin-host.ts";
+import { ForgeDevServer } from "../../../src/dev/server.ts";
+import { tanstackRouterPlugin } from "../../../src/plugins/tanstack-router.ts";
+import { compileVueSfc } from "../../../src/plugins/tanstack-router-vue.ts";
 
 test.each(["react", "solid", "vue"] as const)(
   "runs and typechecks %s companion-only routes with real router exports",

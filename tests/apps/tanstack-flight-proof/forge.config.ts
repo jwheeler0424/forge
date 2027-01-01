@@ -1,5 +1,5 @@
-import type { ForgeConfig } from "../../src/config/types";
-import { tanstackStartPlugin } from "../../src/plugins/tanstack-start";
+import type { ForgeConfig } from "../../../src/config/types";
+import { tanstackStartPlugin } from "../../../src/plugins/tanstack-start";
 
 export default {
   plugins: [tanstackStartPlugin],

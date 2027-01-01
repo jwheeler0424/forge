@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "../tanstack-flight-proof/node_modules/playwright-core";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build";
 
 const root = await mkdtemp(join(tmpdir(), "forge-start-form-state-"));
 const pinned = join(import.meta.dir, "../tanstack-flight-proof");

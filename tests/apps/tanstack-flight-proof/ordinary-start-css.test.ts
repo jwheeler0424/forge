@@ -9,7 +9,7 @@ test.each([false, true])(
   "ordinary Start swaps parsed CSS in Chrome (owned: %s)",
   async (owned) => {
     const root = await mkdtemp(join(import.meta.dir, ".ordinary-start-css-"));
-    const plugin = pathToFileURL(join(import.meta.dir, "../../src/plugins/tanstack-start.ts"));
+    const plugin = pathToFileURL(join(import.meta.dir, "../../../src/plugins/tanstack-start.ts"));
     const stylesheet = owned ? "src/routes/reports.css" : "src/app.css";
     try {
       await Promise.all([
@@ -70,7 +70,7 @@ test.each([false, true])(
           : []),
       ]);
       const child = Bun.spawn(
-        [process.execPath, "--no-install", join(import.meta.dir, "../../bin/forge.ts"), "dev"],
+        [process.execPath, "--no-install", join(import.meta.dir, "../../../bin/forge.ts"), "dev"],
         {
           cwd: root,
           stdout: "pipe",

@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import { version } from "react";
 import { renderToPipeableStream } from "react-dom/server.node";
-import { createFlightBrowserReferences } from "../../src/plugins/flight-browser-references";
+import { createFlightBrowserReferences } from "../../../src/plugins/flight-browser-references";
 import manifest from "virtual:forge-flight-manifest";
 import { createFromReadableStream } from "virtual:tanstack-rsc-ssr-decode";
 

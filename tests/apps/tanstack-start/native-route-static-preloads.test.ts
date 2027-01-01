@@ -3,7 +3,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 
 test("preloads a matched lazy route's shared static chunk but not the other lazy route", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-route-static-preloads-test-"));

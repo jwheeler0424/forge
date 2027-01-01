@@ -2,7 +2,7 @@ import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build";
 import config from "./forge.config";
 
 const originalHeading = "Start Flight";

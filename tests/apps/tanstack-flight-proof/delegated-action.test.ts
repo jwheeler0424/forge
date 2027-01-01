@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build";
 import config from "./forge.config";
 
 test("Flight rejects custom Start middleware and provider request helpers", async () => {

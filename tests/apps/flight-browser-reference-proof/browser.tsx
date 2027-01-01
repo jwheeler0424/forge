@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { hydrateRoot } from "react-dom/client";
-import { createFlightBrowserReferences } from "../../src/plugins/flight-browser-references";
+import { createFlightBrowserReferences } from "../../../src/plugins/flight-browser-references";
 import manifest from "virtual:forge-flight-manifest";
 import { createFromFetch } from "virtual:tanstack-rsc-browser-decode";
 

@@ -8,13 +8,13 @@ import { pathToFileURL } from "node:url";
 import {
   importedRouteComponent,
   orderedAutoRouteStyles,
-} from "../../src/plugins/tanstack-start-auto-route-components.ts";
-import { buildTanStackStart } from "../../src/plugins/tanstack-start-build.ts";
+} from "../../../src/plugins/tanstack-start-auto-route-components.ts";
+import { buildTanStackStart } from "../../../src/plugins/tanstack-start-build.ts";
 import {
   browserStylesheetLoader,
   createTanStackFlightModules,
-} from "../../src/plugins/tanstack-flight-modules.ts";
-import { startRouteCssClient } from "../../src/plugins/tanstack-start-route-css-client.ts";
+} from "../../../src/plugins/tanstack-flight-modules.ts";
+import { startRouteCssClient } from "../../../src/plugins/tanstack-start-route-css-client.ts";
 
 test("keeps an imported file route view and its loader eager", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-auto-route-"));
@@ -63,7 +63,7 @@ Report.preload = async () => { globalThis.__forgeReportPreloaded = "eager-report
     );
     await Bun.write(join(root, "src/report-view.css"), ".auto-report { color: rgb(17, 83, 149); }");
     const plugin = pathToFileURL(
-      resolve(import.meta.dir, "../../src/plugins/tanstack-start.ts"),
+      resolve(import.meta.dir, "../../../src/plugins/tanstack-start.ts"),
     ).href;
     await Bun.write(
       join(root, "forge.config.ts"),
@@ -71,7 +71,7 @@ Report.preload = async () => { globalThis.__forgeReportPreloaded = "eager-report
 export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRouteComponents: true } };`,
     );
     const build = Bun.spawnSync(
-      [process.execPath, "--no-env-file", resolve(import.meta.dir, "../../bin/forge.ts"), "build"],
+      [process.execPath, "--no-env-file", resolve(import.meta.dir, "../../../bin/forge.ts"), "build"],
       { cwd: root },
     );
     if (build.exitCode !== 0) throw new Error(build.stderr.toString());
@@ -1518,7 +1518,7 @@ export const Route = createFileRoute("/reports")({ component: View });`;
     );
     await Bun.write(result!.target, result!.virtualContents);
     const buildSource = await Bun.file(
-      resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+      resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
     ).text();
     const start = buildSource.indexOf("function autoRouteStyles(");
     const end = buildSource.indexOf("\ntype MiddlewareSyntax", start);
@@ -1631,7 +1631,7 @@ createRoot(document.getElementById("root")).render(createElement(RouterProvider,
 
 test("rejects auto-route styles with conflicting cross-route cascade orders", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -1917,7 +1917,7 @@ test("Chrome loads Flight stylesheet dependencies under nonce-only CSP", async (
 
 test("prefetching a shared stylesheet does not change the active cascade", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -1990,7 +1990,7 @@ test("prefetching a shared stylesheet does not change the active cascade", async
 
 test("loads a replacement stylesheet alongside a stale failed link", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2140,7 +2140,7 @@ test.each([
 
 test("preserves print media while prefetching and activating an SSR route stylesheet", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2194,7 +2194,7 @@ test.each(["script", "ambiguous styles", "uncredentialed SSR"])(
   "does not infer a new route stylesheet nonce from %s",
   async (mode) => {
     const source = await Bun.file(
-      resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+      resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
     ).text();
     const start = source.indexOf("function autoRouteStyles(");
     const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2248,7 +2248,7 @@ test.each(["script", "ambiguous styles", "uncredentialed SSR"])(
 
 test("preserves nonce-only CSP on a newly loaded route stylesheet", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2299,7 +2299,7 @@ test("preserves nonce-only CSP on a newly loaded route stylesheet", async () => 
 
 test("preserves SSR stylesheet security attributes and cascade position", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2359,7 +2359,7 @@ test("preserves SSR stylesheet security attributes and cascade position", async 
 
 test("rejects an SSR replacement that fails integrity without changing the original", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2413,7 +2413,7 @@ test("rejects an SSR replacement that fails integrity without changing the origi
 
 test("preserves the SSR stylesheet nonce when replacing it under CSP", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2470,7 +2470,7 @@ test("preserves the SSR stylesheet nonce when replacing it under CSP", async () 
 
 test("failed SSR replacement does not leak inactive CSS and can recover", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);
@@ -2551,7 +2551,7 @@ test("failed SSR replacement does not leak inactive CSS and can recover", async 
 
 test("failed route stylesheet prefetch can be retried without changing the current page", async () => {
   const source = await Bun.file(
-    resolve(import.meta.dir, "../../src/plugins/tanstack-start-build.ts"),
+    resolve(import.meta.dir, "../../../src/plugins/tanstack-start-build.ts"),
   ).text();
   const start = source.indexOf("function autoRouteStyles(");
   const end = source.indexOf("\ntype MiddlewareSyntax", start);

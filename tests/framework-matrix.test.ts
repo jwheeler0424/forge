@@ -61,7 +61,7 @@ describe("Framework parity matrix", () => {
       "preact",
       "lit",
     ]) {
-      const config = `./examples/${name}/forge.config.ts`;
+      const config = `./tests/apps/${name}/forge.config.ts`;
       expect(await Bun.file(config).exists(), name).toBe(true);
       const errors: string[] = [];
       const originalError = console.error;
@@ -74,13 +74,13 @@ describe("Framework parity matrix", () => {
       expect(errors.join("\n"), name).toContain("No application entry for forge dev");
     }
 
-    expect(await Bun.file("./examples/nextjs/app/page.tsx").exists()).toBe(true);
-    expect(await Bun.file("./examples/nextjs/app/server-actions.ts").exists()).toBe(true);
-    expect(await Bun.file("./examples/nextjs/app/api/hello/route.ts").exists()).toBe(true);
+    expect(await Bun.file("./tests/apps/nextjs/app/page.tsx").exists()).toBe(true);
+    expect(await Bun.file("./tests/apps/nextjs/app/server-actions.ts").exists()).toBe(true);
+    expect(await Bun.file("./tests/apps/nextjs/app/api/hello/route.ts").exists()).toBe(true);
   });
 
   test("the TanStack Router app opts into explicit real-runtime conformance", async () => {
-    const root = "./examples/tanstack-router";
+    const root = "./tests/apps/tanstack-router";
     const manifest = await Bun.file(`${root}/package.json`).json();
     expect(manifest.scripts["test:conformance"]).toBe(
       "bun --no-install test ./conformance.spec.ts",
@@ -90,13 +90,13 @@ describe("Framework parity matrix", () => {
   });
 
   test("detects dependencies in a framework package manifest", async () => {
-    expect(await detectFrameworks("./examples/nextjs")).toContain("nextjs");
+    expect(await detectFrameworks("./tests/apps/nextjs")).toContain("nextjs");
   });
 
   test("Next.js RSC example contains Server and Client boundaries", async () => {
-    const page = await Bun.file("./examples/nextjs/app/page.tsx").text();
-    const action = await Bun.file("./examples/nextjs/app/server-actions.ts").text();
-    const client = await Bun.file("./examples/nextjs/components/counter.tsx").text();
+    const page = await Bun.file("./tests/apps/nextjs/app/page.tsx").text();
+    const action = await Bun.file("./tests/apps/nextjs/app/server-actions.ts").text();
+    const client = await Bun.file("./tests/apps/nextjs/components/counter.tsx").text();
     const rsc = new RscPrimitive();
 
     expect(rsc.verifyDirective("app/page.tsx", page)).toBe("shared");

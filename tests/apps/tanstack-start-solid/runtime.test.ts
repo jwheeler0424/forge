@@ -3,8 +3,8 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { buildTanStackStart, tanstackStartPlugin } from "../../src/plugins/tanstack-start.ts";
-import { detectFrameworks } from "../../src/frameworks/detection.ts";
+import { buildTanStackStart, tanstackStartPlugin } from "../../../src/plugins/tanstack-start.ts";
+import { detectFrameworks } from "../../../src/frameworks/detection.ts";
 
 const babelCoreModule: string = "@babel/core";
 const solidPresetModule: string = "babel-preset-solid";
@@ -56,7 +56,7 @@ test("Forge builds and serves Solid Start SSR and browser assets", async () => {
     const outdir = join(root, "dist");
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     const { serverEntry, clientEntry, clientUrl } = await buildTanStackStart({
       root,
@@ -330,7 +330,7 @@ test.each(["explicit", "automatic"] as const)(
     const root = await mkdtemp(join(import.meta.dir, ".forge-rpc-"));
     const rustCompiler = join(
       import.meta.dir,
-      `../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
+      `../../../crates/forge-start-compiler/target/debug/forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
     );
     try {
       await Bun.write(
@@ -460,11 +460,11 @@ test("Forge CLI builds and starts Solid Start", async () => {
     await Bun.write(
       join(root, "forge.config.ts"),
       `
-      import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../../src/plugins/tanstack-start.ts"))};
+      import { tanstackStartPlugin } from ${JSON.stringify(import.meta.resolve("../../../src/plugins/tanstack-start.ts"))};
       export default { plugins: [tanstackStartPlugin], server: { port: 0 } };
     `,
     );
-    const cli = join(import.meta.dir, "../../bin/forge.ts");
+    const cli = join(import.meta.dir, "../../../bin/forge.ts");
     const build = Bun.spawn([process.execPath, "--no-install", "--no-env-file", cli, "build"], {
       cwd: root,
       stderr: "pipe",

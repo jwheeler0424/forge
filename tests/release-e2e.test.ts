@@ -220,7 +220,7 @@ test("packed Forge builds and serves isolated TanStack Router and Start apps", a
     ["tanstack-router", "tanstackRouterPlugin", "dev", "/posts/first", 'id="app"'],
     ["tanstack-start", "tanstackStartPlugin", "start", "/posts/first", "Post: first"],
   ]) {
-    const example = join(repository, "examples", name!);
+    const example = join(repository, "tests", "apps", name!);
     const app = join(root, name!);
     await mkdir(app, { recursive: true });
     await cp(join(example, "src"), join(app, "src"), { recursive: true });

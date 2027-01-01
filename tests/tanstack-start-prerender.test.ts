@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import config from "../examples/tanstack-flight-proof/forge.config.ts";
+import config from "./apps/tanstack-flight-proof/forge.config.ts";
 import { buildTanStackStart } from "../src/plugins/tanstack-start-build.ts";
 import { prerenderStartPaths } from "../src/plugins/tanstack-start-prerender.ts";
 
@@ -72,7 +72,7 @@ test("anonymous upstream prerender waits for the gate while external requests st
     },
   });
   try {
-    const fixture = join(import.meta.dir, "../examples/tanstack-flight-proof");
+    const fixture = join(import.meta.dir, "./apps/tanstack-flight-proof");
     await Promise.all([
       ...["src", "package.json", "counter.tsx", "counter.css"].map((file) =>
         cp(join(fixture, file), join(root, file), { recursive: true }),

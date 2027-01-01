@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { createTanStackFlightModules } from "../../src/plugins/tanstack-flight-modules";
+import { createTanStackFlightModules } from "../../../src/plugins/tanstack-flight-modules";
 
 const root = import.meta.dir;
 const boundary = {
