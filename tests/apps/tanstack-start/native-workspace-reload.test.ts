@@ -76,7 +76,9 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
     expect(build.workspaceWatchFiles).toEqual(
       (
         await Promise.all(
-          [join(root, "package.json"), action, label, greeting].map((file) => realpath(file)),
+          [join(root, "package.json"), join(member, "package.json"), action, label, greeting].map(
+            (file) => realpath(file),
+          ),
         )
       ).sort(),
     );
