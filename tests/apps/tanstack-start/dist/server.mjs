@@ -26395,6 +26395,14 @@ var server_default2 = {
 };
 
 // forge-start:forge-start:server
+var routeCss = {};
+var routeMatches = (routeId, pathname) => {
+  const routeSegments = routeId.split("/").filter(Boolean);
+  const pathSegments = pathname.split("/").filter(Boolean);
+  if (routeSegments.length !== pathSegments.length)
+    return false;
+  return routeSegments.every((segment, index) => segment.startsWith("$") || segment === "*" || segment === pathSegments[index]);
+};
 if (typeof server_default2?.fetch !== "function")
   throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
 var assets = new Map([["/_forge/start/client-1jwn8518.css", "text/css; charset=utf-8"], ["/_forge/start/client-22zx1byk.js", "text/javascript; charset=utf-8"]]);
@@ -26409,7 +26417,26 @@ function fetchStart(request, ...options) {
   }
   if (path.startsWith("/_forge/start/"))
     return new Response(null, { status: 404 });
-  return server_default2.fetch(request, ...options);
+  return (async () => {
+    const response = await server_default2.fetch(request, ...options);
+    if (!response.headers.get("content-type")?.includes("text/html"))
+      return response;
+    const pathname = new URL(request.url).pathname;
+    const css = [...new Set(Object.entries(routeCss).filter(([routeId]) => routeMatches(routeId, pathname)).flatMap(([, hrefs]) => hrefs))];
+    if (!css.length)
+      return response;
+    const pending = new Set(css);
+    return new HTMLRewriter().on("head", { element(head) {
+      for (const href of css)
+        head.append('<link rel="stylesheet" href="' + href + '">');
+    } }).on('link[rel="stylesheet"]', { element(link) {
+      const href = link.getAttribute("href");
+      if (href && pending.has(href)) {
+        pending.delete(href);
+        link.remove();
+      }
+    } }).transform(response);
+  })();
 }
 var forge_start_server_default = { fetch: fetchStart };
 export {

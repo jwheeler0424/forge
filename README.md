@@ -240,7 +240,7 @@ forge/
 ├── bin/forge.ts              # Public CLI entrypoint
 ├── src/                      # Config, plugins, graph, dev, build, framework, and migration APIs
 ├── tests/                    # Unit, edge, framework, Vite/Turborepo, and release E2E suites
-├── examples/                 # 19 framework integration fixtures
+│   └── apps/                 # 19 framework integration fixtures
 ├── docs/                     # Architecture, migration, benchmark, and support documentation
 ├── package.json              # 0 runtime dependencies; optional TypeScript peer
 └── bunfig.toml               # Bun test configuration
