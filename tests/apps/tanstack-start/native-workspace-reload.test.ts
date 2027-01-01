@@ -17,7 +17,10 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
     "../../../crates/forge-start-compiler/target/debug",
     `forge-start-compiler${process.platform === "win32" ? ".exe" : ""}`,
   );
-  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll(
+    "\\",
+    "/",
+  );
   const actionSource = (directory: string) => `
     import { createServerFn } from "@tanstack/react-start";
     import { greeting } from "./${directory}/greeting.server";
@@ -71,7 +74,11 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
 
     const build = await buildTanStackStart({ root, outdir: "dist", rustCompiler });
     expect(build.workspaceWatchFiles).toEqual(
-      (await Promise.all([action, label, greeting].map((file) => realpath(file)))).sort(),
+      (
+        await Promise.all(
+          [join(root, "package.json"), action, label, greeting].map((file) => realpath(file)),
+        )
+      ).sort(),
     );
 
     child = Bun.spawn(
@@ -121,7 +128,17 @@ test("Start dev reloads exact linked workspace inputs and retains the last good 
       await edit();
       expect(JSON.parse(((await event) as MessageEvent).data).type).toBe(type);
     };
-    view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+    view = new Bun.WebView({
+      backend:
+        process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              url: false,
+            }
+          : { type: "chrome", url: false },
+    });
     await view.navigate(url);
     const browser = view;
     const waitFor = (expression: string) =>

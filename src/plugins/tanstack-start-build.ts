@@ -35,6 +35,7 @@ import {
   type StartEnvironment,
   type StartServerFunction,
 } from "./tanstack-start-compiler.ts";
+import { createMiddlewareGraphResolver } from "./tanstack-start-middleware.ts";
 import { claimGeneratedRouteTree, tanstackRouterPlugin } from "./tanstack-router.ts";
 import { compileVueSfc } from "./tanstack-router-vue.ts";
 import {
@@ -803,7 +804,7 @@ async function linkedPackageSource(root: string, resolvedPath: string) {
     if (inside.split("/").includes("node_modules")) return undefined;
     for (let base = root; ; base = dirname(base)) {
       const link = resolve(base, "node_modules", name);
-      if ((await realpath(link).catch(() => undefined)) === owner)
+      if (relative(link, owner) !== "" && (await realpath(link).catch(() => undefined)) === owner)
         return { file: `node_modules/${name}/${inside}`, inside, path, manifest };
       if (dirname(base) === base) return undefined;
     }
@@ -865,6 +866,7 @@ function nativePlugin(
   workspaceWatchFiles?: Set<string>,
   autoComponents?: AutoRouteComponents,
   explicitActions?: boolean,
+  development = false,
 ): BunPlugin {
   const host = new ForgePluginHost();
   host.register(tanstackRouterPlugin);
@@ -876,6 +878,15 @@ function nativePlugin(
   // Dependency packages are watched only once one of their files needs a Start transform.
   const packageFiles = new Map<string, Set<string>>();
   const startPackages = new Set<string>();
+  const linkedResolver =
+    workspaceWatchFiles &&
+    createMiddlewareGraphResolver({
+      root,
+      runtime,
+      development,
+      watched: workspaceWatchFiles,
+      provisional: workspaceWatchFiles,
+    });
   const environment = browser ? "client" : "ssr";
   const transformStart = async (file: string, path: string, source: string) =>
     needsStartTransform(source, environment)
@@ -1083,8 +1094,23 @@ function nativePlugin(
           },
         );
       }
-      builder.onResolve({ filter: /.*/ }, ({ path, importer }) => {
+      builder.onResolve({ filter: /.*/ }, async ({ path, importer, kind }) => {
         if (!isAbsolute(importer) || /[/\\]node_modules[/\\]/.test(importer)) return;
+        const packageName = /^(?:@[^/]+\/[^/]+|[^@./:#][^/:]*)(?=\/|$)/.exec(path)?.[0];
+        if (linkedResolver && packageName && kind === "import-statement") {
+          for (let directory = dirname(importer); ; directory = dirname(directory)) {
+            const link = resolve(directory, "node_modules", packageName);
+            const target = await realpath(link).catch(() => undefined);
+            if (target) {
+              if (relative(link, target) !== "") {
+                const { resolved } = await linkedResolver.resolve(importer, path, browser);
+                return { path: resolved, namespace: "file" };
+              }
+              break;
+            }
+            if (dirname(directory) === directory) break;
+          }
+        }
         const relativeImport = path.startsWith(".");
         let resolved: string | undefined;
         try {
@@ -2786,6 +2812,7 @@ export async function buildTanStackStart({
           workspaceWatchFiles,
           autoComponents,
           explicitActions,
+          dev,
         ),
       ],
     });
@@ -3146,6 +3173,7 @@ export async function buildTanStackStart({
           workspaceWatchFiles,
           undefined,
           explicitActions,
+          dev,
         ),
       ],
     });

@@ -1235,7 +1235,15 @@ test("dev watches only the current imported middleware graph and recovers after 
     const call = async (value: string) => {
       await waitFor('document.querySelector("button:enabled")');
       await view.click("button");
-      await waitFor(`document.querySelector("output")?.textContent === ${JSON.stringify(value)}`);
+      try {
+        await waitFor(`document.querySelector("output")?.textContent === ${JSON.stringify(value)}`);
+      } catch (cause) {
+        const actual = await view.evaluate('document.querySelector("output")?.textContent');
+        throw new Error(
+          `Expected middleware result ${JSON.stringify(value)}, got ${JSON.stringify(actual)}`,
+          { cause },
+        );
+      }
     };
     const reloadScript = () =>
       view.evaluate(
