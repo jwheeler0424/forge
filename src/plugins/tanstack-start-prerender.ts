@@ -263,6 +263,7 @@ export async function prerenderStartPaths({
   crawlLinks = false,
   maxPages = 1000,
   maxRedirects = 5,
+  basepath,
 }: {
   outdir: string;
   handler: StartHandler;
@@ -270,7 +271,13 @@ export async function prerenderStartPaths({
   crawlLinks?: boolean;
   maxPages?: number;
   maxRedirects?: number;
+  /** Router basepath: requests and discovered links use it; output paths omit it. */
+  basepath?: string;
 }): Promise<void> {
+  const prefix = basepath?.replace(/^\/|\/$/g, "") ? `/${basepath.replace(/^\/|\/$/g, "")}` : "";
+  const underBase = (path: string) => !prefix || path === prefix || path.startsWith(`${prefix}/`);
+  const withBase = (path: string) => (underBase(path) && prefix ? path : prefix + path);
+  const withoutBase = (path: string) => path.slice(prefix.length) || "/";
   if (!Number.isSafeInteger(maxPages) || maxPages < 1)
     throw new Error("Start prerender maxPages must be a positive safe integer");
   if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0)
@@ -298,7 +305,7 @@ export async function prerenderStartPaths({
 
   for (let index = 0; index < pages.length; index++) {
     const { path, segments } = pages[index]!;
-    let requestPath = path;
+    let requestPath = withBase(path);
     const redirects = new Set([path.replace(/\/$/, "") || "/"]);
     let response: Response;
     let body: ArrayBuffer | undefined;
@@ -327,7 +334,9 @@ export async function prerenderStartPaths({
     }
 
     if (crawlLinks) {
-      for (const discovered of await crawlPaths(body!, requestPath)) {
+      for (const link of await crawlPaths(body!, requestPath)) {
+        if (!underBase(link)) continue;
+        const discovered = withoutBase(link);
         const discoveredSegments = pathSegments(discovered);
         const output = [...discoveredSegments, "index.html"].join("/").toLowerCase();
         const canonical = discovered.replace(/\/$/, "") || "/";

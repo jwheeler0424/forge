@@ -11,6 +11,8 @@ import { createTypeScriptBridge } from "../src/core/ts-bridge.ts";
 import { ForgeDevServer } from "../src/dev/server.ts";
 import type { HmrPayload } from "../src/dev/hmr-hub.ts";
 import { buildTanStackStart, tanstackStartPlugin } from "../src/plugins/tanstack-start.ts";
+import { servePublicFile } from "../src/plugins/tanstack-start-assets.ts";
+import { resolveStartBasePaths } from "../src/plugins/tanstack-start-env-vars.ts";
 import { runMiddlewareResolutionWorker } from "../src/plugins/tanstack-start-middleware.ts";
 import { prerenderStartPaths } from "../src/plugins/tanstack-start-prerender.ts";
 import { tanstackRouterWatchDirectories } from "../src/plugins/tanstack-router.ts";
@@ -213,6 +215,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
           );
         }
         const outdir = resolve(projectRoot, "dist");
+        const { publicBase } = resolveStartBasePaths(config.tanstackStart?.base);
         const buildStart = (
           outputDir: string,
           flightDevGeneration?: string,
@@ -223,6 +226,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             root: projectRoot,
             outdir: outputDir,
             rustCompiler: config.tanstackStart?.rustCompiler,
+            base: config.tanstackStart?.base,
+            basepath: config.tanstackStart?.router?.basepath,
             serverFunctionModules: config.tanstackStart?.serverFunctionModules,
             serverFunctionDirectory: config.tanstackStart?.serverFunctionDirectory,
             reactCompiler: config.reactCompiler,
@@ -269,7 +274,9 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               } = await import(pathToFileURL(serverEntry).href);
               const fetch: (request: Request) => Promise<Response> | Response =
                 handler.fetch.bind(handler);
-              const assetPaths = startFlight ? [] : await ordinaryStartAssetPaths(generation);
+              const assetPaths = startFlight
+                ? []
+                : await ordinaryStartAssetPaths(generation, publicBase);
               return {
                 ...output,
                 directory: generation,
@@ -481,6 +488,8 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
               browserReload,
               async fetch(request) {
                 const { pathname: path, search } = new URL(request.url);
+                const publicFile = await servePublicFile(projectRoot, publicBase, request);
+                if (publicFile) return publicFile;
                 if (startFlight) {
                   if (new URLSearchParams(search).has("forge-revision")) {
                     const revision = flightRevisions.get(path + search);
@@ -567,6 +576,7 @@ export async function mainAsync(args: string[] = Bun.argv.slice(2)): Promise<num
             const { default: handler } = await import(pathToFileURL(serverEntry).href);
             await prerenderStartPaths({
               outdir,
+              basepath: config.tanstackStart?.router?.basepath ?? config.tanstackStart?.base,
               handler,
               paths: prerenderPaths,
               crawlLinks: config.tanstackStart?.prerenderCrawlLinks,

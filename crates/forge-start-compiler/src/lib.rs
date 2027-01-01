@@ -24,6 +24,12 @@ use oxc_span::{GetSpan, SourceType, Span};
 mod environment;
 mod lower_graph;
 mod route_handler;
+mod transform;
+
+pub use transform::{
+    StartDiagnostic, StartEnvironment, StartInspection, StartKind, StartModule, StartRole,
+    StartServerFunction, inspect_start_module, transform_start_module,
+};
 pub use environment::{
     EnvironmentTarget, EnvironmentTransformError, transform_environment_functions,
 };

@@ -254,6 +254,14 @@ This is not support for arbitrary imported selectors, opaque graphs, or re-entry
 
 For an eligible route split, a lazy local closure can read an eager mutable binding as a live binding, including updates made by an eager loader. A write moved into the lazy closure prevents the split. The [route splitting tests](../tests/apps/tanstack-start/native-auto-route-components.test.ts) also exercise a shared imported binding across routes; cross-module and global identity checks remain conservative.
 
+## TanStack Start Base Path, Assets and Environment
+
+`tanstackStart.base` (for example `"/app/"`) prefixes assets, `public/` files and, unless `tanstackStart.router.basepath` is set, routes and server functions. It must be a URL path. Flight does not support a base path, and under a non-root `base` development updates reload the page.
+
+`public/` is served at the base and copied into the build output. Imports of images, media, fonts, PDF and text files resolve to URLs, as do `?url` imports; `?raw` imports resolve to text.
+
+`import.meta.env` provides `MODE`, `DEV`, `PROD`, `SSR`, `BASE_URL` and `VITE_*` values from the process environment and `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local`, inlined at build time. `envPrefix` is not applied to Start builds.
+
 ## Framework Scripts
 
 ```json

@@ -35,7 +35,7 @@ hydrateRoot(document, <StartClient />);`,
     const scriptUrl = new URL(clientUrl, pageUrl);
     const script = await handler.fetch(new Request(scriptUrl));
     expect(script.status).toBe(200);
-    const imagePath = (await script.text()).match(/["'](\.\/asset-[\w-]+\.png)["']/)?.[1];
+    const imagePath = (await script.text()).match(/["'](\/_forge\/start\/asset-[\w-]+\.png)["']/)?.[1];
     expect(imagePath).toBeDefined();
     const imageUrl = new URL(imagePath!, scriptUrl);
     expect(imageUrl.pathname).toMatch(/^\/_forge\/start\/asset-[\w-]+\.png$/);

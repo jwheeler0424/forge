@@ -77,7 +77,7 @@ export default { plugins: [tanstackStartPlugin], tanstackStart: { autoSplitRoute
     if (build.exitCode !== 0) throw new Error(build.stderr.toString());
     const assetDir = join(root, "dist/public/_forge/start");
     const assets = await Promise.all(
-      (await readdir(assetDir))
+      (await readdir(assetDir)).sort()
         .filter((name) => /\.(?:js|css)$/.test(name))
         .map(async (name) => ({
           url: `/_forge/start/${name}`,
@@ -218,7 +218,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
     });
     const assetDir = join(root, "dist/public/_forge/start");
     const assets = await Promise.all(
-      (await readdir(assetDir))
+      (await readdir(assetDir)).sort()
         .filter((name) => /\.(?:js|css)$/.test(name))
         .map(async (name) => ({
           url: `/_forge/start/${name}`,
@@ -340,7 +340,7 @@ export const Route = createFileRoute("/reports")({ loader: () => events.join(","
     });
     const assetDir = join(root, "dist/public/_forge/start");
     const assets = await Promise.all(
-      (await readdir(assetDir))
+      (await readdir(assetDir)).sort()
         .filter((name) => /\.(?:js|css)$/.test(name))
         .map(async (name) => ({
           url: `/_forge/start/${name}`,
@@ -629,7 +629,7 @@ export const Route = createFileRoute("/unsafe")({ component: View });`,
     });
     const assetDir = join(root, "dist/public/_forge/start");
     const assets = await Promise.all(
-      (await readdir(assetDir))
+      (await readdir(assetDir)).sort()
         .filter((name) => /\.(?:js|css)$/.test(name))
         .map(async (name) => ({
           url: `/_forge/start/${name}`,
@@ -2790,7 +2790,7 @@ export const Route = createFileRoute("/reports")({
       });
       const assetDir = join(root, "dist/public/_forge/start");
       const assets = await Promise.all(
-        (await readdir(assetDir))
+        (await readdir(assetDir)).sort()
           .filter((name) => /\.(?:js|css)$/.test(name))
           .map(async (name) => ({
             url: `/_forge/start/${name}`,
@@ -3871,7 +3871,7 @@ export const Route = createFileRoute("/cases/$case")({
     });
     const assetDir = join(root, "dist/public/_forge/start");
     const assets = await Promise.all(
-      (await readdir(assetDir))
+      (await readdir(assetDir)).sort()
         .filter((name) => /\.(?:js|css)$/.test(name))
         .map(async (name) => ({
           url: `/_forge/start/${name}`,

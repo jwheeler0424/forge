@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 type FlightGraph = "browser" | "ssr" | "rsc";
 
@@ -1568,9 +1568,9 @@ export function lowerFlightServerFile(
           const source = statement.source.value;
           if (
             typeof source !== "string" ||
-            !/^(?:\.\.?\/)+(?:[\w-]+\/)*[\w-]+\.tsx?$/.test(source)
+            !/^(?:\.\.?\/)+(?:(?!\.)[\w.$-]+\/)*(?!\.)[\w.$-]+\.[jt]sx?$/.test(source)
           ) {
-            unsupported("forwarding exports require an explicit relative .ts or .tsx source");
+            unsupported("forwarding exports require an explicit relative script source");
           } else {
             forwards.set(exported, { source, name });
           }

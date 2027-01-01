@@ -134,9 +134,13 @@ test("emits fonts referenced by JavaScript-linked Start route CSS", async () => 
         )
         .replace("data-hydrated={hydrated}", "data-hydrated={hydrated} data-font={fontUrl}"),
     );
-    await expect(buildTanStackStart({ root, outdir: "direct-import" })).rejects.toThrow(
-      "expected one server JavaScript asset",
-    );
+    const direct = await buildTanStackStart({ root, outdir: "direct-import" });
+    const { default: directHandler } = await import(pathToFileURL(direct.serverEntry).href);
+    const directHtml = await (await directHandler.fetch(new Request(pageUrl))).text();
+    const directFont = directHtml.match(/data-font="([^"]+)"/)?.[1];
+    expect(directFont).toMatch(/^\/_forge\/start\/asset-[\w-]+\.woff2$/);
+    const directResponse = await directHandler.fetch(new Request(new URL(directFont!, pageUrl)));
+    expect(Buffer.from(await directResponse.arrayBuffer())).toEqual(fonts[3]!.bytes);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -166,7 +170,17 @@ test.skipIf(!chrome || !realFont)(
         },
       });
       try {
-        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
         await browser.navigate(server.url.href);
         expect(
           await browser.evaluate(`document.fonts.ready.then(() =>

@@ -92,7 +92,7 @@ export async function analyzeRustStartSelector(
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["selector-v1", file.endsWith(".tsx") ? "tsx" : "ts", "--framework", framework],
+    ["selector-v1", /\.[jt]sx$/.test(file) ? "tsx" : "ts", "--framework", framework],
     { input, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code !== 0) throw new Error(`Forge Rust compiler could not prove selector in ${file}`);
@@ -135,7 +135,7 @@ export async function lowerRustStartFunctions(
             ? "lower-many-imported-v1"
             : "lower-imported-v1"
           : "lower-many-v1",
-      file.endsWith(".tsx") ? "tsx" : "ts",
+      /\.[jt]sx$/.test(file) ? "tsx" : "ts",
       file,
       ...(projectedImport ? [projectedImport] : []),
       "--framework",
@@ -244,7 +244,7 @@ export async function projectRustStartMiddleware(
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["middleware-v1", file.endsWith(".tsx") ? "tsx" : "ts", name, "--framework", framework],
+    ["middleware-v1", /\.[jt]sx$/.test(file) ? "tsx" : "ts", name, "--framework", framework],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   const header = /^FORGE_START_MIDDLEWARE 1\n(\d+)\n/.exec(output);
@@ -361,7 +361,7 @@ export async function lowerRustStartFunction(
     throw new Error(`Forge Rust compiler input exceeds 4 MiB: ${file}`);
   const { output, code } = await invokeRustStartCompiler(
     executable,
-    ["lower-v1", file.endsWith(".tsx") ? "tsx" : "ts", id, file, "--framework", framework],
+    ["lower-v1", /\.[jt]sx$/.test(file) ? "tsx" : "ts", id, file, "--framework", framework],
     { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
   );
   if (code !== 0)

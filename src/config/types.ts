@@ -58,6 +58,10 @@ export interface ForgeConfig {
   topology?: TopologyConfig;
   frameworkScripts?: Partial<Record<"dev" | "build" | "start", string>>;
   tanstackStart?: {
+    /** Public base path of assets and `public/` files, like upstream's `base`. */
+    base?: string;
+    /** Router basepath; defaults to `base`. */
+    router?: { basepath?: string };
     rustCompiler?: string;
     serverFunctionModules?: readonly string[];
     /** Opt in direct *.functions.ts and *.functions.tsx children of a dedicated src subdirectory. */

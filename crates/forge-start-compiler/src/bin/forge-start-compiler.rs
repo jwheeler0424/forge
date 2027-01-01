@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::OsStr,
     io::{self, Read, Write},
@@ -7,7 +8,9 @@ use std::{
 
 use forge_start_compiler::{
     EnvironmentTarget, Framework, LoweringGraphModule, LoweringGraphResolution,
-    MiddlewareGraphModule, MiddlewareGraphResolution, Syntax, analyze_imported_middleware_selector,
+    MiddlewareGraphModule, MiddlewareGraphResolution, StartEnvironment, StartInspection,
+    StartKind, StartModule, StartRole, Syntax, analyze_imported_middleware_selector,
+    inspect_start_module, transform_start_module,
     analyze_server_functions_for_framework, lower_browser_caller_for_framework,
     lower_imported_middleware_action, lower_many_imported_middleware_actions,
     lower_many_mapped_middleware_selector, lower_many_server_functions_for_file_for_framework,
@@ -35,6 +38,10 @@ fn run() -> io::Result<ExitCode> {
             return Ok(fail(2, USAGE));
         }
         return write_help_or_abi(first == Some("--abi"));
+    }
+    if first == Some("compile-v1") {
+        let arguments: Option<Vec<String>> = args.map(|item| item.into_string().ok()).collect();
+        return compile(&arguments.unwrap_or_default());
     }
     let Some(syntax) = parse_syntax(first, &mut args) else {
         return Ok(fail(2, USAGE));
@@ -129,6 +136,123 @@ fn run() -> io::Result<ExitCode> {
         return write_middleware(source, syntax, &name, framework);
     }
     write_analysis(source, syntax, framework)
+}
+
+/// `compile-v1 <ts|tsx> <inspect|client|ssr|provider> <file> <framework>`; stdin is
+/// `ext\t<local>\t<role>\t<kind>` and `id\t<export>\t<id>` lines, a blank line, then the source.
+fn compile(arguments: &[String]) -> io::Result<ExitCode> {
+    let [syntax, mode, filename, framework] = arguments else {
+        return Ok(fail(2, USAGE));
+    };
+    let syntax = match syntax.as_str() {
+        "ts" => Syntax::Ts,
+        "tsx" => Syntax::Tsx,
+        _ => return Ok(fail(2, USAGE)),
+    };
+    let Some(framework) = parse_framework(
+        &mut ["--framework".into(), framework.into()].into_iter(),
+    ) else {
+        return Ok(fail(2, USAGE));
+    };
+    let environment = match mode.as_str() {
+        "inspect" => None,
+        "client" => Some(StartEnvironment::Client),
+        "ssr" => Some(StartEnvironment::Ssr),
+        "provider" => Some(StartEnvironment::Provider),
+        _ => return Ok(fail(2, USAGE)),
+    };
+    let input = match read_source() {
+        Ok(input) => input,
+        Err(code) => return Ok(code),
+    };
+    let mut externals = HashMap::new();
+    let mut ids = HashMap::new();
+    let mut source = input.as_str();
+    loop {
+        let Some((line, rest)) = source.split_once('\n') else {
+            return Ok(fail(2, "compile-v1 input requires a blank line before the source"));
+        };
+        source = rest;
+        let fields: Vec<_> = line.split('\t').collect();
+        match fields.as_slice() {
+            [""] => break,
+            ["ext", local, role, kind] => {
+                let Some(kind) = StartKind::parse(kind) else {
+                    return Ok(fail(2, "compile-v1 kind is unknown"));
+                };
+                let role = match *role {
+                    "factory" => StartRole::Factory(kind),
+                    "builder" => StartRole::Builder(kind),
+                    _ => return Ok(fail(2, "compile-v1 role is unknown")),
+                };
+                externals.insert((*local).to_owned(), role);
+            }
+            ["id", export, id] => {
+                ids.insert((*export).to_owned(), (*id).to_owned());
+            }
+            _ => return Ok(fail(2, "compile-v1 input line is invalid")),
+        }
+    }
+    let module = StartModule {
+        source,
+        syntax,
+        framework,
+        externals: &externals,
+    };
+    let result = match environment {
+        None => inspect_start_module(&module).map(|inspection| format_inspection(&inspection)),
+        Some(environment) => transform_start_module(&module, environment, filename, &ids),
+    };
+    match result {
+        Ok(output) => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(b"FORGE_START_COMPILE 1\n")?;
+            stdout.write_all(output.as_bytes())?;
+            stdout.flush()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            writeln!(
+                io::stderr(),
+                "{}:{}: {}",
+                error.line,
+                error.column,
+                error.reason
+            )?;
+            Ok(ExitCode::from(7))
+        }
+    }
+}
+
+fn format_inspection(inspection: &StartInspection) -> String {
+    let mut output = String::new();
+    let mut row = |fields: &[&str]| {
+        // Fields are identifiers or module specifiers; control characters cannot be framed.
+        if fields.iter().all(|field| !field.chars().any(char::is_control)) {
+            output.push_str(&fields.join("\t"));
+            output.push('\n');
+        }
+    };
+    for (local, imported, specifier) in &inspection.needs {
+        row(&["need", local, imported, specifier]);
+    }
+    for (exported, role) in &inspection.kinds {
+        let (role, kind) = match role {
+            StartRole::Factory(kind) => ("factory", kind),
+            StartRole::Builder(kind) => ("builder", kind),
+        };
+        row(&["kind", exported, role, kind.name()]);
+    }
+    for (exported, imported, specifier) in &inspection.from {
+        row(&["from", exported, imported, specifier]);
+    }
+    for specifier in &inspection.stars {
+        row(&["star", specifier]);
+    }
+    for function in &inspection.functions {
+        row(&["fn", &function.variable, &function.export_name]);
+    }
+    output
 }
 
 fn parse_syntax(

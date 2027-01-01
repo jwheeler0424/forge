@@ -6,6 +6,17 @@ import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { TanStackStartFlightConfig } from "../config/types.ts";
+import {
+  copyPublicFiles,
+  createStartAssets,
+  listPublicFiles,
+  startAssetType,
+} from "./tanstack-start-assets.ts";
+import {
+  importMetaEnvDefine,
+  loadPublicEnv,
+  resolveStartBasePaths,
+} from "./tanstack-start-env-vars.ts";
 import { ForgePluginHost } from "../core/plugin-host.ts";
 import { loadReactCompiler } from "../build/react-compiler.ts";
 import {
@@ -24,7 +35,7 @@ import {
   type RustServerFunctionCall,
   type StartFramework,
 } from "./tanstack-start-rust.ts";
-import { tanstackRouterPlugin } from "./tanstack-router.ts";
+import { claimGeneratedRouteTree, tanstackRouterPlugin } from "./tanstack-router.ts";
 import { compileVueSfc } from "./tanstack-router-vue.ts";
 import { projectRustStartEnvironment } from "./tanstack-start-environment.ts";
 import {
@@ -690,6 +701,9 @@ const resolverId = "#tanstack-start-server-fn-resolver";
 const manifestId = "tanstack-start-manifest:v";
 const routeTreeId = "virtual:tanstack-route-tree";
 const startAssetPrefix = "/_forge/start/";
+// App-relative source names may carry dots and `$param`, but no hidden or parent segments.
+const flightSourceFile = /^(?:(?!\.)[\w.$-]+\/)*(?!\.)[\w.$-]+\.[jt]sx?$/;
+const flightExtensions = ["", ".ts", ".tsx", ".js", ".jsx"];
 const flightId = "forge-start:flight";
 const nativeFormsId = "forge-start:native-forms";
 const flightUrl = "/_forge/start-flight";
@@ -1507,6 +1521,10 @@ function nativePlugin(
         }
         return undefined;
       };
+      builder.onResolve({ filter: /routeTree\.gen(?:\.[jt]s)?$/ }, async ({ path, importer }) => {
+        if (await claimGeneratedRouteTree(root, importer, path))
+          return { path: routeTreeId, namespace };
+      });
       builder.onResolve({ filter: /.*/ }, resolveVirtual);
       builder.onResolve({ filter: /.*/, namespace }, resolveVirtual);
       builder.onLoad({ filter: /.*/, namespace }, async ({ path }) => {
@@ -1974,7 +1992,7 @@ async function discoverServerFunctionModules(root: string, canonicalRoot: string
     throw new Error(`Forge TanStack Start: expected an action directory: ${entry}`);
   }
   const modules = (await readdir(resolve(root, directory)))
-    .filter((name) => name.endsWith(".functions.ts") || name.endsWith(".functions.tsx"))
+    .filter((name) => /\.functions\.[jt]sx?$/.test(name))
     .sort()
     .map((name) => `${directory}/${name}`);
   if (!modules.length) {
@@ -2090,12 +2108,8 @@ function browserArtifacts(
       const name = outputName(output.path);
       const css = name.endsWith(".css");
       const script = name.endsWith(".js") && (entries.includes(output) || output.kind === "chunk");
-      const image = output.kind === "asset" && /\.(png|webp)$/.exec(name)?.[1];
-      const font = output.kind === "asset" && /\.(ttf|otf|woff|woff2)$/.exec(name)?.[1];
-      if (
-        (!css && !script && !image && !font) ||
-        !/^[\w-]+\.(?:js|css|png|webp|ttf|otf|woff|woff2)$/.test(name)
-      ) {
+      const media = output.kind === "asset" ? startAssetType(name) : undefined;
+      if ((!css && !script && !media) || !/^[\w-]+\.\w+$/.test(name)) {
         throw new Error(
           `Forge TanStack Start: unsupported browser artifact ${output.path} (${output.kind})`,
         );
@@ -2105,13 +2119,7 @@ function browserArtifacts(
         {
           output,
           url: `${clientPrefix}${name}`,
-          type: css
-            ? "text/css; charset=utf-8"
-            : image
-              ? `image/${image}`
-              : font
-                ? `font/${font}`
-                : "text/javascript; charset=utf-8",
+          type: css ? "text/css; charset=utf-8" : (media ?? "text/javascript; charset=utf-8"),
         },
       ] as const;
     }),
@@ -2260,6 +2268,7 @@ async function verifiedStartRouteCss(
   client: BuildOutput,
   routes: ReadonlyMap<string, string>,
   artifacts: ReturnType<typeof browserArtifacts>,
+  clientPrefix: string,
 ) {
   if (routes.size < 2 || artifacts.css.length !== 1 || artifacts.routePreloads.size !== routes.size)
     return;
@@ -2388,7 +2397,7 @@ async function verifiedStartRouteCss(
       standalone.metafile.inputs[source]?.bytes !== inputs[source]?.bytes
     )
       return;
-    const href = `${startAssetPrefix}${name}`;
+    const href = `${clientPrefix}${name}`;
     if (assets.has(href)) return;
     selected.set(source, { href, bytes: new Uint8Array(await output.arrayBuffer()) });
     published.push({ output, url: href, type: "text/css; charset=utf-8" });
@@ -2445,6 +2454,8 @@ async function prepareFlight(
   generation?: string,
   refresh = false,
   providerParcelGeneration = generation,
+  assetPlugin?: BunPlugin,
+  envDefine: Readonly<Record<string, string>> = {},
 ) {
   const manifest = await Bun.file(resolve(root, "package.json")).json();
   for (const [name, version] of [
@@ -2465,7 +2476,7 @@ async function prepareFlight(
   const canonicalRoot = await realpath(root);
   const sourcePath = async (file: string) => {
     if (
-      !/^(?:[\w-]+\/)*[\w-]+\.tsx?$/.test(file) ||
+      !flightSourceFile.test(file) ||
       file.split("/").includes("node_modules") ||
       !(await exactStartPath(root, canonicalRoot, file)).isFile()
     ) {
@@ -2535,7 +2546,8 @@ async function prepareFlight(
       !/^\/(?:[\w-]+(?:\/[\w-]+)*)?$/.test(path) ||
       path.startsWith("/_") ||
       typeof target !== "string" ||
-      !/^(?:[\w-]+\/)*[\w-]+\.tsx?#[A-Za-z_$][\w$]*$/.test(target)
+      !/^[^#]+#[A-Za-z_$][\w$]*$/.test(target) ||
+      !flightSourceFile.test(target.slice(0, target.indexOf("#")))
     ) {
       throw new Error("Forge TanStack Start: invalid Flight native form declaration");
     }
@@ -2562,7 +2574,7 @@ async function prepareFlight(
     const dependency = match[1]?.trim();
     if (!dependency || !/^\.\//.test(dependency)) continue;
     const candidate = resolve(providerEntryDir, dependency);
-    for (const owned of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
+    for (const owned of flightExtensions.map((extension) => candidate + extension)) {
       const source = await Bun.file(owned)
         .text()
         .catch(() => "");
@@ -2574,11 +2586,9 @@ async function prepareFlight(
         const nestedDependency = nested[1]?.trim();
         if (!nestedDependency || !/^\.\//.test(nestedDependency)) continue;
         const nestedCandidate = resolve(dirname(owned), nestedDependency);
-        for (const nestedOwned of [
-          nestedCandidate,
-          `${nestedCandidate}.ts`,
-          `${nestedCandidate}.tsx`,
-        ]) {
+        for (const nestedOwned of flightExtensions.map(
+          (extension) => nestedCandidate + extension,
+        )) {
           const nestedSource = await Bun.file(nestedOwned)
             .text()
             .catch(() => "");
@@ -2595,7 +2605,7 @@ async function prepareFlight(
     if (!dependency) continue;
     if (/^\.\/.+/.test(dependency)) {
       const candidate = resolve(dirname(entry), dependency);
-      for (const owned of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
+      for (const owned of flightExtensions.map((extension) => candidate + extension)) {
         const ownedSource = await Bun.file(owned)
           .text()
           .catch(() => "");
@@ -2796,6 +2806,7 @@ async function prepareFlight(
       target: "bun",
       conditions: ["react-server"],
       define: {
+        ...envDefine,
         "process.env.NODE_ENV": '"production"',
         ...(generation && {
           parcelRequire: `globalThis.__forgeParcel_${providerParcelGeneration}`,
@@ -2814,6 +2825,7 @@ async function prepareFlight(
           generation,
         }).plugin("rsc"),
         guard,
+        ...(assetPlugin ? [assetPlugin] : []),
         {
           name: providerId,
           setup(builder) {
@@ -2985,6 +2997,8 @@ export async function buildTanStackStart({
   autoSplitRouteComponents = false,
   dev = false,
   provisionalMiddlewareFiles,
+  base,
+  basepath,
 }: {
   root: string;
   outdir: string;
@@ -3001,8 +3015,16 @@ export async function buildTanStackStart({
   autoSplitRouteComponents?: boolean;
   dev?: boolean;
   provisionalMiddlewareFiles?: Set<string>;
+  /** Public base of assets and `public/` files, like upstream's `base`. */
+  base?: string;
+  /** Router basepath; defaults to `base`. */
+  basepath?: string;
 }) {
   root = resolve(root);
+  const { publicBase, routerBasepath, serverFnBase } = resolveStartBasePaths(base, basepath);
+  if (flight && (publicBase !== "/" || routerBasepath !== "/")) {
+    throw new Error("Forge TanStack Start: Flight does not support a base path");
+  }
   if (
     flight?.streaming !== undefined &&
     flight.streaming !== "upstream" &&
@@ -3026,7 +3048,8 @@ export async function buildTanStackStart({
     throw new Error("Forge TanStack Start: invalid Flight provider Parcel generation");
   }
   const flightDevPrefix = flightDevGeneration && `${startAssetPrefix}dev-${flightDevGeneration}/`;
-  const clientPrefix = flightDevPrefix || startAssetPrefix;
+  const publicAssetPrefix = `${publicBase}${startAssetPrefix.slice(1)}`;
+  const clientPrefix = flightDevPrefix || publicAssetPrefix;
   const flightEndpoint = flightDevPrefix ? `${flightDevPrefix}flight` : flightUrl;
   const flightActionEndpoint = `${flightEndpoint}-action`;
   const runtime = await selectStartRuntime(root);
@@ -3077,8 +3100,30 @@ export async function buildTanStackStart({
   if (flight && (start || customServer || customClient)) {
     throw new Error("Forge TanStack Start: Flight requires default Start middleware and entries");
   }
+  const mode = dev ? "development" : "production";
+  const publicEnv = await loadPublicEnv(root, mode);
+  const envDefine = (ssr: boolean) =>
+    importMetaEnvDefine({
+      ...publicEnv.env,
+      BASE_URL: publicBase,
+      MODE: mode,
+      DEV: dev,
+      PROD: !dev,
+      SSR: ssr,
+    });
+  const startAssets = createStartAssets({
+    root,
+    prefix: clientPrefix,
+    isServerModule: (local) => serverModule.test(local),
+    isPrivateScript: (source) => unsupportedSource.test(source),
+  });
   const refresh =
-    dev && runtime === "react" && (!flight || flightDevPrefix) && !reactCompiler && !customClient
+    dev &&
+    publicBase === "/" &&
+    runtime === "react" &&
+    (!flight || flightDevPrefix) &&
+    !reactCompiler &&
+    !customClient
       ? await startReactRefresh(root, flightDevPrefix)
       : undefined;
   const ownedStyles = await buildOwnedRouteStyles(root, clientPrefix, routeStylesheets);
@@ -3108,6 +3153,8 @@ export async function buildTanStackStart({
       flightDevGeneration,
       !!refresh,
       flightProviderParcelGeneration,
+      startAssets.plugin(false),
+      envDefine(true),
     ));
   const admitSource = automaticActions ? await createWorkspaceSourceAdmission(root) : undefined;
   let runtimeCheck: ReturnType<typeof requireNativeServerFunctionRuntime> | undefined;
@@ -3812,7 +3859,8 @@ export async function buildTanStackStart({
       const path = resolve(root, entry.replaceAll("\\", "/"));
       const file = relative(root, path).replaceAll("\\", "/");
       if (
-        !/^src\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.functions)?\.tsx?$/.test(file) ||
+        !file.startsWith("src/") ||
+        !flightSourceFile.test(file) ||
         file.split("/").includes("node_modules") ||
         rpc.browser.has(file) ||
         !(await exactStartPath(root, canonicalRoot, file)).isFile()
@@ -4877,11 +4925,15 @@ export async function buildTanStackStart({
         ],
       ])
     : browserShared;
-  const define = () => ({
+  const define = (ssr: boolean) => ({
+    ...envDefine(ssr),
     "process.env.NODE_ENV": '"production"',
-    "process.env.TSS_ROUTER_BASEPATH": '"/"',
-    "process.env.TSS_SERVER_FN_BASE": registrations.length ? '"/_serverFn/"' : "undefined",
+    "process.env.TSS_ROUTER_BASEPATH": JSON.stringify(routerBasepath),
+    "process.env.TSS_SERVER_FN_BASE": registrations.length
+      ? JSON.stringify(serverFnBase)
+      : "undefined",
   });
+  const publicFiles = dev ? [] : await listPublicFiles(root);
   const lazyRoutes = new Map<string, string>();
   const workspaceWatchFiles = new Set<string>();
   const browserEntryId = rsc ? "forge-flight-client" : clientEntryId;
@@ -4918,9 +4970,12 @@ export async function buildTanStackStart({
         asset: "asset-[hash].[ext]",
       },
       ...(refresh && { development: true, reactFastRefresh: true }),
-      define: refresh ? { ...define(), "process.env.NODE_ENV": '"development"' } : define(),
+      define: refresh
+        ? { ...define(false), "process.env.NODE_ENV": '"development"' }
+        : define(false),
       plugins: [
         ...(rsc ? [rsc.boundaryEntries, rsc.modules(flightDeps).plugin("browser")] : []),
+        startAssets.plugin(true, discover ? undefined : workspaceWatchFiles),
         nativePlugin(
           root,
           router,
@@ -5011,7 +5066,7 @@ export async function buildTanStackStart({
       ...(rsc && { splitting: true, naming: { entry: "[name].[ext]", chunk: "ssr-[hash].[ext]" } }),
       ...(runtime === "solid" && { conditions: ["solid", "node"] }),
       define: {
-        ...define(),
+        ...define(true),
         "process.env.TSS_DEV_SERVER": "false",
         ...(flightDevGeneration && {
           parcelRequire: `globalThis.__forgeParcel_${flightDevGeneration}`,
@@ -5021,6 +5076,7 @@ export async function buildTanStackStart({
       },
       plugins: [
         ...(rsc ? [rsc.boundaryEntries, rsc.modules(artifacts?.flightDeps).plugin("ssr")] : []),
+        startAssets.plugin(false, discover ? undefined : workspaceWatchFiles),
         nativePlugin(
           root,
           router,
@@ -5256,25 +5312,27 @@ export async function buildTanStackStart({
           }
         }) };
         `
-            : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};
-            const routeCss = ${JSON.stringify(
-              Object.fromEntries(
-                [...(artifacts?.routePreloads ?? [])].map(([id, route]) => [id, route.css]),
-              ),
-            )};
-            const routeMatches = (routeId, pathname) => {
-              const routeSegments = routeId.split("/").filter(Boolean);
-              const pathSegments = pathname.split("/").filter(Boolean);
-              if (routeSegments.length !== pathSegments.length) return false;
-              return routeSegments.every((segment, index) =>
-                segment.startsWith("$") || segment === "*" || segment === pathSegments[index]);
-            };
-            `
+            : `import handler from ${JSON.stringify(customServer ?? `@tanstack/${runtime}-start/server-entry`)};`
         }
         ${rsc ? 'import { dispatchFlightServerFunction, encodeFlightFormState, openFlight, requestMayRenderActions, withFlightRequest } from "forge-start:flight-stream";' : ""}
         ${flightDevGeneration ? 'export { withFlightRevision } from "forge-start:flight-stream";' : ""}
         if (typeof handler?.fetch !== "function") throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
         const assets = new Map(${JSON.stringify(artifacts?.assets.map(({ url, type }) => [url, type]).sort(([left], [right]) => left!.localeCompare(right!)) ?? [])});
+        ${publicFiles.length ? `const publicFiles = new Set(${JSON.stringify(publicFiles)});` : ""}
+        function servePublic(request, path) {
+          ${
+            publicFiles.length
+              ? `if ((request.method !== "GET" && request.method !== "HEAD") || !path.startsWith(${JSON.stringify(publicBase)})) return;
+          let name;
+          try { name = decodeURIComponent(path.slice(${publicBase.length})); } catch { return; }
+          if (!publicFiles.has(name)) return;
+          const file = Bun.file(new URL("./public/" + name.split("/").map(encodeURIComponent).join("/"), import.meta.url));
+          return new Response(request.method === "HEAD" ? null : file, {
+            headers: { "content-type": file.type, "cache-control": "no-cache", "x-content-type-options": "nosniff" },
+          });`
+              : ""
+          }
+        }
         function fetchStart(request, ...options) {
           const path = new URL(request.url).pathname;
           ${rsc ? `if (path === ${JSON.stringify(flightActionEndpoint)}) return dispatchFlightServerFunction(request);` : ""}
@@ -5288,14 +5346,16 @@ export async function buildTanStackStart({
           }`
               : ""
           }
+          const publicResponse = servePublic(request, path);
+          if (publicResponse) return publicResponse;
           const type = assets.get(path);
           if (type && (request.method === "GET" || request.method === "HEAD")) {
-            const file = Bun.file(new URL("./public" + path, import.meta.url));
+            const file = Bun.file(new URL("./public/" + path.slice(${publicBase.length}), import.meta.url));
             return new Response(request.method === "HEAD" ? null : file, {
-              headers: { "content-type": type, "cache-control": ${JSON.stringify(rsc ? "no-cache" : "public, max-age=31536000, immutable")} },
+              headers: { "content-type": type, "cache-control": ${JSON.stringify(rsc ? "no-cache" : "public, max-age=31536000, immutable")}, "x-content-type-options": "nosniff" },
             });
           }
-          if (path.startsWith(${JSON.stringify(startAssetPrefix)})) return new Response(null, { status: 404 });
+          if (path.startsWith(${JSON.stringify(publicAssetPrefix)})) return new Response(null, { status: 404 });
           return ${
             rsc
               ? `(async () => {
@@ -5312,28 +5372,7 @@ export async function buildTanStackStart({
               }
             return response;
           })()`
-              : `(async () => {
-            const response = await handler.fetch(request, ...options);
-            if (!response.headers.get("content-type")?.includes("text/html")) return response;
-            const pathname = new URL(request.url).pathname;
-            const css = [...new Set(Object.entries(routeCss)
-              .filter(([routeId]) => routeMatches(routeId, pathname))
-              .flatMap(([, hrefs]) => hrefs))];
-            if (!css.length) return response;
-            const pending = new Set(css);
-            return new HTMLRewriter()
-              .on("head", { element(head) {
-                for (const href of css) head.append('<link rel="stylesheet" href="' + href + '">');
-              } })
-              .on('link[rel="stylesheet"]', { element(link) {
-                const href = link.getAttribute("href");
-                if (href && pending.has(href)) {
-                  pending.delete(href);
-                  link.remove();
-                }
-              } })
-              .transform(response);
-          })()`
+              : "handler.fetch(request, ...options)"
           };
         }
         export default ${
@@ -5377,7 +5416,7 @@ export async function buildTanStackStart({
     const discover =
       (browser: boolean): DiscoverAction =>
       async ({ file, path, kind }, source) => {
-        if (!/^(?:src\/|node_modules\/).*\.tsx?$/.test(file)) return undefined;
+        if (!/^(?:src\/.*\.[jt]sx?|node_modules\/.*\.tsx?)$/.test(file)) return undefined;
         let candidate = candidates.get(file);
         if (!candidate) {
           if (candidates.size >= 128) {
@@ -5509,11 +5548,18 @@ export async function buildTanStackStart({
       candidate,
       candidateRoutes,
       candidateArtifacts,
+      clientPrefix,
     );
     if (verified) {
       const final = await buildClient(undefined, undefined, true, verified.plan.byRoute);
       const finalArtifacts = browserArtifacts(final, candidateRoutes, clientPrefix);
-      const checked = await verifiedStartRouteCss(root, final, candidateRoutes, finalArtifacts);
+      const checked = await verifiedStartRouteCss(
+        root,
+        final,
+        candidateRoutes,
+        finalArtifacts,
+        clientPrefix,
+      );
       if (
         checked &&
         JSON.stringify([...checked.plan.byRoute]) === JSON.stringify([...verified.plan.byRoute]) &&
@@ -5581,10 +5627,19 @@ export async function buildTanStackStart({
   }
   const { assets, clientUrl } = artifacts;
   if (refresh) assets.push(refresh.asset);
+  const addImportedAssets = () => {
+    const known = new Set(assets.map(({ url }) => url));
+    const added = [...startAssets.files.values()].filter(({ url }) => !known.has(url));
+    assets.push(...(added as unknown as typeof assets));
+    return added.length > 0;
+  };
+  addImportedAssets();
   const classifiedActions = rsc?.mayRenderActions;
   const classifiedGlobalBuffer = rsc?.mustBufferGlobally;
   let server = await buildServer(artifacts);
   if (
+    // Assets imported only by server code must join the server's asset table.
+    addImportedAssets() ||
     (!classifiedActions && rsc?.mayRenderActions) ||
     (!classifiedGlobalBuffer && rsc?.mustBufferGlobally)
   )
@@ -5606,10 +5661,10 @@ export async function buildTanStackStart({
     }
   }
   const outputName = (path: string) => posix.basename(path.replaceAll("\\", "/"));
-  const serverFonts = server.outputs.filter(
-    ({ kind, path }) => kind === "asset" && /\.(?:ttf|otf|woff|woff2)$/.test(path),
+  const serverCssAssets = server.outputs.filter(
+    ({ kind, path }) => kind === "asset" && startAssetType(path),
   );
-  const serverCss = serverFonts.length
+  const serverCss = serverCssAssets.length
     ? (
         await Promise.all(
           server.outputs
@@ -5618,12 +5673,12 @@ export async function buildTanStackStart({
         )
       ).join("\n")
     : "";
-  const serverCssFonts = new Set(
-    [...serverCss.matchAll(/url\(\s*["']?\.\/([^\s"'()]+\.(?:ttf|otf|woff|woff2))["']?\s*\)/g)].map(
+  const serverCssReferences = new Set(
+    [...serverCss.matchAll(/url\(\s*["']?\.\/([^\s"'()?#]+)[?#]?[^\s"'()]*["']?\s*\)/g)].map(
       (match) => match[1],
     ),
   );
-  const serverScripts = serverFonts.length
+  const serverScripts = serverCssAssets.length
     ? (
         await Promise.all(
           server.outputs.filter(({ path }) => path.endsWith(".js")).map((output) => output.text()),
@@ -5635,8 +5690,8 @@ export async function buildTanStackStart({
       kind !== "asset" ||
       (!path.endsWith(".css") &&
         !(
-          serverFonts.some((font) => font.path === path) &&
-          serverCssFonts.has(outputName(path)) &&
+          serverCssAssets.some((asset) => asset.path === path) &&
+          serverCssReferences.has(outputName(path)) &&
           !serverScripts.includes(outputName(path))
         )),
   );
@@ -5667,10 +5722,10 @@ export async function buildTanStackStart({
     ]);
   }
   const serverEntry = resolve(outdir, "server.mjs");
-  const clientEntry = resolve(outdir, "public", clientUrl.slice(1));
-  await Promise.all(
-    assets.map(({ output, url }) => Bun.write(resolve(outdir, "public", url.slice(1)), output)),
-  );
+  const publicPath = (url: string) => resolve(outdir, "public", url.slice(publicBase.length));
+  const clientEntry = publicPath(clientUrl);
+  if (!dev) await copyPublicFiles(root, outdir, publicFiles);
+  await Promise.all(assets.map(({ output, url }) => Bun.write(publicPath(url), output)));
   await Bun.write(serverEntry, serverAsset);
   const revisionSource = flightDevGeneration && rsc?.revisionSource();
   return {
@@ -5709,6 +5764,7 @@ export async function buildTanStackStart({
         ...browserMiddlewareSources,
         ...serverMiddlewareSources,
         ...middlewareManifestWatchFiles,
+        ...publicEnv.files,
       ]),
     ].sort(),
     ...(inspect && {

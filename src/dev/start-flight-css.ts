@@ -64,7 +64,7 @@ async function snapshot({
   const serverFiles = server.filter((entry) => entry.name !== "public");
   if (
     serverFiles.some((entry) => !entry.isFile() || !/\.(?:mjs|js)$/.test(entry.name)) ||
-    browser.some((entry) => !entry.isFile() || !/^[\w-]+\.(?:js|css|png|webp)$/.test(entry.name))
+    browser.some((entry) => !entry.isFile() || !/^[\w-]+\.\w+$/.test(entry.name))
   )
     return;
   const normalize = (source: string) =>
@@ -187,15 +187,18 @@ async function parseStylesheet(directory: string, name: string) {
   }
 }
 
-const ordinaryAssetName = /^[\w-]+\.(?:js|css|png|webp)$/;
+const ordinaryAssetName = /^[\w-]+\.\w+$/;
 const ordinaryPublicDir = (directory: string) =>
   join(directory, "public", ordinaryStartAssetPrefix.slice(1));
 
-export async function ordinaryStartAssetPaths(directory: string): Promise<string[]> {
+export async function ordinaryStartAssetPaths(
+  directory: string,
+  publicBase = "/",
+): Promise<string[]> {
   const entries = await readdir(ordinaryPublicDir(directory), { withFileTypes: true });
   return entries
     .filter((entry) => entry.isFile() && ordinaryAssetName.test(entry.name))
-    .map(({ name }) => ordinaryStartAssetPrefix + name);
+    .map(({ name }) => publicBase + ordinaryStartAssetPrefix.slice(1) + name);
 }
 
 async function ordinarySnapshot({ directory }: Generation) {

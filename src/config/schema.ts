@@ -80,6 +80,8 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
       fail(file, "tanstackStart", "expected an object");
     }
     const {
+      base,
+      router,
       flight,
       lazyRouteCss,
       autoSplitRouteComponents,
@@ -92,6 +94,17 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
       serverFunctionDirectory,
       serverFunctionModules,
     } = input.tanstackStart;
+    if (base !== undefined && typeof base !== "string") {
+      fail(file, "tanstackStart.base", "expected a URL path");
+    }
+    if (
+      router !== undefined &&
+      (!isRecord(router) ||
+        Object.keys(router).some((key) => key !== "basepath") ||
+        (router.basepath !== undefined && typeof router.basepath !== "string"))
+    ) {
+      fail(file, "tanstackStart.router", "expected an object with a basepath string");
+    }
     if (lazyRouteCss !== undefined && typeof lazyRouteCss !== "boolean") {
       fail(file, "tanstackStart.lazyRouteCss", "expected a boolean");
     }
@@ -153,7 +166,7 @@ export function validateForgeConfig(input: unknown, file?: string): ForgeConfig 
             !/^\/(?:[\w-]+(?:\/[\w-]+)*)?$/.test(path) ||
             path.startsWith("/_") ||
             typeof target !== "string" ||
-            !/^(?:[\w-]+\/)*[\w-]+\.tsx?#[A-Za-z_$][\w$]*$/.test(target)
+            !/^(?:(?!\.)[\w.$-]+\/)*(?!\.)[\w.$-]+\.[jt]sx?#[A-Za-z_$][\w$]*$/.test(target)
           ) {
             fail(
               file,

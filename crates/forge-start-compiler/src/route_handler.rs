@@ -506,7 +506,7 @@ impl<'node, 'arena> RouteValidation<'node, 'arena, '_> {
             };
             if !matches!(
                 name,
-                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
             ) || !names.insert(name)
             {
                 return Err(UnsupportedModule);
