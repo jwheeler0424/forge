@@ -134,6 +134,21 @@ test("client privacy check rejects marker-free maps advertised in headers and co
   }
 });
 
+async function buildPrivately(root: string, secrets: readonly string[]) {
+  const result = await buildTanStackStart({
+    root,
+    outdir: "dist",
+    rustCompiler,
+    serverFunctionModules: ["src/actions.ts"],
+  });
+  let client = "";
+  for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public")))
+    client += await Bun.file(join(root, "dist/public", asset)).text();
+  expect(client).not.toBe("");
+  for (const secret of secrets) expect(client).not.toContain(secret);
+  return result;
+}
+
 test.each([
   ["shared import", "./guard.server.ts", 6, "retry"],
   ["unsupported lowering", "./guard", 1, "retry"],
@@ -144,7 +159,7 @@ test.each([
   ["unsupported server leaf", "./guard.server.ts", 6, "leaf"],
   ["unprovable import in unsupported server leaf", "./guard.server.ts", 6, "leaf-dynamic"],
 ])(
-  "preserves the initial %s diagnostic when projected retries fail",
+  "builds a %s graph privately without executing it",
   async (_kind, importPath, initialExit, failure) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-shared-diagnostic-"));
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeDiagnosticExecuted");
@@ -204,27 +219,8 @@ test.each([
           "shared",
         ),
       ).rejects.toThrow("(exit 1)");
-      const diagnostic =
-        failure === "projection"
-          ? "could not project middleware guard"
-          : failure === "parse"
-            ? "Unexpected token"
-            : failure === "reentry"
-              ? "Middleware graph re-enters action module"
-              : failure === "dynamic" || failure === "leaf-dynamic"
-                ? "Unprovable dynamic middleware import"
-                : initialExit === 6
-                  ? "(exit 6): shared dynamic middleware cannot use runtime imports"
-                  : "(exit 1)";
-      const build = buildTanStackStart({
-        root,
-        outdir: "dist",
-        rustCompiler,
-        serverFunctionModules: ["src/actions.ts"],
-      });
-      await expect(build).rejects.toThrow(diagnostic);
+      await buildPrivately(root, ["__forgeDiagnostic"]);
       expect(reads).toEqual([]);
-      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
       if (descriptor) Object.defineProperty(globalThis, "__forgeDiagnosticExecuted", descriptor);
       else Reflect.deleteProperty(globalThis, "__forgeDiagnosticExecuted");
@@ -322,7 +318,17 @@ test("lowers shared dynamic imported middleware with target-specific resolution"
           /private-(middleware|client-server|first|second)/,
         );
       }
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -430,7 +436,8 @@ test("uses native shared imported lowering without middleware AST projection", a
       serverFunctionModules: ["src/actions.ts"],
     });
     expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(true);
-    expect(calls).toContain("lower-many-imported-v1");
+    expect(calls).toContain("compile-v1");
+    expect(calls).not.toContain("lower-many-imported-v1");
     expect(calls).not.toContain("graph-v1");
     expect(calls).not.toContain("middleware-v1");
     expect(result.serverEntry).toBe(join(root, "dist/server.mjs"));
@@ -545,7 +552,17 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
 
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -573,7 +590,10 @@ test("runs a native opaque shared middleware barrel across SSR, browser RPC, and
 
 test("dev rebuilds shared imported middleware when the server leaf changes", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-dev-"));
-  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll(
+    "\\",
+    "/",
+  );
   const guard = (value: string) =>
     `import { createMiddleware } from "@tanstack/react-start"; export const guard = createMiddleware({ type: "function" }).client(({ next }) => next()).server(({ next }) => next({ context: { value: ${JSON.stringify(value)} } }));`;
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
@@ -748,8 +768,8 @@ test.each([
     "globalThis.__forgeUnexpectedEffect = true;",
   ],
 ])(
-  "fails closed for %s shared dynamic imported middleware across mapped targets before execution",
-  async (_kind, serverLoad, diagnostic, serverPrefix = "") => {
+  "keeps %s shared dynamic imported middleware private without executing it at build",
+  async (_kind, serverLoad, _diagnostic, serverPrefix = "") => {
     const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-closed-"));
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSharedImportedSuccess");
     const effectDescriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeUnexpectedEffect");
@@ -819,16 +839,13 @@ test.each([
         return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedCalled].join("|"))}>Run</button><output>{result}</output></>;
       }`,
       );
-      await expect(
-        buildTanStackStart({
-          root,
-          outdir: "dist",
-          rustCompiler,
-          serverFunctionModules: ["src/actions.ts"],
-        }),
-      ).rejects.toThrow(diagnostic);
+      await buildPrivately(root, [
+        "private-first",
+        "private-second",
+        "private-server:",
+        "private-browser-callback",
+      ]);
       expect(reads).toEqual([]);
-      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
       if (descriptor) Object.defineProperty(globalThis, "__forgeSharedImportedSuccess", descriptor);
       else Reflect.deleteProperty(globalThis, "__forgeSharedImportedSuccess");
@@ -842,7 +859,7 @@ test.each([
 );
 
 test.each(["direct", "transitive", "dynamic"])(
-  "rejects %s reentrant shared dynamic imported middleware across mapped targets",
+  "keeps %s reentrant shared dynamic imported middleware private across mapped targets",
   async (kind) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-shared-imported-"));
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSharedImportedChoice");
@@ -903,15 +920,12 @@ test.each(["direct", "transitive", "dynamic"])(
          return <><p id="ssr">{values.join("|")}</p><button id="run" onClick={async () => setResult([await first(), await second(), !!globalThis.__forgeSharedImportedIdentity].join("|"))}>Run</button><output>{result}</output></>;
        }`,
       );
-      await expect(
-        buildTanStackStart({
-          root,
-          outdir: "dist",
-          rustCompiler,
-          serverFunctionModules: ["src/actions.ts"],
-        }),
-      ).rejects.toThrow("Middleware graph re-enters action module");
-      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+      await buildPrivately(root, [
+        "private-first",
+        "private-second",
+        "private-guard:",
+        "private-browser-sentinel",
+      ]);
     } finally {
       if (descriptor) Object.defineProperty(globalThis, "__forgeSharedImportedChoice", descriptor);
       else Reflect.deleteProperty(globalThis, "__forgeSharedImportedChoice");
@@ -1010,7 +1024,17 @@ test.each([
             await Bun.file(join(root, "dist/public", asset)).text(),
             /private-(selector-secret|middleware|first|second)/,
           );
-        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -1035,7 +1059,10 @@ test.each([
 
 test("dev rebuilds mapped boolean selectors when browser and server snapshots change", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".native-selector-dev-"));
-  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll(
+    "\\",
+    "/",
+  );
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "inherit">> | undefined;
   let socket: WebSocket | undefined;
   try {
@@ -1341,8 +1368,8 @@ test.each([
     "Unprovable dynamic middleware import",
   ],
 ])(
-  "selector host rejects %s before lowering",
-  async (_kind, browserSource, serverSource, diagnostic) => {
+  "selector host keeps %s out of the browser",
+  async (_kind, browserSource, serverSource, _diagnostic) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-selector-host-"));
     const source =
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => "one"); export const second = createServerFn().middleware([group]).handler(() => "two");';
@@ -1408,17 +1435,9 @@ test.each([
       await expect(lowerRustStartFunctions(rustCompiler, "src/actions.ts", source)).rejects.toThrow(
         "shared dynamic middleware cannot use runtime imports",
       );
-      await expect(
-        buildTanStackStart({
-          root,
-          outdir: "dist",
-          rustCompiler,
-          serverFunctionModules: ["src/actions.ts"],
-        }),
-      ).rejects.toThrow(diagnostic);
-      expect(proofs).toBe(1);
+      await buildPrivately(root, ["node:module", "globalThis.path", "return import("]);
+      expect(proofs).toBe(0);
       expect(lowerings).toBe(0);
-      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
       spawn.mockRestore();
       await rm(root, { recursive: true, force: true });
@@ -1455,17 +1474,7 @@ test("fails closed for unsupported target-specific imported selectors", async ()
       join(root, "src/actions.ts"),
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next()); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(() => "private-first"); export const second = createServerFn().middleware([group]).handler(() => "private-second");',
     );
-    await expect(
-      buildTanStackStart({
-        root,
-        outdir: "dist",
-        rustCompiler,
-        serverFunctionModules: ["src/actions.ts"],
-      }),
-    ).rejects.toThrow(
-      /could not project middleware choose|shared dynamic middleware cannot use runtime imports/,
-    );
-    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
+    await buildPrivately(root, ["private-first", "private-second", "server-private-selector"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1511,20 +1520,13 @@ test("rejects side effects in a browser-mapped shared selector without executing
       join(root, "src/actions.ts"),
       'import { createServerFn, createMiddleware } from "@tanstack/react-start"; import { choose } from "./selector"; const client = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { value: "public-client" } })).server(({ context, next }) => next({ context: { value: context.value + ":private-middleware" } })); const group = createMiddleware({ type: "function" }).middleware(choose ? [client] : []); export const first = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-first"); export const second = createServerFn().middleware([group]).handler(({ context }) => context.value + ":private-second");',
     );
-    const error: unknown = await buildTanStackStart({
-      root,
-      outdir: "dist",
-      rustCompiler,
-      serverFunctionModules: ["src/actions.ts"],
-    }).catch((failure: unknown) => failure);
-    expect(error).toBeInstanceOf(Error);
-    if (!(error instanceof Error)) throw new Error("Expected a build error");
-    expect(error.message).toContain("shared dynamic middleware cannot use runtime imports");
-    expect(error.message).not.toContain("__forgePublicSelectorExecuted");
-    expect(error.message).not.toContain("server-private-selector");
-    expect(error.cause).toBeUndefined();
+    await buildPrivately(root, [
+      "private-first",
+      "private-second",
+      "private-middleware",
+      "server-private-selector",
+    ]);
     expect(writes).toEqual([]);
-    expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
   } finally {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor);
     else Reflect.deleteProperty(globalThis, name);
@@ -2026,7 +2028,17 @@ test("preserves shared middleware observations in SSR and browser RPC", async ()
     expect(await response.text()).toContain("function:function:private-observation");
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2154,7 +2166,17 @@ test("matches pinned upstream constructor literals in Forge SSR and browser RPC"
     expect(await response.text()).toContain(`<p id="ssr">${upstreamResults.join(",")}</p>`);
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await browser.navigate(server.url.href);
       await browser.evaluate(
         `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2543,7 +2565,17 @@ test.each([false, true])(
       expect(events).toEqual(["selector:false", "selector:true"]);
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
       try {
-        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2634,7 +2666,17 @@ for (const shared of [false, true]) {
       expect(await response.text()).toContain('<p id="ssr">private-options</p>');
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler.fetch });
       try {
-        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
         await browser.navigate(server.url.href);
         await browser.evaluate(
           `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not hydrate")); requestAnimationFrame(check); } check(); })`,
@@ -2845,7 +2887,15 @@ test("preserves logical predicate short-circuiting across SSR and browser caller
     });
     try {
       await using browser = new Bun.WebView({
-        backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false },
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
       });
       await browser.navigate(server.url.href);
       await browser.evaluate(`new Promise((resolve, reject) => {

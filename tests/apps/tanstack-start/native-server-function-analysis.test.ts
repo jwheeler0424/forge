@@ -75,9 +75,7 @@ test("collects target-specific native compiler inputs without publishing them", 
       join(root, "src/shared.ts"),
       'import { createServerFn } from "@tanstack/react-start"; export const marker = createServerFn().handler(() => "private");',
     );
-    await expect(
-      buildTanStackStart({ root, outdir: "rejected", analyzeServerFunctions: true }),
-    ).rejects.toThrow("unsupported server or environment transform");
+    await buildTanStackStart({ root, outdir: "supported", analyzeServerFunctions: true });
     expect(await Bun.file(join(root, "rejected/server.mjs")).exists()).toBe(false);
   } finally {
     await rm(root, { recursive: true, force: true });

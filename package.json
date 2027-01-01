@@ -16,6 +16,10 @@
   "files": [
     "bin",
     "src",
+    "crates/forge-start-compiler/Cargo.toml",
+    "crates/forge-start-compiler/Cargo.lock",
+    "crates/forge-start-compiler/rust-toolchain.toml",
+    "crates/forge-start-compiler/src",
     "README.md",
     "docs"
   ],

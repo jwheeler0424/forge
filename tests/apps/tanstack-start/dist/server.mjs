@@ -7882,7 +7882,7 @@ var require_react_dom = __commonJS(function(exports, module) {
 });
 
 // forge-start:tanstack-start-manifest:v
-var tsrStartManifest = () => ({ "routes": { "__root__": { "preloads": ["/_forge/start/client-22zx1byk.js"], "scripts": [{ "attrs": { "type": "module", "src": "/_forge/start/client-22zx1byk.js" } }], "css": ["/_forge/start/client-1jwn8518.css"] } } });
+var tsrStartManifest = () => ({ "routes": { "__root__": { "preloads": ["/_forge/start/client-3a4rc32a.js"], "scripts": [{ "attrs": { "type": "module", "src": "/_forge/start/client-3a4rc32a.js" } }], "css": ["/_forge/start/client-1jwn8518.css"] } } });
 
 // src/routes/__root.tsx
 function Root() {
@@ -24650,24 +24650,6 @@ var createMiddleware = (options, __opts) => {
 
 // node_modules/@tanstack/start-client-core/dist/esm/createCsrfMiddleware.js
 init_esm2();
-
-// node_modules/@tanstack/start-fn-stubs/dist/esm/createIsomorphicFn.js
-function createIsomorphicFn() {
-  return createRuntimeFn(() => {
-    return;
-  });
-}
-function createRuntimeFn(fn, serverImpl) {
-  return Object.assign(fn, {
-    server: (nextServerImpl) => {
-      return createRuntimeFn(nextServerImpl, nextServerImpl);
-    },
-    client: (clientImpl) => {
-      return createRuntimeFn(serverImpl ?? clientImpl, serverImpl);
-    }
-  });
-}
-// node_modules/@tanstack/start-client-core/dist/esm/createCsrfMiddleware.js
 var csrfSymbol = Symbol.for("tanstack-start:csrf-middleware");
 var innerCreateCsrfMiddleware = (opts = {}) => {
   const continueRequest = (result, ctx) => {
@@ -24698,7 +24680,7 @@ var innerCreateCsrfMiddleware = (opts = {}) => {
     ;
   return middleware;
 };
-var createCsrfMiddleware = createIsomorphicFn().server(innerCreateCsrfMiddleware);
+var createCsrfMiddleware = innerCreateCsrfMiddleware;
 function isValidationResultAllowed(result, opts) {
   return result === true || result === undefined && opts.allowRequestsWithoutOriginCheck === true;
 }
@@ -25823,7 +25805,7 @@ function getEntries() {
   return cachedEntries;
 }
 var ROUTER_BASEPATH = "/";
-var SERVER_FN_BASE = undefined;
+var SERVER_FN_BASE = "/_serverFn/";
 var IS_PRERENDERING = process.env.TSS_PRERENDERING === "true";
 var IS_SHELL_ENV = process.env.TSS_SHELL === "true";
 var IS_DEV = false;
@@ -26397,7 +26379,7 @@ var server_default2 = {
 // forge-start:forge-start:server
 if (typeof server_default2?.fetch !== "function")
   throw new Error("Forge TanStack Start: server entry must export a default fetch handler");
-var assets = new Map([["/_forge/start/client-1jwn8518.css", "text/css; charset=utf-8"], ["/_forge/start/client-22zx1byk.js", "text/javascript; charset=utf-8"]]);
+var assets = new Map([["/_forge/start/client-1jwn8518.css", "text/css; charset=utf-8"], ["/_forge/start/client-3a4rc32a.js", "text/javascript; charset=utf-8"]]);
 function servePublic(request, path) {}
 function fetchStart(request, ...options) {
   const path = new URL(request.url).pathname;

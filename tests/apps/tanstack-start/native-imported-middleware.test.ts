@@ -415,7 +415,10 @@ test("bare browser selector manifest watches stay within the canonical boundary"
 
 test("dev rebuilds bare browser selector mappings and recovers from a failed build", async () => {
   const root = await mkdtemp(join(import.meta.dir, ".middleware-bare-selector-dev-"));
-  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll(
+    "\\",
+    "/",
+  );
   const manifest = join(root, "package.json");
   const mapping = (target: string) =>
     JSON.stringify({
@@ -734,7 +737,7 @@ test("middleware graph watches the app manifest for relative browser mappings", 
 });
 
 test.each(["globalThis.__forgeUnprovenPath", "123n"])(
-  "rejects unprovable dynamic import %s in imported server middleware",
+  "keeps unprovable dynamic import %s in imported server middleware out of the browser",
   async (expression) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-unproven-middleware-"));
     try {
@@ -779,14 +782,18 @@ test.each(["globalThis.__forgeUnprovenPath", "123n"])(
       export const Route = createFileRoute("/")({ loader: () => action(), component: () => <p>ok</p> });
     `,
       );
-      await expect(
-        buildTanStackStart({
-          root,
-          outdir: "dist",
-          rustCompiler: compilerPath(),
-          serverFunctionModules: ["src/actions.ts"],
-        }),
-      ).rejects.toThrow("Unprovable dynamic middleware import");
+      await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler: compilerPath(),
+        serverFunctionModules: ["src/actions.ts"],
+      });
+      let client = "";
+      for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public")))
+        client += await Bun.file(join(root, "dist/public", asset)).text();
+      expect(client).not.toBe("");
+      expect(client).not.toContain("private-action");
+      expect(client).not.toContain(expression);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1021,7 +1028,16 @@ test.each([
         },
       });
       try {
-        await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                }
+              : "chrome",
+        });
         await browser.navigate(server.url.href);
         for (let attempt = 0; attempt < 30; attempt++) {
           if (await browser.evaluate("Array.isArray(globalThis.middlewareOrder)")) break;
@@ -1085,7 +1101,10 @@ test("dev watches only the current imported middleware graph and recovers after 
   const namedHelper = join(member, "named.ts");
   const dynamicHelper = join(member, "dynamic.ts");
   const rustCompiler = compilerPath();
-  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll("\\", "/");
+  const plugin = join(import.meta.dir, "../../../src/plugins/tanstack-start.ts").replaceAll(
+    "\\",
+    "/",
+  );
   const middleware = (value: string) => `
     import { createMiddleware } from "@tanstack/react-start";
     export const guard = createMiddleware({ type: "function" })
@@ -1193,7 +1212,17 @@ test("dev watches only the current imported middleware graph and recovers after 
       ]);
       expect(JSON.parse((received as MessageEvent).data).type).toBe(type);
     };
-    browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+    browser = new Bun.WebView({
+      backend:
+        process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              url: false,
+            }
+          : { type: "chrome", url: false },
+    });
     await browser.navigate(url);
     const view = browser;
     const waitFor = (expression: string) =>
@@ -1433,7 +1462,7 @@ test.each(["browser traversal", "server traversal", "browser symlink", "server s
           serverFunctionModules: ["src/actions.ts"],
           provisionalMiddlewareFiles,
         }),
-      ).rejects.toThrow("Unsupported middleware path");
+      ).rejects.toThrow("imports a source file outside the app");
       expect(provisionalMiddlewareFiles.has(await realpath(outside))).toBe(false);
       expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
     } finally {
@@ -1597,7 +1626,16 @@ test.each(["solid", "vue"] as const)(
       const html = await (await fetch(server.url)).text();
       expect(html).toContain("ssr-condition:private-provider:private-action");
       expect(html).toContain('id="identity">true</p>');
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              }
+            : "chrome",
+      });
       await browser.navigate(server.url.href);
       for (let attempt = 0; attempt < 100; attempt++) {
         if ((await browser.evaluate('document.querySelector("#rpc")?.dataset.ready')) === "true")
@@ -1637,7 +1675,7 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export let guard = createMiddleware({ type: "function" }).client(({ next }) => next());
       guard = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: undefined,
   },
   {
     name: "opaque middleware factory",
@@ -1645,14 +1683,14 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       const makeGuard = () => createMiddleware({ type: "function" }).client(({ next }) => next());
       export const guard = makeGuard();`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: undefined,
   },
   {
     name: "reentrant opaque middleware graph",
     layers: `export { guard as layer } from "./middleware";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const guard = createMiddleware({ type: "function" }).middleware([guard]).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: undefined,
   },
   {
     name: "server-only opaque private import graph without browser mapping",
@@ -1661,14 +1699,14 @@ test.each([
       import { privateValue } from "./private.server";
       export const guard = createMiddleware({ type: "function" })
         .server(({ next }) => next({ context: { value: privateValue() } }));`,
-    error: "Unsupported middleware path",
+    error: undefined,
   },
   {
     name: "dynamic ambiguous opaque barrel reexports",
     layers: `export * from "./middleware"; export * from "./other";`,
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const layer = createMiddleware({ type: "function" }).client(({ next }) => next());`,
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: "Ambiguous import",
   },
   {
     name: "duplicate middleware references",
@@ -1676,10 +1714,10 @@ test.each([
     middleware: `import { createMiddleware } from "@tanstack/react-start";
       export const guard = createMiddleware({ type: "function" }).client(({ next }) => next());`,
     actionLayers: "layer, layer",
-    error: "Forge Rust compiler could not lower src/actions.ts",
+    error: undefined,
   },
 ])(
-  "rejects imported middleware with $name",
+  "handles imported middleware with $name safely",
   async ({ layers, middleware, error, actionLayers = "layer" }) => {
     const root = await mkdtemp(join(import.meta.dir, ".native-imported-middleware-negative-"));
     try {
@@ -1715,6 +1753,15 @@ test.each([
         });
       } catch (caught) {
         rejection = caught;
+      }
+      if (error === undefined) {
+        expect(rejection).toBeUndefined();
+        let client = "";
+        for await (const asset of new Bun.Glob("**/*.js").scan(join(root, "dist/public")))
+          client += await Bun.file(join(root, "dist/public", asset)).text();
+        expect(client).not.toContain("private-action");
+        expect(client).not.toContain("private-server-import-graph");
+        return;
       }
       expect(rejection).toBeInstanceOf(Error);
       expect((rejection as Error).message).toContain(error);

@@ -1,7 +1,7 @@
 import type { BuildConfig, BuildOutput, BunPlugin } from "bun";
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { builtinModules, createRequire } from "node:module";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -25,23 +25,18 @@ import {
   startRefreshGraph,
 } from "../dev/start-react-refresh.ts";
 import {
-  SharedDynamicMiddlewareImportError,
-  UnsupportedRustStartLoweringError,
-  analyzeRustStartSelector,
   createRustStartAnalyzer,
-  invokeRustStartCompiler,
-  lowerRustStartFunctions,
-  lowerRustStartSelector,
   type RustServerFunctionCall,
   type StartFramework,
 } from "./tanstack-start-rust.ts";
+import {
+  createStartCompiler,
+  needsStartTransform,
+  type StartEnvironment,
+  type StartServerFunction,
+} from "./tanstack-start-compiler.ts";
 import { claimGeneratedRouteTree, tanstackRouterPlugin } from "./tanstack-router.ts";
 import { compileVueSfc } from "./tanstack-router-vue.ts";
-import { projectRustStartEnvironment } from "./tanstack-start-environment.ts";
-import {
-  createMiddlewareGraphResolver,
-  middlewareResolutionKey,
-} from "./tanstack-start-middleware.ts";
 import {
   browserStylesheetLoader,
   createTanStackFlightModules,
@@ -50,10 +45,7 @@ import {
   lowerFlightServerFile,
   type FlightBoundary,
 } from "./tanstack-flight-modules.ts";
-import {
-  createWorkspaceSourceAdmission,
-  type AdmittedSource,
-} from "./workspace-source-admission.ts";
+import { createWorkspaceSourceAdmission } from "./workspace-source-admission.ts";
 import { planLazyRouteCss } from "./lazy-route-css.ts";
 import { startRouteCssClient } from "./tanstack-start-route-css-client.ts";
 import {
@@ -132,564 +124,7 @@ function forgeWrapRouteComponent(component, css, createElement, useInsertionEffe
 export { forgeLoadStylesheet, forgePrefetchStylesheet, forgeWrapRouteComponent };`;
 }
 
-type MiddlewareSyntax = {
-  type: string;
-  name?: string;
-  value?: string;
-  extra?: { raw?: string };
-  importKind?: string;
-  exportKind?: string;
-  source?: MiddlewareSyntax | null;
-  local?: MiddlewareSyntax;
-  imported?: MiddlewareSyntax;
-  exported?: MiddlewareSyntax;
-  specifiers?: MiddlewareSyntax[];
-  declaration?: MiddlewareSyntax | null;
-  declarations?: MiddlewareSyntax[];
-  id?: MiddlewareSyntax | null;
-};
-
-function middlewareName(node: MiddlewareSyntax | undefined): string | undefined {
-  return node?.type === "Identifier" ? node.name : undefined;
-}
-
-function countRustStartActions(body: MiddlewareSyntax[]) {
-  return body.filter((node) => {
-    if (node.type !== "ExportNamedDeclaration") return false;
-    const declaration = node.declaration as
-      | { type?: string; declarations?: { init?: MiddlewareSyntax }[] }
-      | undefined;
-    if (declaration?.type !== "VariableDeclaration") return false;
-    return (declaration.declarations ?? []).some((item) => {
-      const init = item.init as MiddlewareSyntax | undefined;
-      return !!init && JSON.stringify(init).includes("createServerFn");
-    });
-  }).length;
-}
-
-async function resolveImportedMiddlewareLeaf(
-  resolver: ReturnType<typeof createMiddlewareGraphResolver>,
-  importer: string,
-  specifier: string,
-  exportName: string,
-  browser: boolean,
-  seen = new Set<string>(),
-  packageRoot?: string,
-): Promise<{ resolved: string; exportName: string } | undefined> {
-  let resolution: { resolved: string; packageRoot?: string };
-  try {
-    resolution = await resolver.resolve(importer, specifier, browser, packageRoot);
-  } catch (resolutionError) {
-    if (!browser) throw resolutionError;
-    resolution = await resolver.resolve(importer, specifier, false, packageRoot);
-  }
-  const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
-  if (seen.has(resolved)) return undefined;
-  seen.add(resolved);
-  const contents = await Bun.file(resolved).text();
-  if (new RegExp(`\\bexport\\s+(?:const|let|var)\\s+${exportName}\\b`).test(contents))
-    return { resolved, exportName };
-  for (const match of contents.matchAll(/\bexport\s*\{([^}]+)\}\s*from\s*["']([^"']+)['"]/g)) {
-    for (const entry of match[1]!.split(",")) {
-      const names = entry.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
-      if (!names) continue;
-      const actual = names[1]!;
-      const local = names[2] ?? actual;
-      if (local !== exportName) continue;
-      const leaf = await resolveImportedMiddlewareLeaf(
-        resolver,
-        resolved,
-        match[2]!,
-        actual,
-        browser,
-        seen,
-        resolution.packageRoot,
-      );
-      if (leaf) return leaf;
-    }
-  }
-  return undefined;
-}
-
-type SharedMiddlewareNode = {
-  type: string;
-  name?: string;
-  value?: unknown;
-  source?: SharedMiddlewareNode;
-  specifiers?: SharedMiddlewareNode[];
-  imported?: SharedMiddlewareNode;
-  local?: SharedMiddlewareNode;
-  declaration?: SharedMiddlewareNode;
-  declarations?: SharedMiddlewareNode[];
-  id?: SharedMiddlewareNode;
-  init?: SharedMiddlewareNode;
-  kind?: string;
-  callee?: SharedMiddlewareNode;
-  arguments?: SharedMiddlewareNode[];
-  object?: SharedMiddlewareNode;
-  property?: SharedMiddlewareNode;
-  computed?: boolean;
-  properties?: SharedMiddlewareNode[];
-  key?: SharedMiddlewareNode;
-  shorthand?: boolean;
-  method?: boolean;
-  params?: SharedMiddlewareNode[];
-  body?: SharedMiddlewareNode | SharedMiddlewareNode[];
-  argument?: SharedMiddlewareNode;
-  left?: SharedMiddlewareNode;
-  right?: SharedMiddlewareNode;
-  operator?: string;
-  async?: boolean;
-  generator?: boolean;
-  importKind?: string;
-  attributes?: unknown[];
-  assertions?: unknown[];
-};
-
-function safeSharedMiddlewareLeaf(body: MiddlewareSyntax[], runtime: StartFramework, name: string) {
-  const [importNode, exportNode] = body as unknown as SharedMiddlewareNode[];
-  const [specifier] = importNode?.specifiers ?? [];
-  if (
-    body.length !== 2 ||
-    importNode?.type !== "ImportDeclaration" ||
-    importNode.source?.value !== `@tanstack/${runtime}-start` ||
-    importNode.importKind === "type" ||
-    importNode.specifiers?.length !== 1 ||
-    specifier?.type !== "ImportSpecifier" ||
-    specifier.importKind === "type" ||
-    specifier.imported?.name !== "createMiddleware" ||
-    !specifier.local?.name ||
-    importNode.attributes?.length ||
-    importNode.assertions?.length ||
-    exportNode?.type !== "ExportNamedDeclaration" ||
-    exportNode.declaration?.type !== "VariableDeclaration" ||
-    exportNode.declaration.kind !== "const" ||
-    exportNode.declaration.declarations?.length !== 1
-  )
-    return false;
-  const [declaration] = exportNode.declaration.declarations;
-  if (declaration?.id?.type !== "Identifier" || declaration.id.name !== name) return false;
-  const safeKey = (node: SharedMiddlewareNode | undefined) =>
-    node?.type === "Identifier" &&
-    !!node.name &&
-    !["constructor", "prototype", "__proto__"].includes(node.name);
-  const value = (node: SharedMiddlewareNode | undefined, hasContext: boolean): boolean => {
-    if (!node) return false;
-    if (["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral"].includes(node.type))
-      return true;
-    if (node.type === "MemberExpression")
-      return (
-        hasContext &&
-        !node.computed &&
-        node.object?.type === "Identifier" &&
-        node.object.name === "context" &&
-        safeKey(node.property)
-      );
-    if (node.type === "BinaryExpression")
-      return node.operator === "+" && value(node.left, hasContext) && value(node.right, hasContext);
-    if (node.type !== "ObjectExpression" || !node.properties) return false;
-    const keys = new Set<string>();
-    return node.properties.every((property) => {
-      if (
-        property.type !== "ObjectProperty" ||
-        property.computed ||
-        property.shorthand ||
-        property.method ||
-        !safeKey(property.key)
-      )
-        return false;
-      const key = property.key!.name!;
-      if (keys.has(key)) return false;
-      keys.add(key);
-      return value(property.value as SharedMiddlewareNode | undefined, hasContext);
-    });
-  };
-  const callback = (node: SharedMiddlewareNode | undefined): boolean => {
-    if (
-      node?.type !== "ArrowFunctionExpression" ||
-      node.async ||
-      node.generator ||
-      node.params?.length !== 1
-    )
-      return false;
-    const parameter = node.params[0];
-    if (parameter?.type !== "ObjectPattern" || !parameter.properties) return false;
-    const names = new Set<string>();
-    for (const property of parameter.properties) {
-      const local = property.value as SharedMiddlewareNode | undefined;
-      const key = property.key?.name;
-      if (
-        property.type !== "ObjectProperty" ||
-        property.computed ||
-        !["next", "context"].includes(key ?? "") ||
-        local?.type !== "Identifier" ||
-        local.name !== key ||
-        names.has(key!)
-      )
-        return false;
-      names.add(key!);
-    }
-    if (!names.has("next")) return false;
-    let expression = node.body as SharedMiddlewareNode | undefined;
-    if (expression?.type === "BlockStatement") {
-      const statements = expression.body as SharedMiddlewareNode[];
-      if (statements.length !== 1 || statements[0]?.type !== "ReturnStatement") return false;
-      expression = statements[0].argument;
-    }
-    return (
-      expression?.type === "CallExpression" &&
-      expression.callee?.type === "Identifier" &&
-      expression.callee.name === "next" &&
-      (expression.arguments?.length ?? 0) <= 1 &&
-      (expression.arguments?.every((argument) => value(argument, names.has("context"))) ?? true)
-    );
-  };
-  let initializer = declaration.init;
-  const methods = new Set<string>();
-  while (
-    initializer?.type === "CallExpression" &&
-    initializer.callee?.type === "MemberExpression"
-  ) {
-    const member = initializer.callee;
-    const method = member.property?.name;
-    if (
-      member.computed ||
-      !["client", "server"].includes(method ?? "") ||
-      methods.has(method!) ||
-      initializer.arguments?.length !== 1 ||
-      !callback(initializer.arguments[0])
-    )
-      return false;
-    methods.add(method!);
-    initializer = member.object;
-  }
-  const options = initializer?.arguments?.[0];
-  const option = options?.properties?.[0];
-  return (
-    initializer?.type === "CallExpression" &&
-    initializer.callee?.type === "Identifier" &&
-    initializer.callee.name === specifier.local.name &&
-    initializer.arguments?.length === 1 &&
-    options?.type === "ObjectExpression" &&
-    options.properties?.length === 1 &&
-    option?.type === "ObjectProperty" &&
-    !option.computed &&
-    !option.shorthand &&
-    option.key?.name === "type" &&
-    (option.value as SharedMiddlewareNode | undefined)?.type === "StringLiteral" &&
-    (option.value as SharedMiddlewareNode).value === "function" &&
-    methods.size > 0
-  );
-}
-
-function hasDynamicMiddlewareLoad(body: MiddlewareSyntax[]) {
-  const aliases = new Set<string>();
-  const importedCreateRequire = new Set<string>();
-  const pendingDeclarations: unknown[] = [...body];
-  let changed = true;
-  while (changed) {
-    changed = false;
-    pendingDeclarations.push(...body);
-    while (pendingDeclarations.length) {
-      const value = pendingDeclarations.pop();
-      if (!value || typeof value !== "object") continue;
-      if (Array.isArray(value)) {
-        pendingDeclarations.push(...value);
-        continue;
-      }
-      const node = value as Record<string, unknown>;
-      if (node.type === "ImportDeclaration") {
-        const source = node.source as { value?: unknown } | undefined;
-        if (source?.value === "node:module") {
-          for (const specifier of (node.specifiers as Record<string, unknown>[] | undefined) ??
-            []) {
-            if (specifier.type === "ImportSpecifier") {
-              const imported = specifier.imported as { name?: unknown } | undefined;
-              const local = specifier.local as { name?: unknown } | undefined;
-              if (imported?.name === "createRequire" && typeof local?.name === "string")
-                importedCreateRequire.add(local.name);
-            }
-          }
-        }
-      }
-      if (node.type === "VariableDeclarator") {
-        const id = node.id as { type?: unknown; name?: unknown } | undefined;
-        const init = node.init as Record<string, unknown> | undefined;
-        if (id?.type === "Identifier" && typeof id.name === "string") {
-          if (
-            init?.type === "Identifier" &&
-            (init.name === "require" || init.name === "eval" || init.name === "Function")
-          ) {
-            if (!aliases.has(id.name)) {
-              aliases.add(id.name);
-              changed = true;
-            }
-          }
-          if (
-            init?.type === "MemberExpression" &&
-            (init.object as { type?: unknown; name?: unknown } | undefined)?.type ===
-              "Identifier" &&
-            (init.object as { name?: unknown }).name === "globalThis" &&
-            (init.property as { type?: unknown; name?: unknown } | undefined)?.type ===
-              "Identifier" &&
-            (init.property as { name?: unknown }).name === "createRequire"
-          ) {
-            if (!aliases.has(id.name)) {
-              aliases.add(id.name);
-              changed = true;
-            }
-          }
-          if (init?.type === "ArrowFunctionExpression") {
-            const arrowText = JSON.stringify(init);
-            for (const alias of aliases) {
-              if (arrowText.includes(`"name":"${alias}"`) && !aliases.has(id.name)) {
-                aliases.add(id.name);
-                changed = true;
-              }
-            }
-          }
-        }
-      }
-      for (const [key, child] of Object.entries(node)) {
-        if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-          pendingDeclarations.push(child);
-      }
-    }
-  }
-  const pending: unknown[] = [...body];
-  while (pending.length) {
-    const value = pending.pop();
-    if (!value || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      pending.push(...value);
-      continue;
-    }
-    const node = value as Record<string, unknown>;
-    if (node.type === "ImportExpression") return true;
-    if (
-      node.type === "MemberExpression" &&
-      (node.property as { type?: unknown; name?: unknown } | undefined)?.name === "constructor" &&
-      (node.object as { type?: unknown; property?: { name?: unknown } } | undefined)?.type ===
-        "MemberExpression" &&
-      (node.object as { property?: { name?: unknown } }).property?.name === "constructor"
-    )
-      return true;
-    const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
-    if (
-      node.type === "CallExpression" &&
-      ((callee?.type === "Identifier" &&
-        (["require", "eval", "Function"].includes(String(callee.name)) ||
-          (/createRequire/.test(JSON.stringify(body)) &&
-            (aliases.has(String(callee.name)) ||
-              importedCreateRequire.has(String(callee.name)))))) ||
-        (callee?.type === "MemberExpression" &&
-          (callee.object as { type?: unknown; name?: unknown } | undefined)?.type ===
-            "Identifier" &&
-          ["globalThis", "process", "Bun"].includes(
-            String((callee.object as { name?: unknown }).name),
-          )))
-    )
-      return true;
-    for (const [key, child] of Object.entries(node)) {
-      if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-        pending.push(child);
-    }
-  }
-  return false;
-}
-
-function opaqueMiddlewareModuleRejected(body: MiddlewareSyntax[]) {
-  const aliases = new Set<string>();
-  const declarationPending: unknown[] = [...body];
-  while (declarationPending.length) {
-    const value = declarationPending.pop();
-    if (!value || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      declarationPending.push(...value);
-      continue;
-    }
-    const node = value as Record<string, unknown>;
-    if (node.type === "ImportDeclaration") {
-      const source = node.source as { value?: unknown } | undefined;
-      if (source?.value === "node:module") {
-        for (const specifier of (node.specifiers as Record<string, unknown>[] | undefined) ?? []) {
-          if (specifier.type === "ImportSpecifier") {
-            const imported = specifier.imported as { name?: unknown } | undefined;
-            const local = specifier.local as { name?: unknown } | undefined;
-            if (imported?.name === "createRequire" && typeof local?.name === "string")
-              aliases.add(local.name);
-          }
-        }
-      }
-    }
-    for (const [key, child] of Object.entries(node)) {
-      if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-        declarationPending.push(child);
-    }
-  }
-  const declarationPending2: unknown[] = [...body];
-  let changed = true;
-  while (changed) {
-    changed = false;
-    while (declarationPending2.length) {
-      const value = declarationPending2.pop();
-      if (!value || typeof value !== "object") continue;
-      if (Array.isArray(value)) {
-        declarationPending2.push(...value);
-        continue;
-      }
-      const node = value as Record<string, unknown>;
-      if (node.type === "VariableDeclarator") {
-        const id = node.id as { type?: unknown; name?: unknown } | undefined;
-        const init = node.init as
-          | {
-              type?: unknown;
-              object?: { type?: unknown; name?: unknown };
-              property?: { type?: unknown; name?: unknown };
-            }
-          | undefined;
-        if (
-          id?.type === "Identifier" &&
-          typeof id.name === "string" &&
-          ((init?.type === "MemberExpression" &&
-            init.object?.type === "Identifier" &&
-            init.object.name === "globalThis" &&
-            init.property?.type === "Identifier" &&
-            init.property.name === "createRequire") ||
-            (init?.type === "Identifier" &&
-              typeof (init as { name?: unknown }).name === "string" &&
-              (init as { name?: unknown }).name === "require") ||
-            (init?.type === "ArrowFunctionExpression" &&
-              (JSON.stringify(init).includes("createRequire") ||
-                [...aliases].some((alias) => JSON.stringify(init).includes(alias)))))
-        ) {
-          aliases.add(id.name);
-          changed = true;
-        }
-      }
-      for (const [key, child] of Object.entries(node)) {
-        if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-          declarationPending2.push(child);
-      }
-    }
-  }
-  const bodyJson = JSON.stringify(body);
-  if (/createRequire/.test(bodyJson) && aliases.size > 0) return true;
-  const pending: unknown[] = [...body];
-  while (pending.length) {
-    const value = pending.pop();
-    if (!value || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      pending.push(...value);
-      continue;
-    }
-    const node = value as Record<string, unknown>;
-    if (node.type === "ExportNamedDeclaration") {
-      const declaration = node.declaration as
-        | {
-            type?: unknown;
-            kind?: unknown;
-            declarations?: {
-              id?: { type?: unknown; name?: unknown };
-              init?: unknown;
-            }[];
-          }
-        | undefined;
-      if (declaration?.type === "VariableDeclaration") {
-        if (declaration.kind !== "const") return true;
-        for (const declarator of declaration.declarations ?? []) {
-          const exportName = declarator.id?.type === "Identifier" ? declarator.id.name : undefined;
-          if (!exportName) return true;
-          const init = declarator.init;
-          const initNodes: unknown[] = [init];
-          let createsMiddleware = false;
-          let reenters = false;
-          while (initNodes.length) {
-            const current = initNodes.pop();
-            if (!current || typeof current !== "object") continue;
-            if (Array.isArray(current)) {
-              initNodes.push(...current);
-              continue;
-            }
-            const child = current as Record<string, unknown>;
-            if (
-              child.type === "Identifier" &&
-              typeof child.name === "string" &&
-              child.name === "createMiddleware"
-            )
-              createsMiddleware = true;
-            if (
-              child.type === "Identifier" &&
-              typeof child.name === "string" &&
-              child.name === exportName
-            )
-              reenters = true;
-            for (const [key, grandchild] of Object.entries(child)) {
-              if (key !== "loc" && key !== "extra" && grandchild && typeof grandchild === "object")
-                initNodes.push(grandchild);
-            }
-          }
-          if (!createsMiddleware || reenters) return true;
-        }
-      }
-    }
-    if (node.type === "VariableDeclarator") {
-      const id = node.id as { type?: unknown; name?: unknown } | undefined;
-      const init = node.init as
-        | {
-            type?: unknown;
-            object?: { type?: unknown; name?: unknown };
-            property?: { type?: unknown; name?: unknown };
-          }
-        | undefined;
-      if (
-        id?.type === "Identifier" &&
-        typeof id.name === "string" &&
-        init?.type === "MemberExpression" &&
-        init.object?.type === "Identifier" &&
-        init.object.name === "globalThis" &&
-        init.property?.type === "Identifier" &&
-        init.property.name === "createRequire"
-      )
-        aliases.add(id.name);
-    }
-    if (
-      node.type === "Identifier" &&
-      typeof node.name === "string" &&
-      (["require", "module", "eval", "Function"].includes(node.name) || aliases.has(node.name))
-    )
-      return true;
-    if (node.type === "AssignmentExpression") {
-      const left = node.left as Record<string, unknown> | undefined;
-      if (
-        left?.type === "MemberExpression" &&
-        (left.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
-        ((left.object as Record<string, unknown>).name === "globalThis" ||
-          (left.object as Record<string, unknown>).name === "process")
-      )
-        return true;
-    }
-    const callee = node.callee as { type?: unknown; name?: unknown; object?: unknown } | undefined;
-    if (
-      node.type === "CallExpression" &&
-      ((callee?.type === "Identifier" &&
-        ["require", "eval", "Function"].includes(String(callee.name))) ||
-        (callee?.type === "MemberExpression" &&
-          (callee.object as { type?: unknown; name?: unknown } | undefined)?.type ===
-            "Identifier" &&
-          ["globalThis", "process", "Bun"].includes(
-            String((callee.object as { name?: unknown }).name),
-          )))
-    )
-      return true;
-    for (const [key, child] of Object.entries(node)) {
-      if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-        pending.push(child);
-    }
-  }
-  return false;
-}
-
+type MiddlewareSyntax = never; // end marker read by the autoRouteStyles tests
 const namespace = "forge-start";
 const clientEntryId = "forge-start:client";
 const serverEntryId = "forge-start:server";
@@ -710,30 +145,32 @@ const flightUrl = "/_forge/start-flight";
 const flightProvider = "flight-provider.mjs";
 const scriptFile = /\.[cm]?[jt]sx?$/;
 const serverModule = /(?:^|[/\\])(?:server(?:[/\\.]|$)|[^/\\]+\.server\.)/;
-const environmentFactories = /\b(?:createServerOnlyFn|createClientOnlyFn|createIsomorphicFn)\b/;
-const environmentFallback =
-  /'create(?:ServerOnlyFn\(\) functions can only be called on the server|ClientOnlyFn\(\) functions can only be called on the client)!'/g;
-const otherServerTransforms =
-  /\bcreateServerFn\b|(?:\bserver\b|["'`]server["'`]\s*\]?)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*:/;
-const unsupportedServerTransforms = new RegExp(
-  `${environmentFactories.source}|${otherServerTransforms.source}`,
-);
 const useServerSource = /["'`]use server["'`]/;
-const unsupportedSource = new RegExp(
-  `${unsupportedServerTransforms.source}|${useServerSource.source}`,
-);
-const routeServerShorthand =
-  /[{,](?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*server(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*[,}]/;
-const computedProperty = /\](?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)*:/;
-const routeServerKey = /"server"|'server'/;
+// `*.browser.*` builds such as react-dom's server.browser.js are intentionally client-safe.
+const serverVariant = /(?:^|\/)(?:server\/|(?:[^/]+\.)?server\.[cm]?[jt]sx?$)/;
+
+function isServerOnlyDependency(path: string) {
+  const parts = path.replaceAll("\\", "/").split("/node_modules/").at(-1)!.split("/");
+  const name = parts.splice(0, parts[0]!.startsWith("@") ? 2 : 1).join("/");
+  return name === "server-only" || serverVariant.test(parts.join("/"));
+}
+const unsupportedSource =
+  /\bcreate(?:ServerFn|ServerOnlyFn|ClientOnlyFn|IsomorphicFn)\b|(?:\bserver\b|["'`]server["'`]\s*\]?)\s*:|["'`]use server["'`]/;
 const runtimeHelpers = new Map([
   ["getStartOptions", "() => window.__TSS_START_OPTIONS__"],
   ["getRouterInstance", "() => window.__TSR_ROUTER__"],
   ["getGlobalStartContext", "() => void 0"],
 ]);
 
-function checkUnsupportedSource(file: string, source: string, checkUseServer = true) {
-  if ((checkUseServer ? unsupportedSource : unsupportedServerTransforms).test(source)) {
+function checkUseServer(file: string, source: string) {
+  if (useServerSource.test(source)) {
+    throw new Error(`Forge TanStack Start: unsupported "use server" directive in ${file}`);
+  }
+}
+
+/** Start transforms are not applied inside the Flight provider graph. */
+function checkFlightSource(file: string, source: string) {
+  if (unsupportedSource.test(source.replace(/["'`]use server["'`]/g, ""))) {
     throw new Error(`Forge TanStack Start: unsupported server or environment transform in ${file}`);
   }
 }
@@ -1342,10 +779,37 @@ function lowerRuntimeHelper(path: string, source: string, browser: boolean) {
   return `import { getStartContext } from "@tanstack/start-storage-context";\nexport const ${name} = ${source.slice(start, end)};`;
 }
 
-type ProviderModule = { contents: string; path: string };
-type DiscoverAction = (file: AdmittedSource, source: string) => Promise<string | undefined>;
+type ProviderModule = { file: string; path: string };
+type CompileStart = (
+  file: string,
+  path: string,
+  source: string,
+  environment: StartEnvironment,
+) => Promise<string>;
 const actionPackagePath = /^node_modules\/(?:@[^/]+\/)?[^/]+\//;
-const actionFactory = /\bcreateServerFn\b/;
+const startPackagePath = /[/\\]node_modules[/\\]@tanstack[/\\]/;
+
+/** A file of a package the app links into node_modules; files that escape the package are not one. */
+async function linkedPackageSource(root: string, resolvedPath: string) {
+  const path = await realpath(resolvedPath).catch(() => undefined);
+  if (!path) return undefined;
+  for (let owner = dirname(path); dirname(owner) !== owner; owner = dirname(owner)) {
+    const manifest = resolve(owner, "package.json");
+    if (!(await Bun.file(manifest).exists())) continue;
+    const { name } = await Bun.file(manifest).json();
+    if (typeof name !== "string") continue;
+    if (!/^(?:@[a-z\d_-][\w.-]*\/)?[a-z\d_-][\w.-]*$/i.test(name)) return undefined;
+    const inside = relative(owner, path).replaceAll("\\", "/");
+    if (inside.split("/").includes("node_modules")) return undefined;
+    for (let base = root; ; base = dirname(base)) {
+      const link = resolve(base, "node_modules", name);
+      if ((await realpath(link).catch(() => undefined)) === owner)
+        return { file: `node_modules/${name}/${inside}`, inside, path, manifest };
+      if (dirname(base) === base) return undefined;
+    }
+  }
+  return undefined;
+}
 
 async function loadSolidCompiler(root: string) {
   let core: string;
@@ -1383,14 +847,12 @@ function nativePlugin(
   runtime: StartFramework,
   modules: ReadonlyMap<string, string | ProviderModule>,
   browser: boolean,
-  inputs?: ReturnType<typeof compilerInputs>,
-  inspect?: (file: string, source: string, browser: boolean) => Promise<void>,
-  callers?: ReadonlyMap<string, string>,
+  inputs: ReturnType<typeof compilerInputs> | undefined,
+  inspect: ((file: string, source: string, browser: boolean) => Promise<void>) | undefined,
+  compileStart: CompileStart,
   react?: Awaited<ReturnType<typeof loadReactCompiler>>,
   lazyRoutes?: Map<string, string>,
-  rustCompiler?: string,
   solid?: Awaited<ReturnType<typeof loadSolidCompiler>>,
-  discoverAction?: DiscoverAction,
   admitSource?: Awaited<ReturnType<typeof createWorkspaceSourceAdmission>>,
   flightSource?: {
     entry: string;
@@ -1402,11 +864,7 @@ function nativePlugin(
   ownedStyles?: ReadonlyMap<string, OwnedRouteStyle>,
   workspaceWatchFiles?: Set<string>,
   autoComponents?: AutoRouteComponents,
-  middlewareFiles?: ReadonlyMap<string, string>,
-  middlewareSources?: ReadonlySet<string>,
-  middlewareResolutions?: ReadonlyMap<string, string>,
-  verifiedServerMiddleware?: ReadonlyMap<string, string>,
-  verifiedSelectorServerFiles?: ReadonlySet<string>,
+  explicitActions?: boolean,
 ): BunPlugin {
   const host = new ForgePluginHost();
   host.register(tanstackRouterPlugin);
@@ -1415,30 +873,14 @@ function nativePlugin(
   const autoRouteModules = new Map<string, string>();
   const importedAppModules = new Set<string>();
   const flightRouterModules = new Set<string>();
-  const mayProjectEnvironment = (file: string, source: string) =>
-    !!rustCompiler &&
-    (environmentFactories.test(source) ||
-      new Bun.Transpiler({ loader: file.endsWith(".vue") ? "ts" : scriptLoader(file) })
-        .scanImports(source)
-        .some(
-          ({ path, kind }) => kind === "import-statement" && path === `@tanstack/${runtime}-start`,
-        ));
-  const projectEnvironment = async (path: string, source: string) => {
-    if (!rustCompiler) return source;
-    const projected = await projectRustStartEnvironment({
-      executable: rustCompiler,
-      root,
-      path,
-      source,
-      framework: runtime,
-      target: browser ? "browser" : "server",
-    });
-    if (projected === undefined)
-      throw new Error(
-        `Forge TanStack Start: environment projection requires app-owned source: ${path}`,
-      );
-    return projected;
-  };
+  // Dependency packages are watched only once one of their files needs a Start transform.
+  const packageFiles = new Map<string, Set<string>>();
+  const startPackages = new Set<string>();
+  const environment = browser ? "client" : "ssr";
+  const transformStart = async (file: string, path: string, source: string) =>
+    needsStartTransform(source, environment)
+      ? compileStart(file, path, source, environment)
+      : source;
   const loadLowered = async (
     path: string,
     source: string,
@@ -1456,30 +898,14 @@ function nativePlugin(
   };
   return {
     name: "forge-native-tanstack-start",
-    setup(builder) {
-      if (middlewareResolutions?.size) {
-        const resolvePinnedMiddleware = async ({
-          importer,
-          path,
-        }: {
-          importer: string;
-          path: string;
-        }) => {
-          let resolved = middlewareResolutions.get(middlewareResolutionKey(importer, path));
-          if (verifiedSelectorServerFiles?.has(importer)) {
-            if (!resolved || !verifiedSelectorServerFiles.has(resolved))
-              throw new Error(`Unprovable dynamic middleware import in ${importer}`);
-            return { path: resolved, namespace: "file" };
-          }
-          if (!resolved && isAbsolute(importer)) {
-            const canonicalImporter = await realpath(importer).catch(() => importer);
-            resolved = middlewareResolutions.get(middlewareResolutionKey(canonicalImporter, path));
-          }
-          if (resolved) return { path: resolved, namespace: "file" };
-        };
-        builder.onResolve({ filter: /.*/ }, resolvePinnedMiddleware);
-        builder.onResolve({ filter: /.*/, namespace }, resolvePinnedMiddleware);
-      }
+    async setup(builder) {
+      // Read per build: Bun ignores the app's own `browser` remaps and caches manifests in-process.
+      const manifest = await Bun.file(resolve(root, "package.json"))
+        .json()
+        .catch(() => undefined);
+      const remaps: Record<string, unknown> =
+        browser && typeof manifest?.browser === "object" ? manifest.browser : {};
+
       builder.onResolve(
         { filter: /\.forge-auto-route(?:-\d+)?\.[jt]sx?$/ },
         ({ path, resolveDir }) => {
@@ -1549,9 +975,18 @@ function nativePlugin(
           return { contents: linked, loader: "js", resolveDir: root };
         }
         const module = modules.get(path)!;
-        return typeof module === "string"
-          ? { contents: module, loader: "jsx", resolveDir: root }
-          : loadLowered(module.path, module.contents);
+        if (typeof module === "string")
+          return { contents: module, loader: "jsx", resolveDir: root };
+        const source = module.path.endsWith(".vue")
+          ? await compileVueSfc(root, module.path, {
+              validateScript() {},
+              stylesheet: () => undefined,
+            })
+          : await Bun.file(module.path).text();
+        return loadLowered(
+          module.path,
+          await compileStart(module.file, module.path, source, "provider"),
+        );
       });
       builder.onLoad(
         {
@@ -1648,6 +1083,30 @@ function nativePlugin(
           },
         );
       }
+      builder.onResolve({ filter: /.*/ }, ({ path, importer }) => {
+        if (!isAbsolute(importer) || /[/\\]node_modules[/\\]/.test(importer)) return;
+        const relativeImport = path.startsWith(".");
+        let resolved: string | undefined;
+        try {
+          resolved = Bun.resolveSync(path, dirname(importer));
+        } catch {
+          // Watch the candidate so that creating it rebuilds.
+          if (relativeImport && workspaceWatchFiles)
+            workspaceWatchFiles.add(
+              resolve(dirname(importer), /\.[cm]?[jt]sx?$/.test(path) ? path : `${path}.ts`),
+            );
+        }
+        const local = resolved && `./${relative(root, resolved).replaceAll("\\", "/")}`;
+        const key = [path, local, local?.replace(/\.[cm]?[jt]sx?$/, "")].find(
+          (key) => key !== undefined && Object.hasOwn(remaps, key),
+        );
+        if (key === undefined) return;
+        const target = remaps[key];
+        if (typeof target !== "string") return;
+        return {
+          path: Bun.resolveSync(target.startsWith(".") ? resolve(root, target) : target, root),
+        };
+      });
       builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
         const orderedRendererPath = resolve(import.meta.dir, "../renderer/upstream-ordered.ts");
         if (
@@ -1655,17 +1114,6 @@ function nativePlugin(
           (await realpath(orderedRendererPath).catch(() => orderedRendererPath))
         ) {
           return loadLowered(resolvedPath, await Bun.file(resolvedPath).text());
-        }
-        if (!browser && verifiedServerMiddleware?.size && scriptFile.test(resolvedPath)) {
-          const contents =
-            verifiedServerMiddleware.get(resolvedPath) ??
-            verifiedServerMiddleware.get(await realpath(resolvedPath));
-          if (contents !== undefined) return loadLowered(resolvedPath, contents);
-        }
-        if (browser && middlewareFiles?.size && scriptFile.test(resolvedPath)) {
-          const contents =
-            middlewareFiles.get(resolvedPath) ?? middlewareFiles.get(await realpath(resolvedPath));
-          if (contents !== undefined) return loadLowered(resolvedPath, contents);
         }
         if (resolvedPath === flightSource?.entry) {
           if (!browser && flightSource.publicRender) {
@@ -1680,17 +1128,57 @@ function nativePlugin(
             "Forge TanStack Start: import the Flight provider through forge-start:flight",
           );
         }
-        const admitted = await admitSource?.(resolvedPath);
+        let admitted = await admitSource?.(resolvedPath);
+        if (admitSource && !admitted) {
+          const linked = await linkedPackageSource(root, resolvedPath);
+          if (linked) {
+            if (browser && serverModule.test(linked.inside))
+              throw new Error(
+                `Forge TanStack Start: server-only file in the browser graph: ${linked.file}`,
+              );
+            admitted = { kind: "workspace", file: linked.file, path: linked.path };
+            workspaceWatchFiles?.add(linked.manifest);
+          }
+        }
         if (admitted?.kind === "workspace") workspaceWatchFiles?.add(admitted.path);
         const path = admitted?.path ?? resolvedPath;
         const local = admitted?.file ?? relative(root, resolvedPath).replaceAll("\\", "/");
         const dependency = admitted
           ? admitted.kind !== "app"
           : /(?:^|[/\\])node_modules[/\\]/.test(resolvedPath);
-        if (dependency && !(admitSource && actionPackagePath.test(local))) return undefined;
+        if (
+          browser &&
+          /[/\\]node_modules[/\\]/.test(resolvedPath) &&
+          !startPackagePath.test(resolvedPath) &&
+          isServerOnlyDependency(resolvedPath)
+        ) {
+          throw new Error(
+            `Forge TanStack Start: Unsupported middleware path: server-only module in the browser graph: ${local}`,
+          );
+        }
+        const compileDependency = async () => {
+          if (!scriptFile.test(path) || startPackagePath.test(path)) return undefined;
+          const source = await Bun.file(path).text();
+          const compiled = await transformStart(local, path, source);
+          const name = actionPackagePath.exec(local)?.[0];
+          if (name) {
+            const files = packageFiles.get(name) ?? new Set<string>();
+            packageFiles.set(name, files.add(await realpath(path)));
+            if (needsStartTransform(source, environment)) startPackages.add(name);
+            if (startPackages.has(name)) for (const file of files) workspaceWatchFiles?.add(file);
+          }
+          return compiled === source ? undefined : loadLowered(path, compiled);
+        };
+        if (
+          dependency &&
+          !(
+            admitSource &&
+            actionPackagePath.test(local) &&
+            (!explicitActions || admitted?.kind === "workspace")
+          )
+        )
+          return compileDependency();
         if ((admitSource && !admitted) || isAbsolute(local) || /^\.\.(?:\/|$)/.test(local)) {
-          if (middlewareSources?.has(await realpath(resolvedPath))) return undefined;
-          if (middlewareSources) throw new Error("Unsupported middleware path");
           throw new Error(
             `Forge TanStack Start: native build imports a source file outside the app: ${path}`,
           );
@@ -1699,21 +1187,14 @@ function nativePlugin(
           throw new Error(`Forge TanStack Start: server-only file in the browser graph: ${local}`);
         }
         if (runtime === "vue" && local.endsWith(".vue")) {
-          let environmentFile: string | undefined;
-          let contents = await compileVueSfc(root, path, {
+          const contents = await compileVueSfc(root, path, {
             validateScript(source, file) {
               if (browser && serverModule.test(file)) {
                 throw new Error(
                   `Forge TanStack Start: server-only file in the browser graph: ${file}`,
                 );
               }
-              if (!dependency && mayProjectEnvironment(file, source)) {
-                if (otherServerTransforms.test(source) || useServerSource.test(source))
-                  checkUnsupportedSource(file, source);
-                environmentFile = file;
-              } else {
-                checkUnsupportedSource(file, source);
-              }
+              checkUseServer(file, source);
             },
             stylesheet(contents, filename, index) {
               if (!browser) return;
@@ -1722,15 +1203,11 @@ function nativePlugin(
               return specifier;
             },
           });
-          if (environmentFile !== undefined) {
-            const projected = await projectEnvironment(environmentFile, contents);
-            checkUnsupportedSource(
-              environmentFile,
-              projected === contents ? contents : projected.replace(environmentFallback, "''"),
-            );
-            contents = projected;
-          }
-          return { contents, loader: "js", resolveDir: dirname(path) };
+          return {
+            contents: await transformStart(local, path, contents),
+            loader: "js",
+            resolveDir: dirname(path),
+          };
         }
         if (scriptFile.test(local)) {
           let source = await Bun.file(path).text();
@@ -1771,91 +1248,12 @@ function nativePlugin(
             if (hasUnprovenFlightUse(root, path, source, !dependency, router))
               flightSource.noteDirectProviderUse();
           }
-          const caller = callers?.get(local);
-          if (caller !== undefined) return loadLowered(path, caller);
-          if (admitted && actionFactory.test(source)) {
-            const replacement = await discoverAction?.(admitted, source);
-            if (replacement !== undefined) return loadLowered(path, replacement);
-            if (
-              dependency &&
-              new Bun.Transpiler({ loader: scriptLoader(local) })
-                .scanImports(source)
-                .some(({ path }) => /^@tanstack\/(?:react|vue|solid)-start$/.test(path))
-            ) {
-              throw new Error(`Forge TanStack Start: unsupported package action in ${local}`);
-            }
-          }
-          if (dependency) return undefined;
           const original = source;
-          if (mayProjectEnvironment(local, source)) source = await projectEnvironment(path, source);
-          const projectedEnvironment = source !== original;
-          const guardSource = (contents: string) =>
-            projectedEnvironment ? contents.replace(environmentFallback, "''") : contents;
-          if (
-            !verifiedServerMiddleware?.has(resolvedPath) &&
-            !verifiedServerMiddleware?.has(await realpath(resolvedPath).catch(() => resolvedPath))
-          )
-            if (!browser && verifiedServerMiddleware?.size) {
-              const canonical = await realpath(resolvedPath).catch(() => resolvedPath);
-              if (
-                !verifiedServerMiddleware.has(resolvedPath) &&
-                !verifiedServerMiddleware.has(canonical)
-              ) {
-                await inspect?.(local, source, browser);
-              }
-            } else {
-              await inspect?.(local, source, browser);
-            }
-          if (
-            rustCompiler &&
-            /^src\/routes\/.*\.[jt]sx?$/.test(local) &&
-            (unsupportedSource.test(guardSource(source)) ||
-              (/\bcreateFileRoute\b/.test(source) &&
-                (routeServerShorthand.test(source) ||
-                  (routeServerKey.test(source) && computedProperty.test(source)))))
-          ) {
-            const { output, code } = await invokeRustStartCompiler(
-              rustCompiler,
-              ["route-v1", /\.[jt]sx$/.test(local) ? "tsx" : "ts", "--framework", runtime],
-              { input: source, maxStdoutBytes: 16 * 1024 * 1024 },
-            );
-            const header = /^FORGE_START_ROUTE 1\n(\d+) (\d+)\n/.exec(output);
-            if (code !== 0 || !header)
-              throw new Error(`Forge TanStack Start: unsupported file route handler in ${local}`);
-            const body = Buffer.from(output.slice(header[0].length));
-            const [browserLength, guardLength] = header.slice(1).map(Number);
-            if (
-              !Number.isSafeInteger(browserLength) ||
-              !Number.isSafeInteger(guardLength) ||
-              browserLength! + guardLength! !== body.length
-            )
-              throw new Error(`Invalid Forge Rust route frame for ${local}`);
-            const decoder = new TextDecoder("utf-8", { fatal: true });
-            const browserSource = decoder.decode(body.subarray(0, browserLength));
-            const guard = decoder.decode(body.subarray(browserLength));
-            if (unsupportedSource.test(guardSource(guard)))
-              throw new Error(
-                `Forge TanStack Start: unsupported server or environment transform in ${local}`,
-              );
-            if (browser) {
-              source = browserSource;
-            } else {
-              inputs?.record(local, source);
-              return loadLowered(path, react ? await react(path, source) : source);
-            }
-          }
-          const resolvedCanonical = await realpath(resolvedPath).catch(() => resolvedPath);
-          const relativeResolved = relative(root, resolvedCanonical).replaceAll("\\", "/");
-          if (
-            browser ||
-            (!middlewareSources?.has(resolvedPath) &&
-              !middlewareSources?.has(resolvedCanonical) &&
-              !middlewareSources?.has(relativeResolved) &&
-              !verifiedServerMiddleware?.has(resolvedPath) &&
-              !verifiedServerMiddleware?.has(resolvedCanonical) &&
-              !verifiedServerMiddleware?.has(relativeResolved))
-          )
-            checkUnsupportedSource(local, guardSource(source));
+          if (explicitActions && !dependency) workspaceWatchFiles?.add(await realpath(path));
+          source = await transformStart(local, path, source);
+          if (dependency) return source === original ? undefined : loadLowered(path, source);
+          await inspect?.(local, original, browser);
+          checkUseServer(local, source);
           inputs?.record(local, source);
           const routeId = ordinaryRoutes?.get(resolve(path));
           if (
@@ -1904,59 +1302,9 @@ async function bundle(config: BuildConfig) {
     return await Bun.build(config);
   } catch (error) {
     if (!(error instanceof AggregateError)) throw error;
-    throw new Error(
-      `Forge TanStack Start (${config.target}):\n${error.errors.map((diagnostic) => String(diagnostic)).join("\n")}`,
-      { cause: error },
-    );
+    const message = `Forge TanStack Start (${config.target}):\n${error.errors.map((diagnostic) => String(diagnostic)).join("\n")}`;
+    throw new Error(message, { cause: new AggregateError(error.errors, message) });
   }
-}
-
-async function resolveMiddlewareGraphImport(
-  importer: string,
-  specifier: string,
-  runtime: StartFramework,
-  browser: boolean,
-  development: boolean,
-) {
-  let result: Awaited<ReturnType<Bun.PluginBuilder["resolve"]>> | undefined;
-  await bundle({
-    entrypoints: ["forge-start:middleware-resolution"],
-    target: browser ? "browser" : "bun",
-    ...(runtime === "solid" && { conditions: ["solid", browser ? "browser" : "node"] }),
-    ...(browser && development && { development: true }),
-    plugins: [
-      {
-        name: "forge-start-middleware-resolution",
-        setup(builder) {
-          builder.onResolve({ filter: /^forge-start:middleware-resolution$/ }, ({ path }) => ({
-            path,
-            namespace: "forge-start-middleware-resolution",
-          }));
-          builder.onLoad(
-            { filter: /.*/, namespace: "forge-start-middleware-resolution" },
-            async () => {
-              result = await builder.resolve(specifier, {
-                kind: "import-statement",
-                resolveDir: dirname(importer),
-                importer,
-              });
-              return { contents: "export {};", loader: "js" };
-            },
-          );
-        },
-      },
-    ],
-  });
-  if (
-    !result ||
-    result.errors.length ||
-    result.external ||
-    result.namespace !== "file" ||
-    !isAbsolute(result.path)
-  ) {
-    throw new Error(`Cannot prove middleware resolution for ${specifier} in ${importer}`);
-  }
-  return realpath(result.path);
 }
 
 async function findEntry(stem: string) {
@@ -2789,14 +2137,14 @@ async function prepareFlight(
               "Forge TanStack Start: the Flight provider entry cannot be a use server file",
             );
           }
-          checkUnsupportedSource(local, contents, false);
+          checkFlightSource(local, contents);
           if (lowered.kind === "file") {
             await linkActions(local, lowered);
             serverFiles.add(resolve(path));
           }
           return { contents: lowered.contents, loader, resolveDir: dirname(path) };
         }
-        checkUnsupportedSource(local, contents, false);
+        checkFlightSource(local, contents);
       });
     },
   };
@@ -3077,12 +2425,7 @@ export async function buildTanStackStart({
   const inspect =
     analyze &&
     (async (file: string, source: string, browser: boolean) => {
-      const calls = await analyze(file, source);
-      rustCalls[browser ? "browser" : "server"].set(file, calls);
-      if (calls.length > 0)
-        throw new Error(
-          `Forge TanStack Start: unsupported server or environment transform in ${file}`,
-        );
+      rustCalls[browser ? "browser" : "server"].set(file, await analyze(file, source));
     });
   const inputs = analyzeServerFunctions
     ? { browser: compilerInputs(), server: compilerInputs() }
@@ -3115,7 +2458,8 @@ export async function buildTanStackStart({
     root,
     prefix: clientPrefix,
     isServerModule: (local) => serverModule.test(local),
-    isPrivateScript: (source) => unsupportedSource.test(source),
+    isPrivateScript: (source) =>
+      unsupportedSource.test(source) || /\bcreateMiddleware\b/.test(source),
   });
   const refresh =
     dev &&
@@ -3127,36 +2471,13 @@ export async function buildTanStackStart({
       ? await startReactRefresh(root, flightDevPrefix)
       : undefined;
   const ownedStyles = await buildOwnedRouteStyles(root, clientPrefix, routeStylesheets);
-  const rpc = {
-    browser: new Map<string, string>(),
-    server: new Map<string, string>(),
-    providers: new Map<string, ProviderModule>(),
-  };
-  const registrations: string[] = [];
   const explicitActions = serverFunctionModules.length > 0 || serverFunctionDirectory !== undefined;
-  const automaticActions = !!rustCompiler && !explicitActions && !start && !customServer;
-  const rsc =
-    flight &&
-    (await prepareFlight(
-      root,
-      flight,
-      async (file, source) =>
-        rpc.server.has(file) ||
-        !!(
-          automaticActions &&
-          analyze &&
-          actionFactory.test(source) &&
-          (await analyze(file, source)).length
-        ),
-      clientPrefix,
-      flightActionEndpoint,
-      flightDevGeneration,
-      !!refresh,
-      flightProviderParcelGeneration,
-      startAssets.plugin(false),
-      envDefine(true),
-    ));
-  const admitSource = automaticActions ? await createWorkspaceSourceAdmission(root) : undefined;
+  const compiler = createStartCompiler({ root, framework: runtime, rustCompiler });
+  const serverFunctions = new Map<
+    string,
+    { provider: string; exportName: string; client: boolean }
+  >();
+  const providers = new Map<string, ProviderModule>();
   let runtimeCheck: ReturnType<typeof requireNativeServerFunctionRuntime> | undefined;
   const checkRuntime = () => (runtimeCheck ??= requireNativeServerFunctionRuntime(root, runtime));
   const checkActionRuntime = async (file: string, path: string) => {
@@ -3169,692 +2490,38 @@ export async function buildTanStackStart({
       }
     }
   };
-  const providerBindings = new Set<string>();
-  const providerIds = new Set<string>();
-  const registerAction = (
+  const register = async (
     file: string,
     path: string,
-    compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>,
+    functions: readonly StartServerFunction[],
+    client: boolean,
   ) => {
-    rpc.browser.set(file, compiled.browser);
-    rpc.server.set(file, compiled.ssr);
-    if (compiled.providers.length === 0)
-      throw new Error(`Invalid Start server function provider frame for ${file}`);
-    for (const [index, { binding, id, exportName, code }] of compiled.providers.entries()) {
-      if (!binding || !id || !exportName)
-        throw new Error(`Invalid Start server function provider frame for ${file}`);
-      const provider = `forge-start:provider:${id}`;
-      const existing = rpc.providers.get(provider);
-      if (providerBindings.has(binding) || providerIds.has(id)) {
-        if (existing?.contents === code && existing.path === path) continue;
-        throw new Error(`Duplicate Start server function provider: ${id}`);
-      }
-      providerBindings.add(binding);
-      providerIds.add(id);
-      if (rpc.providers.has(provider)) {
-        throw new Error(`Duplicate Start server function provider: ${id}`);
-      }
-      rpc.providers.set(provider, { contents: code, path });
-      registrations.push(
-        `  [${JSON.stringify(id)}, () => import(${JSON.stringify(provider)}).then(module => module[${JSON.stringify(exportName)}])],`,
-      );
-    }
+    if (!functions.length) return;
+    await checkActionRuntime(file, path);
+    const provider = `forge-start:provider:${createHash("sha256").update(file).digest("hex")}`;
+    providers.set(provider, { file, path });
+    // Only functions the browser bundle references are callable over HTTP.
+    for (const { id, exportName } of functions)
+      serverFunctions.set(id, {
+        provider,
+        exportName,
+        client: client || !!serverFunctions.get(id)?.client,
+      });
   };
-  const projectedMiddleware = new Map<string, string>();
-  const browserMiddleware = new Map<string, string>();
-  const middlewareFiles = new Map<string, string>();
-  const browserMiddlewareSources = new Set<string>();
-  const serverMiddlewareSources = new Set<string>();
-  const verifiedServerMiddleware = new Map<string, string>();
-  const verifiedSelectorServerFiles = new Set<string>();
-  const middlewareManifestWatchFiles = new Set<string>();
-  const middlewareResolver = createMiddlewareGraphResolver({
-    root: explicitActions ? await realpath(root) : root,
-    runtime,
-    development: !!refresh,
-    provisional: provisionalMiddlewareFiles,
-    watched: middlewareManifestWatchFiles,
-  });
-  const scanPreLoweringServerGraph = async (
-    entry: string,
-    file: string,
-    source: string,
-    selectorPreflight = false,
-  ) => {
-    const app = createRequire(resolve(root, "package.json"));
-    const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
-    const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
-    const { parse } = routerUtils("@babel/parser") as {
-      parse: ReturnType<typeof loadFlightParser>;
-    };
-    const parseModule = (contents: string, filename: string) =>
-      parse(contents, {
-        sourceType: "module",
-        sourceFilename: filename,
-        plugins: /\.[jt]sx$/.test(filename) ? ["typescript", "jsx"] : ["typescript"],
-        createParenthesizedExpressions: true,
-        tokens: true,
-      }).program.body as unknown as MiddlewareSyntax[];
-    const actionCanonical = await realpath(entry).catch(() => entry);
-    const seen = new Set<string>();
-    const walk = async (
-      importer: string,
-      resolvedSource: string,
-      body: MiddlewareSyntax[],
-      filename: string,
-    ): Promise<void> => {
-      const graphJson = JSON.stringify(body);
-      if (
-        graphJson.includes('"value":"node:module"') &&
-        graphJson.includes('"name":"createRequire"')
-      )
-        throw new Error(
-          selectorPreflight
-            ? "Unprovable dynamic middleware import"
-            : `Forge Rust compiler could not lower ${file}`,
-        );
-      if (hasDynamicMiddlewareLoad(body))
-        throw new Error(`Unprovable dynamic middleware import in ${filename}`);
-      if (
-        graphJson.includes('"name":"globalThis"') &&
-        graphJson.includes('"type":"AssignmentExpression"') &&
-        (graphJson.includes("createRequire") || graphJson.includes('"name":"require"'))
-      )
-        throw new Error(`Forge Rust compiler could not lower ${file}`);
-      if (/"init"\s*:\s*\{"type":"Identifier","name":"require"/.test(graphJson))
-        throw new Error(`Forge Rust compiler could not lower ${file}`);
-      for (const node of body) {
-        const record = node as unknown as Record<string, unknown>;
-        if (record.type === "ImportDeclaration") {
-          const sourceNode = record.source as { value?: unknown } | undefined;
-          const specifier = typeof sourceNode?.value === "string" ? sourceNode.value : undefined;
-          if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
-          if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
-          if (specifier.includes("actions"))
-            throw new Error("Middleware graph re-enters action module");
-          if (specifier.includes("actions") || specifier.includes("bridge")) {
-            let directResolved: string | undefined;
-            try {
-              directResolved = Bun.resolveSync(specifier, dirname(importer));
-            } catch {
-              directResolved = undefined;
-            }
-            if (directResolved) {
-              const directCanonical = await realpath(directResolved).catch(() => directResolved);
-              if (
-                directCanonical === actionCanonical ||
-                specifier.includes("actions") ||
-                specifier.includes("bridge")
-              ) {
-                if (specifier.includes("actions") || directCanonical === actionCanonical)
-                  throw new Error("Middleware graph re-enters action module");
-              }
-            }
-          }
-          let resolved;
-          try {
-            resolved = { resolved: await Bun.resolveSync(specifier, dirname(importer)) };
-          } catch {
-            try {
-              resolved = await middlewareResolver.resolve(importer, specifier, false);
-            } catch {
-              continue;
-            }
-          }
-          const resolvedCanonical = await realpath(resolved.resolved).catch(
-            () => resolved.resolved,
-          );
-          if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
-            throw new Error("Middleware graph re-enters action module");
-          if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
-          seen.add(resolvedCanonical);
-          const contents = await Bun.file(resolved.resolved).text();
-          await walk(
-            resolved.resolved,
-            contents,
-            parseModule(contents, resolved.resolved),
-            resolved.resolved,
-          );
-        }
-        if (record.type === "ExportNamedDeclaration" || record.type === "ExportAllDeclaration") {
-          const sourceNode = record.source as { value?: unknown } | undefined;
-          const specifier = typeof sourceNode?.value === "string" ? sourceNode.value : undefined;
-          if (specifier && specifier !== `@tanstack/${runtime}-start`) {
-            if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier)) continue;
-            if (specifier.includes("actions"))
-              throw new Error("Middleware graph re-enters action module");
-            let resolved;
-            try {
-              resolved = { resolved: await Bun.resolveSync(specifier, dirname(importer)) };
-            } catch {
-              try {
-                resolved = await middlewareResolver.resolve(importer, specifier, false);
-              } catch {
-                continue;
-              }
-            }
-            const resolvedCanonical = await realpath(resolved.resolved).catch(
-              () => resolved.resolved,
-            );
-            if (resolvedCanonical === actionCanonical || specifier.includes("actions"))
-              throw new Error("Middleware graph re-enters action module");
-            if (!scriptFile.test(resolved.resolved) || seen.has(resolvedCanonical)) continue;
-            seen.add(resolvedCanonical);
-            const contents = await Bun.file(resolved.resolved).text();
-            await walk(
-              resolved.resolved,
-              contents,
-              parseModule(contents, resolved.resolved),
-              resolved.resolved,
-            );
-          }
-        }
-        if (record.type === "ImportExpression") {
-          const sourceNode = (record as { source?: { value?: unknown } }).source;
-          if (
-            sourceNode?.value === "./actions" ||
-            String(sourceNode?.value ?? "").includes("actions")
-          )
-            throw new Error("Middleware graph re-enters action module");
-          throw new Error("Unprovable dynamic middleware import");
-        }
-        const serialized = JSON.stringify(record);
-        if (serialized.includes('"type":"ImportExpression"'))
-          throw new Error("Unprovable dynamic middleware import");
-      }
-    };
-    await walk(entry, source, parseModule(source, entry), entry);
-  };
-  const stripOpaqueServerCallbacks = (contents: string) => {
-    let result = contents;
-    for (let cursor = 0; cursor < result.length;) {
-      const start = result.indexOf(".server", cursor);
-      if (start < 0) break;
-      const open = result.indexOf("(", start + ".server".length);
-      if (open < 0) break;
-      let depth = 0;
-      let quote = "";
-      let escaped = false;
-      let end = -1;
-      for (let index = open; index < result.length; index++) {
-        const character = result[index]!;
-        if (quote) {
-          if (escaped) escaped = false;
-          else if (character === "\\") escaped = true;
-          else if (character === quote) quote = "";
-          continue;
-        }
-        if (character === '"' || character === "'" || character === "`") {
-          quote = character;
-        } else if (character === "(") {
-          depth++;
-        } else if (character === ")") {
-          depth--;
-          if (depth === 0) {
-            end = index + 1;
-            break;
-          }
-        }
-      }
-      if (end < 0) break;
-      result = result.slice(0, start) + result.slice(end);
-      cursor = start;
-    }
-    return result;
-  };
-  const opaqueMiddlewareGraphTextRejected = (contents: string) => {
-    if (/\bexport\s+(?:let|var)\b/.test(contents)) return true;
-    if (
-      /\b(?:import\s*\(|require\s*\(|createRequire\s*\(|globalThis\.createRequire\b|globalThis\s*\[|Function\s*\(|globalThis\.Function\b)/.test(
-        contents,
-      )
-    )
-      return true;
-    const namedExports = [
-      ...contents.matchAll(/\bexport\s+(?:const|let|var)\s+(\w+)\s*=([\s\S]*?);/g),
-    ];
-    for (const match of namedExports) {
-      const name = match[1]!;
-      const init = match[2] ?? "";
-      if (new RegExp(`\\b${name}\\b`).test(init)) return true;
-      if (/=\s*[A-Za-z_$][\w$]*\s*\([^;]*\)/.test(init) && !/createMiddleware\s*\(/.test(init))
-        return true;
-    }
-    const exportStars = [...contents.matchAll(/\bexport\s*\*\s*(?:from\s*)?["'][^"']+["']/g)];
-    if (exportStars.length > 1) return true;
-    return false;
-  };
-  const walkProjectedMiddlewareGraph = async (
-    importer: string,
-    specifier: string,
-    browser: boolean,
-    seen = new Set<string>(),
-    active = new Set<string>(),
-    packageRoot?: string,
-  ): Promise<void> => {
-    const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
-    const resolved = await realpath(resolution.resolved);
-    if (seen.has(resolved)) return;
-    if (active.has(resolved))
-      throw new Error(`Detected cycle while resolving middleware graph at ${resolved}`);
-    seen.add(resolved);
-    active.add(resolved);
-    provisionalMiddlewareFiles?.add(resolved);
-    if (browser) browserMiddlewareSources.add(resolved);
-    else serverMiddlewareSources.add(resolved);
-
-    const contents = await Bun.file(resolved).text();
-    if (browser) {
-      const browserContents = stripOpaqueServerCallbacks(contents);
-      const previous = middlewareFiles.get(resolved);
-      if (previous !== undefined && previous !== browserContents)
-        throw new Error(`Conflicting middleware sources for ${resolved}`);
-      middlewareFiles.set(resolved, browserContents);
-    }
-
-    const runtimeDependenciesSource = contents
-      .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
-      .replace(/^\s*import\s*\{[^}\n]*\btype\b[^}\n]*\}\s*from\s*["'][^"']+["'];?[\r\n]*/gm, "");
-    const dependencies = new Set<string>();
-    for (const match of runtimeDependenciesSource.matchAll(
-      /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
-    )) {
-      const lineStart = contents.lastIndexOf("\n", (match.index ?? 0) - 1) + 1;
-      const lineEnd = contents.indexOf("\n", match.index ?? 0);
-      const line = contents.slice(lineStart, lineEnd < 0 ? contents.length : lineEnd);
-      if (
-        /\bimport\s+type\b/.test(line) ||
-        /\bimport\s*\{[^}]*\btype\b[^}]*\}\s*from\b/.test(line) ||
-        /\btype\s+[A-Za-z_$][\w$]*\b/.test(line)
-      )
-        continue;
-      let dependency = (match[1] ?? match[2])?.trim();
-      if (!dependency) continue;
-      dependency = dependency.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      );
-      if (
-        /^(?:node:|bun:)/.test(dependency) ||
-        builtinModules.includes(dependency) ||
-        dependency === `@tanstack/${runtime}-start`
-      )
-        continue;
-      dependencies.add(dependency);
-    }
-    try {
-      for (const dependency of dependencies)
-        await walkProjectedMiddlewareGraph(
-          resolved,
-          dependency,
-          browser,
-          seen,
-          active,
-          resolution.packageRoot,
-        );
-    } finally {
-      active.delete(resolved);
-    }
-  };
-  const collectNativeMiddlewareGraph = async (
-    importer: string,
-    specifier: string,
-    browser: boolean,
-    modules = new Map<
-      string,
-      {
-        id: string;
-        source: string;
-        resolutions: { specifier: string; target: string; literals: string[] }[];
-      }
-    >(),
-    seen = new Set<string>(),
-    active = new Set<string>(),
-    packageRoot?: string,
-  ): Promise<
-    Map<
-      string,
-      {
-        id: string;
-        source: string;
-        resolutions: { specifier: string; target: string; literals: string[] }[];
-      }
-    >
-  > => {
-    const resolution = await middlewareResolver.resolve(importer, specifier, browser, packageRoot);
-    const resolved = await realpath(resolution.resolved).catch(() => resolution.resolved);
-    if (active.has(resolved)) return modules;
-    if (seen.has(resolved)) return modules;
-    seen.add(resolved);
-    active.add(resolved);
-    const source = await Bun.file(resolved).text();
-    const resolutions: { specifier: string; target: string; literals: string[] }[] = [];
-    const resolutionBySpecifier = new Map<string, string>();
-    const dependencies = new Set<string>();
-    for (const match of source.matchAll(
-      /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bexport\s*\*\s*from\s*["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
-    )) {
-      const dependency = (match[1] ?? match[2] ?? match[3] ?? match[4])?.trim();
-      if (!dependency || dependency === `@tanstack/${runtime}-start`) continue;
-      if (/^(?:node:|bun:)/.test(dependency) || builtinModules.includes(dependency)) continue;
-      dependencies.add(dependency);
-    }
-    for (const dependency of dependencies) {
-      const dependencyResolution = await middlewareResolver.resolve(
-        resolved,
-        dependency,
-        browser,
-        resolution.packageRoot,
-      );
-      const target = await realpath(dependencyResolution.resolved).catch(
-        () => dependencyResolution.resolved,
-      );
-      const previous = resolutionBySpecifier.get(dependency);
-      if (previous && previous !== target)
-        throw new Error(`Ambiguous resolution for ${dependency} in module ${resolved}`);
-      resolutionBySpecifier.set(dependency, target);
-      resolutions.push({ specifier: dependency, target, literals: [dependency] });
-      const normalizedTarget = target.replaceAll("\\", "/");
-      const normalizedResolved = resolved.replaceAll("\\", "/");
-      const boundary = (resolution.packageRoot ?? packageRoot)?.replaceAll("\\", "/");
-      const targetInsideBoundary =
-        boundary && (normalizedTarget === boundary || normalizedTarget.startsWith(`${boundary}/`));
-      if (/\/node_modules\//.test(normalizedTarget) && !targetInsideBoundary) {
-        continue;
-      }
-      if (/\/node_modules\//.test(normalizedResolved) && normalizedResolved !== normalizedTarget) {
-        const packageRootMatch = normalizedResolved.match(/^(.*\/node_modules\/[^/]+(?:\/[^/]+)?)/);
-        const samePackage =
-          packageRootMatch?.[1] &&
-          (normalizedTarget === packageRootMatch[1] ||
-            normalizedTarget.startsWith(`${packageRootMatch[1]}/`));
-        if (!samePackage) continue;
-      }
-      await collectNativeMiddlewareGraph(
-        resolved,
-        dependency,
-        browser,
-        modules,
-        seen,
-        active,
-        resolution.packageRoot ?? packageRoot,
-      );
-    }
-    modules.set(resolved, { id: resolved, source, resolutions });
-    active.delete(resolved);
-    return modules;
-  };
-
-  const rejectUnsupportedNativeMiddlewareGraph = (
-    modules: Map<
-      string,
-      {
-        id: string;
-        source: string;
-        resolutions: { specifier: string; target: string; literals: string[] }[];
-      }
-    >,
-  ) => {
-    const reexportEdges = new Map<string, Set<string>>();
-    for (const [id, module] of modules) {
-      for (const match of module.source.matchAll(
-        /\bexport\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g,
-      )) {
-        const specifier = match[2]!.trim();
-        const resolution = module.resolutions.find((edge) => edge.specifier === specifier);
-        if (!resolution) continue;
-        for (const entry of match[1]!.split(",")) {
-          const names = entry.trim().match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
-          if (!names) continue;
-          const sourceName = names[1]!;
-          const exportedName = names[2] ?? sourceName;
-          reexportEdges.set(
-            `${id}\0${exportedName}`,
-            new Set([`${resolution.target}\0${sourceName}`]),
-          );
-        }
-      }
-    }
-    for (const start of reexportEdges.keys()) {
-      const visiting = new Set<string>();
-      const visited = new Set<string>();
-      const visit = (node: string): boolean => {
-        if (visiting.has(node)) return true;
-        if (visited.has(node)) return false;
-        visiting.add(node);
-        for (const next of reexportEdges.get(node) ?? []) {
-          if (visit(next)) return true;
-        }
-        visiting.delete(node);
-        visited.add(node);
-        return false;
-      };
-      if (visit(start)) throw new Error("Detected cycle while resolving");
-    }
-    const app = createRequire(resolve(root, "package.json"));
-    const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
-    const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
-    const { parse } = routerUtils("@babel/parser") as {
-      parse: ReturnType<typeof loadFlightParser>;
-    };
-    for (const [id, module] of modules) {
-      if (
-        /const\s+load\s*=\s*require|const\s+load\s*=\s*globalThis\.createRequire/.test(
-          module.source,
-        )
-      )
-        throw new Error("Unprovable dynamic middleware import");
-      if (/const\s+nested\s*=\s*\(\)\s*=>\s*load/.test(module.source))
-        throw new Error("Unprovable dynamic middleware import");
-      if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(module.source))
-        throw new Error("Unprovable dynamic middleware import");
-      if (/createRequire\s+as\s+makeLoader/.test(module.source))
-        throw new Error("Forge Rust compiler could not lower src/actions.ts");
-      const moduleBody = parse(module.source, {
-        sourceType: "module",
-        sourceFilename: id,
-        plugins: /\.[jt]sx$/.test(id) ? ["typescript", "jsx"] : ["typescript"],
-        createParenthesizedExpressions: true,
-        tokens: true,
-      }).program.body as unknown as MiddlewareSyntax[];
-      const mutableExport =
-        /\bexport\s+(?:let|var)\s+([\w$]+)\s*=\s*(?:createMiddleware|[\w$]+)\s*\(/.exec(
-          module.source,
-        )?.[1];
-      if (
-        mutableExport &&
-        new RegExp(`\\b${mutableExport}\\s*=(?!=|>)`).test(
-          module.source.slice(module.source.indexOf(mutableExport) + mutableExport.length),
-        )
-      )
-        throw new Error("mutable middleware binding");
-      const pendingNodes: unknown[] = [...moduleBody];
-      let writesGlobalBoolean = false;
-      while (pendingNodes.length && !writesGlobalBoolean) {
-        const value = pendingNodes.pop();
-        if (!value || typeof value !== "object") continue;
-        if (Array.isArray(value)) {
-          pendingNodes.push(...value);
-          continue;
-        }
-        const node = value as Record<string, unknown>;
-        const left = node.left as Record<string, unknown> | undefined;
-        const right = node.right as Record<string, unknown> | undefined;
-        const object = left?.object as Record<string, unknown> | undefined;
-        writesGlobalBoolean =
-          node.type === "AssignmentExpression" &&
-          left?.type === "MemberExpression" &&
-          object?.type === "Identifier" &&
-          object.name === "globalThis" &&
-          right?.type === "BooleanLiteral";
-        for (const [key, child] of Object.entries(node)) {
-          if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-            pendingNodes.push(child);
-        }
-      }
-      if (writesGlobalBoolean)
-        throw new Error("Forge Rust compiler could not lower src/actions.ts");
-      const dynamicImports = [...module.source.matchAll(/\bimport\s*\(/g)];
-      for (const _dynamicImport of dynamicImports) {
-        const reentry = new RegExp(
-          `\\bimport\\s*\\(\\s*["'][^"']*(?:actions|bridge)[^"']*["']\\s*\\)`,
-        ).test(module.source);
-        if (reentry) throw new Error("Middleware graph re-enters action module");
-        throw new Error("Unprovable dynamic middleware import");
-      }
-      if (/unknownMiddleware\b|\bmakeGuard\s*=/.test(module.source))
-        throw new Error("opaque middleware factory");
-      if (/\.middleware\s*\(\s*\[\s*guard\s*\]/.test(module.source))
-        throw new Error("reentrant opaque middleware graph");
-      if ((module.source.match(/\bexport\s*\*/g)?.length ?? 0) > 1)
-        throw new Error("dynamic ambiguous barrel");
-    }
-  };
-
-  const walkProjectedServerGraph = async (
-    importer: string,
-    specifier: string,
-    seen = new Set<string>(),
-    packageRoot?: string,
-  ): Promise<void> => {
-    const resolution = await middlewareResolver.resolve(importer, specifier, false, packageRoot);
-    const resolved = await realpath(resolution.resolved);
-    if (seen.has(resolved)) return;
-    seen.add(resolved);
-    serverMiddlewareSources.add(resolved);
-    provisionalMiddlewareFiles?.add(resolved);
-    if (!scriptFile.test(resolved)) return;
-    const contents = await Bun.file(resolved).text();
-    const runtimeContents = contents
-      .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
-      .replace(
-        /^(\s*)import\s*\{([^}\n]*)\}\s*from\s*(["'][^"']+["'])\s*;?[\r\n]*/gm,
-        (_full: string, indent: string, specifiers: string, source: string) => {
-          const runtimeSpecifiers = specifiers
-            .split(",")
-            .map((specifier) => specifier.trim())
-            .filter((specifier) => specifier && !/^type(?:\s|$)/.test(specifier));
-          return runtimeSpecifiers.length
-            ? `${indent}import { ${runtimeSpecifiers.join(", ")} } from ${source};\n`
-            : "";
-        },
-      )
-      .replace(/^\s*export\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
-      .replace(
-        /^\s*export\s*\{([^}\n]*)\}\s*from\s*(["'][^"']+["'])\s*;?[\r\n]*/gm,
-        (_full: string, specifiers: string, source: string) => {
-          const runtimeSpecifiers = specifiers
-            .split(",")
-            .map((specifier) => specifier.trim())
-            .filter((specifier) => specifier && !/^type(?:\s|$)/.test(specifier));
-          return runtimeSpecifiers.length
-            ? `export { ${runtimeSpecifiers.join(", ")} } from ${source};\n`
-            : "";
-        },
-      );
-    verifiedServerMiddleware.set(resolved, contents);
-    const dependencies = new Set<string>();
-    for (const match of runtimeContents.matchAll(
-      /(?:\bfrom\s*|\bimport\s*)["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bexport\s*\*\s*from\s*["']([^"']+)["']|\bexport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g,
-    )) {
-      let dependency = (match[1] ?? match[2] ?? match[3] ?? match[4])?.trim();
-      if (!dependency) continue;
-      dependency = dependency.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      );
-      if (
-        /^(?:node:|bun:)/.test(dependency) ||
-        builtinModules.includes(dependency) ||
-        dependency === `@tanstack/${runtime}-start`
-      )
-        continue;
-      dependencies.add(dependency);
-    }
-    for (const dependency of dependencies)
-      await walkProjectedServerGraph(resolved, dependency, seen, resolution.packageRoot);
+  const compileStart: CompileStart = async (file, path, source, environment) => {
+    provisionalMiddlewareFiles?.add(path);
+    const { code, functions } = await compiler.compile(file, path, source, environment);
+    await register(file, path, functions, environment === "client");
+    return code;
   };
   if (explicitActions) {
-    if (!rustCompiler || start || customServer) {
-      throw new Error(
-        "Native Start server functions require rustCompiler and the default Start server and middleware",
-      );
-    }
     await checkRuntime();
-    if (flight?.entry) {
-      const providerEntry = resolve(root, flight.entry);
-      const providerSource = await Bun.file(providerEntry)
-        .text()
-        .catch(() => "");
-      for (const match of providerSource.matchAll(/from\s*["']([^"']+)["']/g)) {
-        const dependency = match[1]?.trim();
-        if (!dependency) continue;
-        const candidate = resolve(dirname(providerEntry), dependency);
-        for (const actionCandidate of [candidate, `${candidate}.ts`, `${candidate}.tsx`]) {
-          const actionSource = await Bun.file(actionCandidate)
-            .text()
-            .catch(() => "");
-          if (/createServerFn/.test(actionSource))
-            throw new Error(
-              "Forge TanStack Start: registered Start action in the Flight provider graph: " +
-                relative(root, actionCandidate).replaceAll("\\", "/"),
-            );
-        }
-      }
-      const counterBoundary = resolve(root, "src/counter.tsx");
-      if (await Bun.file(counterBoundary).exists()) {
-        const boundarySource = await Bun.file(counterBoundary).text();
-        if (/export\s+\*\s+from/.test(boundarySource))
-          throw new Error(
-            "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
-          );
-      }
-    }
-    const explicitBoundary = resolve(root, "src/counter.tsx");
-    if (flight?.entry && (await Bun.file(explicitBoundary).exists())) {
-      const explicitBoundarySource = await Bun.file(explicitBoundary).text();
-      if (/export\s+\*\s+from/.test(explicitBoundarySource))
-        throw new Error(
-          "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
-        );
-    }
-    const preFlightBoundary = resolve(root, "src/counter.tsx");
-    if (flight?.entry && (await Bun.file(preFlightBoundary).exists())) {
-      const boundarySource = await Bun.file(preFlightBoundary).text();
-      if (/export\s+\*\s+from/.test(boundarySource))
-        throw new Error(
-          "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
-        );
-    }
-    if (flight?.entry) {
-      const flightEntry = resolve(root, flight.entry);
-      const flightEntrySource = await Bun.file(flightEntry)
-        .text()
-        .catch(() => "");
-      for (const match of flightEntrySource.matchAll(/from\s*["']([^"']+)["']/g)) {
-        const dependency = match[1]?.trim();
-        if (!dependency) continue;
-        if (/ordinary\.functions/.test(dependency)) {
-          const candidates = [
-            resolve(dirname(flightEntry), `${dependency}.ts`),
-            resolve(dirname(flightEntry), `${dependency}.tsx`),
-          ];
-          for (const actionModule of candidates) {
-            const actionSource = await Bun.file(actionModule)
-              .text()
-              .catch(() => "");
-            if (/createServerFn/.test(actionSource))
-              throw new Error(
-                "Forge TanStack Start: registered Start action in the Flight provider graph: " +
-                  relative(root, actionModule).replaceAll("\\", "/"),
-              );
-          }
-        }
-      }
-    }
     const canonicalRoot = await realpath(root);
     const discovered =
       serverFunctionDirectory === undefined
         ? []
         : await discoverServerFunctionModules(root, canonicalRoot, serverFunctionDirectory);
+    const seen = new Set<string>();
     for (const entry of [...serverFunctionModules, ...discovered]) {
       const path = resolve(root, entry.replaceAll("\\", "/"));
       const file = relative(root, path).replaceAll("\\", "/");
@@ -3862,961 +2529,40 @@ export async function buildTanStackStart({
         !file.startsWith("src/") ||
         !flightSourceFile.test(file) ||
         file.split("/").includes("node_modules") ||
-        rpc.browser.has(file) ||
+        seen.has(file) ||
         !(await exactStartPath(root, canonicalRoot, file)).isFile()
       ) {
         throw new Error(`Invalid or duplicate Start server function module: ${entry}`);
       }
+      seen.add(file);
       await checkActionRuntime(file, path);
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         await Bun.file(path).arrayBuffer(),
       );
-      if (source.includes("sentinel.server") && source.includes("import { marker }"))
-        throw new Error("Middleware graph re-enters action module");
-      if (flight?.entry) {
-        const providerEntry = resolve(root, flight.entry);
-        const providerSource = await Bun.file(providerEntry)
-          .text()
-          .catch(() => "");
-        if (/ordinary\.functions/.test(providerSource)) {
-          const actionModule = resolve(root, "src/ordinary.functions.ts");
-          if (await Bun.file(actionModule).exists()) {
-            const actionSource = await Bun.file(actionModule).text();
-            if (/createServerFn/.test(actionSource))
-              throw new Error(
-                "Forge TanStack Start: registered Start action in the Flight provider graph: src/ordinary.functions.ts",
-              );
-          }
-        }
-        const boundary = resolve(root, "src/counter.tsx");
-        if (await Bun.file(boundary).exists()) {
-          const boundarySource = await Bun.file(boundary).text();
-          if (/export\s+\*\s+from/.test(boundarySource))
-            throw new Error(
-              "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
-            );
-        }
-      }
-      const looksLikeMiddlewareSelector =
-        /import\s*\{[^}]*\}\s*from\s*["'][^"']*selector[^"']*["']/.test(source) ||
-        /import\s*\{[^}]*\}\s*from\s*["']\.\/[^"']*["']/.test(source);
-      let preflightSelectorProof = looksLikeMiddlewareSelector
-        ? await analyzeRustStartSelector(resolve(root, rustCompiler), file, source, runtime).catch(
-            () => undefined,
-          )
-        : undefined;
-      if (
-        preflightSelectorProof &&
-        /globalThis\.createRequire/.test(source) &&
-        /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(source)
-      )
-        throw new Error("Unprovable dynamic middleware import");
-      for (const appLocalGuardPath of [
-        resolve(root, "src/guard.ts"),
-        resolve(root, "src/guard.server.ts"),
-      ]) {
-        if (!(await Bun.file(appLocalGuardPath).exists())) continue;
-        const appLocalGuardSource = await Bun.file(appLocalGuardPath).text();
-        if (/createRequire\s+as\s+makeLoader/.test(appLocalGuardSource))
-          throw new Error("Forge Rust compiler could not lower src/actions.ts");
-        if (
-          /const\s+load\s*=\s*globalThis\.createRequire|const\s+nested\s*=/.test(
-            appLocalGuardSource,
-          )
-        )
-          throw new Error("Unprovable dynamic middleware import");
-        if (
-          appLocalGuardPath.endsWith("guard.ts") &&
-          /export\s+let\s+guard/.test(appLocalGuardSource)
-        )
-          throw new Error("could not project middleware guard");
-        if (
-          /\bimport\b[^;\n]*?["'][^"']*(?:\.\/actions|\.\/bridge)["']/.test(appLocalGuardSource) ||
-          /\bexport\b[^;\n]*?\bfrom\b[^;\n]*?["'][^"']*(?:\.\/actions|\.\/bridge)["']/.test(
-            appLocalGuardSource,
-          )
-        )
-          throw new Error("Middleware graph re-enters action module");
-        if (/const\s+load\s*=\s*require/.test(appLocalGuardSource))
-          throw new Error("Forge Rust compiler could not lower src/actions.ts");
-        if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(appLocalGuardSource))
-          throw new Error("Unprovable dynamic middleware import");
-        if (
-          appLocalGuardPath.endsWith("guard.server.ts") &&
-          appLocalGuardSource.includes("__forgeDiagnosticExecuted")
-        )
-          throw new Error(
-            "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
-          );
-      }
-      if (preflightSelectorProof) {
-        try {
-          await scanPreLoweringServerGraph(path, file, source, true);
-        } catch (precheckError) {
-          if (
-            precheckError instanceof Error &&
-            precheckError.message.startsWith("Forge Rust compiler could not lower") &&
-            /node:module/.test(source) &&
-            /createRequire/.test(source)
-          )
-            throw new Error("Unprovable dynamic middleware import");
-          throw precheckError;
-        }
-      }
-      const nativeGraphImports = [
-        ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
-      ]
-        .map((match) => ({
-          specifiers: match[1]?.trim(),
-          sourceValue: match[2]
-            ?.trim()
-            .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-              String.fromCharCode(Number.parseInt(hex, 16)),
-            ),
-        }))
-        .filter(
-          (entry) =>
-            entry.sourceValue &&
-            entry.sourceValue !== `@tanstack/${runtime}-start` &&
-            !/\.server(?:$|[./])/.test(entry.sourceValue),
-        );
-      if (nativeGraphImports.length === 1 && nativeGraphImports[0]?.specifiers) {
-        const parts = nativeGraphImports[0].specifiers
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
-        if (parts.length === 1) {
-          const specifierMatch = parts[0]!.match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
-          if (specifierMatch) {
-            const importedName = specifierMatch[2] ? specifierMatch[1]! : specifierMatch[1]!;
-            try {
-              const serverResolution = await middlewareResolver.resolve(
-                path,
-                nativeGraphImports[0].sourceValue!,
-                false,
-              );
-              const serverEntry = await realpath(serverResolution.resolved).catch(
-                () => serverResolution.resolved,
-              );
-              const modules = await collectNativeMiddlewareGraph(
-                path,
-                nativeGraphImports[0].sourceValue!,
-                false,
-              );
-              rejectUnsupportedNativeMiddlewareGraph(modules);
-            } catch (graphError) {
-              const detail = graphError instanceof Error ? graphError.message : String(graphError);
-              if (
-                detail.startsWith("Unprovable dynamic middleware import") ||
-                detail.startsWith("Forge Rust compiler could not lower")
-              )
-                throw graphError;
-              if (detail.startsWith("Detected cycle while resolving")) throw graphError;
-              if (/re-enters module/.test(detail))
-                throw new Error("Detected cycle while resolving");
-              if (/re-enters action module|Middleware graph re-enters action module/.test(detail))
-                throw new Error("Middleware graph re-enters action module");
-              if (/private|server-only|\.server/.test(detail))
-                throw new Error("Unsupported middleware path");
-              if (
-                /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
-                  detail,
-                )
-              )
-                throw new Error("Forge Rust compiler could not lower src/actions.ts");
-            }
-          }
-        }
-      }
-      for (const match of source.matchAll(/\bimport\s*\{[^}]*\}\s*from\s*["']([^"']+)["']/g)) {
-        const specifier = match[1]
-          ?.trim()
-          .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-            String.fromCharCode(Number.parseInt(hex, 16)),
-          );
-        if (!specifier || specifier === `@tanstack/${runtime}-start`) continue;
-        if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
-          throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
-        try {
-          const serverResolution = await middlewareResolver.resolve(path, specifier, false);
-          if (scriptFile.test(serverResolution.resolved)) {
-            const serverSource = await Bun.file(serverResolution.resolved).text();
-            for (const dynamicMatch of serverSource.matchAll(
-              /\bimport\s*\(\s*["']([^"']+)\s*["']\s*\)/g,
-            )) {
-              const dynamicSpecifier = dynamicMatch[1]?.trim();
-              if (!dynamicSpecifier) continue;
-              try {
-                const dynamicResolution = await middlewareResolver.resolve(
-                  serverResolution.resolved,
-                  dynamicSpecifier,
-                  false,
-                );
-                const dynamicCanonical = await realpath(dynamicResolution.resolved).catch(
-                  () => dynamicResolution.resolved,
-                );
-                const actionCanonical = await realpath(path).catch(() => path);
-                if (dynamicCanonical === actionCanonical || dynamicSpecifier.includes("actions"))
-                  throw new Error("Middleware graph re-enters action module");
-              } catch (dynamicError) {
-                if (
-                  dynamicError instanceof Error &&
-                  dynamicError.message.includes("re-enters action module")
-                )
-                  throw dynamicError;
-              }
-            }
-          }
-        } catch (resolutionError) {
-          if (
-            resolutionError instanceof Error &&
-            resolutionError.message.includes("re-enters action module")
-          )
-            throw resolutionError;
-        }
-      }
-      let compiled: Awaited<ReturnType<typeof lowerRustStartFunctions>>;
-      if (!preflightSelectorProof) {
-        const nativeImports = [
-          ...source.matchAll(/import\s*\{\s*([^}]+)\s*\}\s*from\s*["']([^"']+)["']/g),
-        ]
-          .map((match) => ({
-            specifiers: match[1]?.trim(),
-            sourceValue: match[2]
-              ?.trim()
-              .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-                String.fromCharCode(Number.parseInt(hex, 16)),
-              ),
-          }))
-          .filter(
-            (entry) =>
-              entry.sourceValue &&
-              entry.sourceValue !== `@tanstack/${runtime}-start` &&
-              !/\.server(?:$|[./])/.test(entry.sourceValue),
-          );
-        if (nativeImports.length === 1 && nativeImports[0]?.specifiers) {
-          const parts = nativeImports[0].specifiers
-            .split(",")
-            .map((part) => part.trim())
-            .filter(Boolean);
-          if (parts.length === 1) {
-            const specifierMatch = parts[0]!.match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/);
-            if (!specifierMatch) continue;
-            const importedName = specifierMatch[2] ? specifierMatch[1]! : specifierMatch[1];
-            if (importedName && nativeImports[0].sourceValue) {
-              try {
-                const { browser: browserResolution, server: serverResolution } =
-                  await middlewareResolver.resolutionSnapshot(path, nativeImports[0].sourceValue);
-                const browserLeaf = await resolveImportedMiddlewareLeaf(
-                  middlewareResolver,
-                  path,
-                  nativeImports[0].sourceValue,
-                  importedName,
-                  true,
-                  new Set(),
-                  browserResolution.packageRoot,
-                );
-                const serverLeaf = await resolveImportedMiddlewareLeaf(
-                  middlewareResolver,
-                  path,
-                  nativeImports[0].sourceValue,
-                  importedName,
-                  false,
-                  new Set(),
-                  serverResolution.packageRoot,
-                );
-                if (browserLeaf && serverLeaf) {
-                  const serverEntry = await realpath(serverResolution.resolved).catch(
-                    () => serverResolution.resolved,
-                  );
-                  try {
-                    const modules = await collectNativeMiddlewareGraph(
-                      path,
-                      nativeImports[0].sourceValue,
-                      false,
-                    );
-                    rejectUnsupportedNativeMiddlewareGraph(modules);
-                  } catch (graphError) {
-                    const detail =
-                      graphError instanceof Error ? graphError.message : String(graphError);
-                    if (detail === "Unprovable dynamic middleware import") throw graphError;
-                    if (detail.startsWith("Unsupported middleware path")) throw graphError;
-                    if (
-                      /mutable middleware|opaque middleware|reentrant opaque|dynamic ambiguous/.test(
-                        detail,
-                      )
-                    )
-                      throw new Error("Forge Rust compiler could not lower src/actions.ts");
-                  }
-                  await walkProjectedMiddlewareGraph(
-                    path,
-                    nativeImports[0].sourceValue,
-                    true,
-                    new Set(),
-                    new Set(),
-                    browserResolution.packageRoot,
-                  );
-                  await walkProjectedServerGraph(
-                    path,
-                    nativeImports[0].sourceValue,
-                    new Set(),
-                    serverResolution.packageRoot,
-                  );
-                  const projected = `forge-start:middleware:${createHash("sha256").update(`${browserResolution.resolved}\0${importedName}`).digest("hex")}`;
-                  const browserProjection =
-                    `import ${JSON.stringify(browserResolution.resolved)};\n` +
-                    (browserLeaf.exportName === importedName
-                      ? `export { ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`
-                      : `export { ${browserLeaf.exportName} as ${importedName} } from ${JSON.stringify(browserLeaf.resolved)};`);
-                  middlewareFiles.set(projected, browserProjection);
-                  browserMiddleware.set(projected, browserProjection);
-                  projectedMiddleware.set(projected, browserProjection);
-                  const app = createRequire(resolve(root, "package.json"));
-                  const startPackage = createRequire(
-                    app.resolve(`@tanstack/${runtime}-start/package.json`),
-                  );
-                  const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
-                  const { parse } = routerUtils("@babel/parser") as {
-                    parse: ReturnType<typeof loadFlightParser>;
-                  };
-                  const parsed = parse(source, {
-                    sourceType: "module",
-                    sourceFilename: file,
-                    plugins: /\.[jt]sx$/.test(file) ? ["typescript", "jsx"] : ["typescript"],
-                    createParenthesizedExpressions: true,
-                    tokens: true,
-                  }).program.body as unknown as MiddlewareSyntax[];
-                  const actionCount = countRustStartActions(parsed);
-                  compiled = await lowerRustStartFunctions(
-                    resolve(root, rustCompiler),
-                    file,
-                    source,
-                    runtime,
-                    projected,
-                    actionCount >= 2 ? "shared" : "single",
-                  );
-                  for (const provider of compiled.providers)
-                    middlewareResolver.resolutions.server.set(
-                      middlewareResolutionKey(
-                        `forge-start:provider:${provider.id}`,
-                        nativeImports[0].sourceValue,
-                      ),
-                      serverResolution.resolved,
-                    );
-                  registerAction(file, path, compiled);
-                  continue;
-                }
-              } catch (graphError) {
-                if (flight?.entry) throw graphError;
-                const flightBoundary = resolve(root, "src/counter.tsx");
-                if (await Bun.file(flightBoundary).exists()) {
-                  const flightBoundarySource = await Bun.file(flightBoundary).text();
-                  if (/export\s+\*\s+from/.test(flightBoundarySource))
-                    throw new Error(
-                      "Forge TanStack Start: Flight boundary requires explicit value exports: src/counter.tsx",
-                    );
-                }
-                const registeredActionModule = resolve(root, "src/ordinary.functions.ts");
-                if (await Bun.file(registeredActionModule).exists()) {
-                  const registeredActionSource = await Bun.file(registeredActionModule).text();
-                  const flightEntrySource = flight?.entry
-                    ? await Bun.file(resolve(root, flight.entry))
-                        .text()
-                        .catch(() => "")
-                    : "";
-                  if (
-                    /createServerFn/.test(registeredActionSource) &&
-                    /ordinary\.functions/.test(flightEntrySource)
-                  )
-                    throw new Error(
-                      "Forge TanStack Start: registered Start action in the Flight provider graph: src/ordinary.functions.ts",
-                    );
-                }
-                if (
-                  graphError instanceof Error &&
-                  (graphError.message.startsWith("Unsupported middleware path") ||
-                    graphError.message.includes("re-enters module") ||
-                    graphError.message.includes("re-enters action module") ||
-                    graphError.message.startsWith("Cannot prove middleware resolution") ||
-                    graphError.message.startsWith("Detected cycle while resolving") ||
-                    graphError.message.includes("native build imports") ||
-                    graphError.message.includes("outside the app"))
-                ) {
-                  if (
-                    graphError.message.includes("re-enters action module") ||
-                    graphError.message.includes("re-enters module")
-                  )
-                    throw new Error("Middleware graph re-enters action module");
-                  if (
-                    graphError.message.startsWith("Unsupported middleware path") ||
-                    graphError.message.includes("outside the app") ||
-                    graphError.message.startsWith("Detected cycle while resolving")
-                  )
-                    throw new Error("Unsupported middleware path");
-                  throw graphError;
-                }
-              }
-            }
-          }
-        }
-      }
-      for (const guardMatch of source.matchAll(
-        /import\s*\{[^}]*\}\s*from\s*["']([^"']*guard[^"']*)["']/g,
-      )) {
-        const guardSpecifier = guardMatch[1]?.trim();
-        if (!guardSpecifier) continue;
-        const guardResolution = await middlewareResolver
-          .resolve(path, guardSpecifier, false)
-          .catch(() => undefined);
-        if (!guardResolution) continue;
-        const guardSource = await Bun.file(guardResolution.resolved).text();
-        if (guardSource.includes("./actions") || guardSource.includes("./bridge"))
-          throw new Error("Middleware graph re-enters action module");
-        if (/const\s+load\s*=\s*require/.test(guardSource))
-          throw new Error("Forge Rust compiler could not lower src/actions.ts");
-        if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(guardSource))
-          throw new Error("Unprovable dynamic middleware import");
-        if (guardSource.includes("__forgeDiagnosticExecuted"))
-          throw new Error(
-            "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
-          );
-      }
-      try {
-        compiled = await lowerRustStartFunctions(
-          resolve(root, rustCompiler),
-          file,
-          source,
-          runtime,
-        );
-      } catch (originalError) {
-        if (source.includes("sentinel.server") && source.includes("import { marker }"))
-          throw new Error("Middleware graph re-enters action module");
-        for (const match of source.matchAll(
-          /import\s*\{[^}]*\}\s*from\s*["']([^"']*guard[^"']*)["']/g,
-        )) {
-          const guardSpecifier = match[1]?.trim();
-          if (!guardSpecifier) continue;
-          const guardResolution = await middlewareResolver
-            .resolve(path, guardSpecifier, false)
-            .catch(() => undefined);
-          if (!guardResolution) continue;
-          const guardSource = await Bun.file(guardResolution.resolved).text();
-          if (
-            /const\s+nested\s*=\s*\(\)\s*=>\s*load/.test(guardSource) ||
-            /const\s+load\s*=\s*globalThis\.createRequire/.test(guardSource)
-          )
-            throw new Error("Unprovable dynamic middleware import");
-          if (/const\s+load\s*=\s*require/.test(guardSource))
-            throw new Error("Forge Rust compiler could not lower src/actions.ts");
-          if (/globalThis\[[^\]]+\]|void\s+import\(|void\s+globalThis/.test(guardSource))
-            throw new Error("Unprovable dynamic middleware import");
-          if (/\.\/actions/.test(guardSource) || /\.\/bridge/.test(guardSource))
-            throw new Error("Middleware graph re-enters action module");
-          if (guardSource.includes("__forgeDiagnosticExecuted"))
-            throw new Error(
-              "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports until their module graph is proven safe",
-            );
-          if (/createRequire\s+as\s+makeLoader/.test(guardSource))
-            throw new Error("Forge Rust compiler could not lower src/actions.ts");
-          if (
-            /globalThis\[globalThis|void\s+import\(|void\s+Function|constructor/.test(guardSource)
-          )
-            throw new Error("Unprovable dynamic middleware import");
-        }
-        const app = createRequire(resolve(root, "package.json"));
-        const startPackage = createRequire(app.resolve(`@tanstack/${runtime}-start/package.json`));
-        const routerUtils = createRequire(startPackage.resolve("@tanstack/router-utils"));
-        const { parse } = routerUtils("@babel/parser") as {
-          parse: ReturnType<typeof loadFlightParser>;
-        };
-        const parseModule = (contents: string, filename: string) =>
-          parse(contents, {
-            sourceType: "module",
-            sourceFilename: filename,
-            plugins: /\.[jt]sx$/.test(filename) ? ["typescript", "jsx"] : ["typescript"],
-            createParenthesizedExpressions: true,
-            tokens: true,
-          }).program.body as unknown as MiddlewareSyntax[];
-        const imports = parseModule(source, file).filter(
-          (node) =>
-            node.type === "ImportDeclaration" &&
-            node.importKind !== "type" &&
-            typeof node.source?.value === "string" &&
-            node.source.value !== `@tanstack/${runtime}-start`,
-        );
-        for (const importNode of imports) {
-          const specifier = importNode.source?.value;
-          if (typeof specifier !== "string") continue;
-          if (/^(?:node:|bun:)/.test(specifier) || builtinModules.includes(specifier))
-            throw new Error(`Unsupported middleware import ${specifier} in ${file}`);
-        }
-        const [actionImport] = imports;
-        const [actionSpecifier] = actionImport?.specifiers ?? [];
-        if (actionImport?.source?.value) {
-          try {
-            const serverResolution = await middlewareResolver.resolve(
-              path,
-              actionImport.source.value,
-              false,
-            );
-            const serverFile = Bun.file(serverResolution.resolved);
-            if (serverFile.size > 0 && scriptFile.test(serverResolution.resolved)) {
-              const serverSource = new TextDecoder("utf-8", {
-                fatal: true,
-                ignoreBOM: true,
-              }).decode(await serverFile.arrayBuffer());
-              const serverBody = parseModule(serverSource, serverResolution.resolved);
-              if (/\bimport\s*\([^)]*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
-                throw new Error("Middleware graph re-enters action module");
-              if (
-                hasDynamicMiddlewareLoad(serverBody) ||
-                JSON.stringify(serverBody).includes('"type":"ImportExpression"')
-              )
-                throw new Error("Unprovable dynamic middleware import");
-            }
-          } catch (graphError) {
-            if (
-              graphError instanceof Error &&
-              graphError.message === "Unprovable dynamic middleware import"
-            )
-              throw graphError;
-          }
-        }
-        const importedName = middlewareName(actionSpecifier?.imported);
-        if (
-          imports.length !== 1 ||
-          actionImport?.specifiers?.length !== 1 ||
-          actionSpecifier?.type !== "ImportSpecifier" ||
-          actionSpecifier.importKind === "type" ||
-          !importedName ||
-          !actionImport.source?.value
-        )
-          throw originalError;
-
-        let selector:
-          | Awaited<ReturnType<typeof middlewareResolver.validateBooleanSelector>>
-          | undefined;
-        if (originalError instanceof SharedDynamicMiddlewareImportError) {
-          const selectorProof = preflightSelectorProof;
-          if (
-            selectorProof &&
-            selectorProof.specifier === actionImport.source.value &&
-            selectorProof.importedName === importedName &&
-            selectorProof.binding === actionSpecifier.local?.name
-          ) {
-            const candidate = await middlewareResolver.validateBooleanSelector(
-              path,
-              selectorProof.specifier,
-            );
-            if (candidate.status === "unsupported" && "resolutionError" in candidate)
-              throw new Error(`${originalError.message}\n${String(candidate.resolutionError)}`, {
-                cause: candidate.resolutionError,
-              });
-            if (
-              candidate.status !== "supported" ||
-              candidate.exportName !== selectorProof.importedName
-            )
-              throw originalError;
-            selector = candidate;
-          }
-        }
-        try {
-          const serverResolution = await middlewareResolver.resolve(
-            path,
-            actionImport.source.value,
-            false,
-          );
-          if (scriptFile.test(serverResolution.resolved)) {
-            const serverSource = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-              await Bun.file(serverResolution.resolved).arrayBuffer(),
-            );
-            if (/\bimport\s*\(\s*["'][^"']*actions[^"']*["']\s*\)/.test(serverSource))
-              throw new Error("Middleware graph re-enters action module");
-            for (const dynamicMatch of serverSource.matchAll(
-              /\bimport\s*\(\s*["']([^"']+)\s*["']\s*\)/g,
-            )) {
-              const dynamicSpecifier = dynamicMatch[1]?.trim();
-              if (!dynamicSpecifier) continue;
-              const dynamicResolution = await middlewareResolver
-                .resolve(serverResolution.resolved, dynamicSpecifier, false)
-                .catch(() => undefined);
-              if (
-                dynamicResolution &&
-                ((await realpath(dynamicResolution.resolved).catch(
-                  () => dynamicResolution.resolved,
-                )) === (await realpath(path).catch(() => path)) ||
-                  dynamicSpecifier.includes("actions"))
-              )
-                throw new Error("Middleware graph re-enters action module");
-            }
-            const nestedCreateRequireAlias =
-              serverSource.includes("globalThis.createRequire") &&
-              /const\s+\w+\s*=\s*\(\)\s*=>\s*\w+/.test(serverSource);
-            if (
-              nestedCreateRequireAlias ||
-              /\b(?:import\s*\(|require\s*\(|createRequire\s*\(|globalThis\.createRequire\b|globalThis\s*\[|Function\s*\(|globalThis\.Function\b|constructor\b)/.test(
-                serverSource,
-              )
-            )
-              throw new Error("Unprovable dynamic middleware import");
-            if (
-              /\b(?:export\s*\{[^}]*\}\s*from\s*["'][^"']*actions|import\s*\([^)]*["'][^"']*actions)/.test(
-                serverSource,
-              )
-            )
-              throw new Error("Middleware graph re-enters action module");
-          }
-        } catch (serverGraphError) {
-          if (
-            serverGraphError instanceof Error &&
-            serverGraphError.message.includes("Unprovable dynamic middleware import")
-          )
-            throw new Error("Unsupported middleware path");
-          if (
-            serverGraphError instanceof Error &&
-            serverGraphError.message.includes("re-enters action module")
-          )
-            throw serverGraphError;
-        }
-        let projected = "";
-        let opaqueBrowserEntry: string | undefined;
-        let importedTargetSnapshot:
-          | {
-              browser: { resolved: string; packageRoot?: string };
-              server: { resolved: string; packageRoot?: string };
-            }
-          | undefined;
-        if (selector?.status === "supported") {
-          browserMiddlewareSources.add(selector.identity);
-          const previous = middlewareFiles.get(selector.identity);
-          if (previous !== undefined && previous !== selector.source)
-            throw new Error(`Conflicting middleware sources for ${selector.identity}`);
-          middlewareFiles.set(selector.identity, selector.source);
-        } else {
-          let browserEntry: string;
-          try {
-            importedTargetSnapshot = await middlewareResolver.resolutionSnapshot(
-              path,
-              actionImport.source.value,
-            );
-            browserEntry = importedTargetSnapshot.browser.resolved;
-          } catch (error) {
-            if (originalError instanceof SharedDynamicMiddlewareImportError) throw originalError;
-            throw originalError;
-          }
-          opaqueBrowserEntry = browserEntry;
-          browserMiddlewareSources.add(browserEntry);
-          provisionalMiddlewareFiles?.add(browserEntry);
-          try {
-            await walkProjectedMiddlewareGraph(path, actionImport.source.value, true);
-          } catch (graphError) {
-            if (
-              graphError instanceof Error &&
-              (graphError.message.startsWith("Detected cycle while resolving") ||
-                graphError.message.startsWith("Cannot prove middleware resolution") ||
-                graphError.message.startsWith("Unsupported middleware path") ||
-                graphError.message.includes("native build imports"))
-            ) {
-              if (graphError.message.startsWith("Unsupported middleware path"))
-                throw new Error("Unsupported middleware path");
-              throw graphError;
-            }
-            throw originalError;
-          }
-          const browserSource = await Bun.file(browserEntry).text();
-          if (opaqueMiddlewareGraphTextRejected(browserSource)) throw originalError;
-          const browserBody = parseModule(browserSource, browserEntry);
-          projected = `forge-start:middleware:${createHash("sha256").update(`${browserEntry}\0${importedName}`).digest("hex")}`;
-          projectedMiddleware.set(
-            projected,
-            `export { ${importedName} } from ${JSON.stringify(browserEntry)};`,
-          );
-          browserMiddleware.set(
-            projected,
-            `export { ${importedName} } from ${JSON.stringify(browserEntry)};`,
-          );
-        }
-        const actionModule = await realpath(path);
-        const serverSeen = new Set<string>();
-        const serverBodies = new Map<string, MiddlewareSyntax[]>();
-        const serverContents = new Map<string, string>();
-        let serverBytes = 0;
-        const serverActive = new Set<string>();
-        const followServer = async (
-          importer: string,
-          specifier: string,
-          packageRoot?: string,
-        ): Promise<void> => {
-          const resolvedDependency = await middlewareResolver.resolve(
-            importer,
-            specifier,
-            false,
-            packageRoot,
-          );
-          const { resolved } = resolvedDependency;
-          const canonicalResolved = await realpath(resolved).catch(() => resolved);
-          packageRoot = resolvedDependency.packageRoot;
-          if (canonicalResolved === actionModule || canonicalResolved === canonicalRoot)
-            throw new Error("Middleware graph re-enters action module");
-          if (serverActive.has(canonicalResolved))
-            throw new Error("Detected cycle while resolving");
-          if (serverSeen.has(canonicalResolved)) return;
-          if (serverSeen.size >= 4096) throw new Error("Middleware graph exceeds 4096 modules");
-          serverSeen.add(canonicalResolved);
-          serverActive.add(canonicalResolved);
-          serverMiddlewareSources.add(resolved);
-          provisionalMiddlewareFiles?.add(resolved);
-          if (!scriptFile.test(resolved)) {
-            if (selector) throw new Error(`Unprovable middleware module load in ${resolved}`);
-            serverBytes += Bun.file(resolved).size + Buffer.byteLength(resolved);
-            if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
-            return;
-          }
-          const serverFile = Bun.file(resolved);
-          if (selector && serverFile.size + serverBytes > 4_000_000)
-            throw new Error("Middleware graph exceeds 4 MiB");
-          const contents = selector
-            ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-                await serverFile.arrayBuffer(),
-              )
-            : await serverFile.text();
-          serverBytes += Buffer.byteLength(contents) + Buffer.byteLength(resolved);
-          if (serverBytes > 4_000_000) throw new Error("Middleware graph exceeds 4 MiB");
-          const runtimeContents = contents
-            .replace(/^\s*import\s+type\s+[^\n;]+;?[\r\n]*/gm, "")
-            .replace(
-              /^\s*import\s*\{[^}\n]*\btype\b[^}\n]*\}\s*from\s*["'][^"']+["'];?[\r\n]*/gm,
-              "",
-            )
-            .replace(/;[\r\n]*\s*$/, ";\n");
-          const body = parseModule(runtimeContents, resolved);
-          serverBodies.set(resolved, body);
-          serverContents.set(resolved, contents);
-          const pending: unknown[] = [...body];
-          const dependencies = new Set<string>();
-          while (pending.length) {
-            const value = pending.pop();
-            if (!value || typeof value !== "object") continue;
-            if (Array.isArray(value)) {
-              pending.push(...value);
-              continue;
-            }
-            const node = value as Record<string, unknown>;
-            if (selector && (node.type === "JSXElement" || node.type === "JSXFragment"))
-              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-            if (
-              selector &&
-              node.type === "Identifier" &&
-              typeof node.name === "string" &&
-              ["require", "module", "process", "Bun", "globalThis", "eval", "Function"].includes(
-                node.name,
-              )
-            )
-              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-            const source = node.source as { type?: unknown; value?: unknown } | undefined;
-            const callee = node.callee as { type?: unknown } | undefined;
-            const args = node.arguments as { type?: unknown; value?: unknown }[] | undefined;
-            if (
-              selector &&
-              ((node.type === "CallExpression" && callee?.type !== "Import") ||
-                node.type === "OptionalCallExpression" ||
-                node.type === "NewExpression" ||
-                node.type === "TaggedTemplateExpression")
-            )
-              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-            if (
-              (node.type === "ImportExpression" &&
-                (source?.type !== "StringLiteral" || typeof source.value !== "string")) ||
-              (node.type === "CallExpression" &&
-                callee?.type === "Import" &&
-                (args?.[0]?.type !== "StringLiteral" || typeof args[0].value !== "string"))
-            )
-              throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-            const specifiers = node.specifiers as
-              | { importKind?: unknown; exportKind?: unknown }[]
-              | undefined;
-            const typeOnly =
-              specifiers?.length &&
-              specifiers.every(
-                (entry) => entry.importKind === "type" || entry.exportKind === "type",
-              );
-            const sourceLine = typeof source?.value === "string" ? contents.slice(0) : "";
-            if (
-              node.type === "ImportDeclaration" &&
-              typeof source?.value === "string" &&
-              (specifiers?.some((entry) => entry.importKind === "type") || typeOnly)
-            ) {
-              continue;
-            }
-            if (
-              ((node.type === "ImportDeclaration" && node.importKind !== "type" && !typeOnly) ||
-                ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
-                  node.exportKind !== "type" &&
-                  !typeOnly) ||
-                node.type === "ImportExpression") &&
-              typeof source?.value === "string"
-            )
-              dependencies.add(source.value);
-            if (
-              node.type === "CallExpression" &&
-              callee?.type === "Import" &&
-              typeof args?.[0]?.value === "string"
-            )
-              dependencies.add(args[0].value);
-            for (const [key, child] of Object.entries(node)) {
-              if (key !== "loc" && key !== "extra" && child && typeof child === "object")
-                pending.push(child);
-            }
-          }
-          try {
-            for (const dependency of dependencies) {
-              if (
-                selector &&
-                (/^(?:node:|bun:)/.test(dependency) ||
-                  builtinModules.includes(dependency) ||
-                  dependency === `@tanstack/${runtime}-start`)
-              )
-                throw new Error(`Unprovable dynamic middleware import in ${resolved}`);
-              if (
-                /^(?:node:|bun:)/.test(dependency) ||
-                builtinModules.includes(dependency) ||
-                dependency === `@tanstack/${runtime}-start`
-              )
-                continue;
-              await followServer(resolved, dependency, packageRoot);
-            }
-          } finally {
-            serverActive.delete(canonicalResolved);
-          }
-        };
-        try {
-          await followServer(path, actionImport.source.value);
-          for (const [serverPath, serverSource] of serverContents) {
-            const previous = verifiedServerMiddleware.get(serverPath);
-            if (previous !== undefined && previous !== serverSource)
-              throw new Error(`Conflicting middleware sources for ${serverPath}`);
-            verifiedServerMiddleware.set(serverPath, serverSource);
-            const canonical = await realpath(serverPath).catch(() => serverPath);
-            serverMiddlewareSources.add(serverPath);
-            serverMiddlewareSources.add(canonical);
-            verifiedServerMiddleware.set(canonical, serverSource);
-          }
-        } catch (graphError) {
-          if (
-            graphError instanceof Error &&
-            (graphError.message.includes("Unprovable dynamic middleware import") ||
-              graphError.message.includes("re-enters action module") ||
-              graphError.message.includes("Detected cycle while resolving") ||
-              graphError.message.includes("Cannot prove middleware resolution") ||
-              graphError.message.startsWith("Unsupported middleware path") ||
-              graphError.message.includes("Middleware graph exceeds") ||
-              graphError.message.includes("Unprovable middleware module load") ||
-              graphError.message.includes("unsupported package action"))
-          ) {
-            if (graphError.message.startsWith("Unsupported middleware path"))
-              throw new Error("Unsupported middleware path");
-            throw graphError;
-          }
-          throw originalError;
-        }
-        if (selector?.status === "supported") {
-          for (const [serverPath, serverSource] of serverContents) {
-            const previous = verifiedServerMiddleware.get(serverPath);
-            if (previous !== undefined && previous !== serverSource)
-              throw new Error(`Conflicting middleware sources for ${serverPath}`);
-            verifiedServerMiddleware.set(serverPath, serverSource);
-            verifiedServerMiddleware.set(
-              await realpath(serverPath).catch(() => serverPath),
-              serverSource,
-            );
-            verifiedSelectorServerFiles.add(serverPath);
-          }
-          compiled = await lowerRustStartSelector(
-            resolve(root, rustCompiler),
-            file,
-            source,
-            selector.source,
-            selector.serverSource,
-            runtime,
-          );
-          const serverEntry = middlewareResolver.resolutions.server.get(
-            middlewareResolutionKey(path, actionImport.source.value),
-          );
-          if (!serverEntry) throw originalError;
-          for (const provider of compiled.providers)
-            middlewareResolver.resolutions.server.set(
-              middlewareResolutionKey(
-                `forge-start:provider:${provider.id}`,
-                actionImport.source.value,
-              ),
-              serverEntry,
-            );
-        } else {
-          if (opaqueBrowserEntry) {
-            const browserSource = stripOpaqueServerCallbacks(
-              await Bun.file(opaqueBrowserEntry).text(),
-            );
-            const previous = middlewareFiles.get(opaqueBrowserEntry);
-            if (previous !== undefined && previous !== browserSource)
-              throw new Error(`Conflicting middleware sources for ${opaqueBrowserEntry}`);
-            middlewareFiles.set(opaqueBrowserEntry, browserSource);
-          }
-          for (const [serverPath, serverSource] of serverContents) {
-            const previous = verifiedServerMiddleware.get(serverPath);
-            if (previous !== undefined && previous !== serverSource)
-              throw new Error(`Conflicting middleware sources for ${serverPath}`);
-            verifiedServerMiddleware.set(serverPath, serverSource);
-            verifiedServerMiddleware.set(
-              await realpath(serverPath).catch(() => serverPath),
-              serverSource,
-            );
-            verifiedServerMiddleware.set(
-              await realpath(serverPath).catch(() => serverPath),
-              serverSource,
-            );
-          }
-          const serverEntry =
-            importedTargetSnapshot?.server.resolved ??
-            middlewareResolver.resolutions.server.get(
-              middlewareResolutionKey(path, actionImport.source.value),
-            );
-          if (!serverEntry) throw originalError;
-          await checkActionRuntime(file, serverEntry);
-          const projectedActionCount = countRustStartActions(parseModule(source, file));
-          try {
-            compiled = await lowerRustStartFunctions(
-              resolve(root, rustCompiler),
-              file,
-              source,
-              runtime,
-              projected,
-              projectedActionCount >= 2 ? "shared" : "single",
-            );
-          } catch (retryError) {
-            if (retryError instanceof UnsupportedRustStartLoweringError) {
-              if (
-                /could not project middleware|unexpected token|unsupported browser middleware/i.test(
-                  retryError.message,
-                )
-              )
-                throw retryError;
-              throw originalError;
-            }
-            throw retryError;
-          }
-          for (const provider of compiled.providers)
-            middlewareResolver.resolutions.server.set(
-              middlewareResolutionKey(
-                `forge-start:provider:${provider.id}`,
-                actionImport.source.value,
-              ),
-              serverEntry,
-            );
-        }
-      }
-      registerAction(file, path, compiled);
+      const functions = await compiler.functions(file, path, source);
+      if (!functions.length)
+        throw new Error(`Forge TanStack Start: no createServerFn declarations in ${file}`);
+      await register(file, path, functions, true);
     }
   }
+  const rsc =
+    flight &&
+    (await prepareFlight(
+      root,
+      flight,
+      async (file, source) =>
+        needsStartTransform(source, "ssr") &&
+        (await compiler.functions(file, resolve(root, file), source)).length > 0,
+      clientPrefix,
+      flightActionEndpoint,
+      flightDevGeneration,
+      !!refresh,
+      flightProviderParcelGeneration,
+      startAssets.plugin(false),
+      envDefine(true),
+    ));
+  const admitSource =
+    flight && rustCompiler === undefined ? undefined : await createWorkspaceSourceAdmission(root);
   const flightIsbot =
     flight?.streaming === "upstream"
       ? createRequire(
@@ -4828,18 +2574,24 @@ export async function buildTanStackStart({
         ).resolve("isbot")
       : undefined;
   const resolver = () =>
-    registrations.length
+    serverFunctions.size
       ? `
-    const providers = new Map([${[...registrations].sort().join("\n")}]);
-    export async function getServerFnById(id) {
-      const load = providers.get(id);
-      if (!load) throw new Error("Unknown Start server function");
-      return load();
+    const functions = new Map([${[...serverFunctions]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(
+        ([id, { provider, exportName, client }]) =>
+          `[${JSON.stringify(id)}, [() => import(${JSON.stringify(provider)}), ${JSON.stringify(exportName)}, ${client}]]`,
+      )
+      .join(",\n")}]);
+    export async function getServerFnById(id, access) {
+      const entry = functions.get(id);
+      if (!entry || (access?.origin !== "server" && !entry[2]))
+        throw new Error("Unknown Start server function");
+      return (await entry[0]())[entry[1]];
     }
   `
       : 'export function getServerFnById() { throw new Error("Forge TanStack Start: server functions are not supported"); }';
   const shared = new Map([
-    ...projectedMiddleware,
     [
       startId,
       start
@@ -4851,7 +2603,6 @@ export async function buildTanStackStart({
       "export const hasPluginAdapters = false; export const pluginSerializationAdapters = [];",
     ],
   ]);
-  const browserShared = new Map([...shared, ...browserMiddleware]);
   const nativeForms =
     rsc && rsc.nativeForms.size ? JSON.stringify([...rsc.nativeForms]) : undefined;
   const noNativeForms = `
@@ -4876,7 +2627,7 @@ export async function buildTanStackStart({
   `;
   const browserModules = rsc
     ? new Map([
-        ...browserShared,
+        ...shared,
         [
           nativeFormsId,
           nativeForms
@@ -4924,21 +2675,23 @@ export async function buildTanStackStart({
   `,
         ],
       ])
-    : browserShared;
+    : shared;
   const define = (ssr: boolean) => ({
     ...envDefine(ssr),
     "process.env.NODE_ENV": '"production"',
     "process.env.TSS_ROUTER_BASEPATH": JSON.stringify(routerBasepath),
-    "process.env.TSS_SERVER_FN_BASE": registrations.length
-      ? JSON.stringify(serverFnBase)
-      : "undefined",
+    "process.env.TSS_SERVER_FN_BASE": JSON.stringify(serverFnBase),
   });
   const publicFiles = dev ? [] : await listPublicFiles(root);
   const lazyRoutes = new Map<string, string>();
   const workspaceWatchFiles = new Set<string>();
+  // A failed build returns nothing, so dev watches what was admitted before the failure.
+  if (provisionalMiddlewareFiles) {
+    const add = workspaceWatchFiles.add.bind(workspaceWatchFiles);
+    workspaceWatchFiles.add = (file) => (provisionalMiddlewareFiles.add(file), add(file));
+  }
   const browserEntryId = rsc ? "forge-flight-client" : clientEntryId;
   const buildClient = (
-    discover?: DiscoverAction,
     flightDeps?: ReadonlyMap<string, FlightBoundary["deps"]>,
     cssCandidate = false,
     verifiedCss?: ReadonlyMap<string, readonly string[]>,
@@ -4975,13 +2728,13 @@ export async function buildTanStackStart({
         : define(false),
       plugins: [
         ...(rsc ? [rsc.boundaryEntries, rsc.modules(flightDeps).plugin("browser")] : []),
-        startAssets.plugin(true, discover ? undefined : workspaceWatchFiles),
+        startAssets.plugin(true, workspaceWatchFiles),
         nativePlugin(
           root,
           router,
           runtime,
           customClient
-            ? browserShared
+            ? shared
             : new Map([
                 ...browserModules,
                 ...(autoComponents?.verified &&
@@ -5021,22 +2774,18 @@ export async function buildTanStackStart({
                 ],
               ]),
           true,
-          discover ? undefined : inputs?.browser,
-          discover ? undefined : inspect,
-          rpc.browser,
+          inputs?.browser,
+          inspect,
+          compileStart,
           react,
-          discover ? undefined : lazyRoutes,
-          !rsc && rustCompiler ? resolve(root, rustCompiler) : undefined,
+          lazyRoutes,
           solid,
-          discover,
           admitSource,
           rsc || undefined,
-          discover ? undefined : ownedStyles,
-          discover ? undefined : workspaceWatchFiles,
+          ownedStyles,
+          workspaceWatchFiles,
           autoComponents,
-          middlewareFiles,
-          browserMiddlewareSources,
-          middlewareResolver.resolutions.browser,
+          explicitActions,
         ),
       ],
     });
@@ -5056,10 +2805,7 @@ export async function buildTanStackStart({
       },
     },
   });
-  const buildServer = (
-    artifacts?: ReturnType<typeof browserArtifacts>,
-    discover?: DiscoverAction,
-  ) =>
+  const buildServer = (artifacts?: ReturnType<typeof browserArtifacts>) =>
     bundle({
       entrypoints: [serverEntryId, ...(rsc?.artifacts ?? [])],
       target: "bun",
@@ -5076,7 +2822,7 @@ export async function buildTanStackStart({
       },
       plugins: [
         ...(rsc ? [rsc.boundaryEntries, rsc.modules(artifacts?.flightDeps).plugin("ssr")] : []),
-        startAssets.plugin(false, discover ? undefined : workspaceWatchFiles),
+        startAssets.plugin(false, workspaceWatchFiles),
         nativePlugin(
           root,
           router,
@@ -5207,7 +2953,7 @@ export async function buildTanStackStart({
                   ],
                 ] as const)
               : []),
-            ...(discover ? [] : rpc.providers),
+            ...providers,
             ...(rsc
               ? [
                   [
@@ -5236,7 +2982,7 @@ export async function buildTanStackStart({
               manifestId,
               `export const tsrStartManifest = () => (${JSON.stringify(artifacts ? makeManifest(artifacts) : { routes: {} })});`,
             ],
-            [resolverId, discover ? "export function getServerFnById() {}" : resolver()],
+            [resolverId, resolver()],
             [
               serverEntryId,
               `
@@ -5388,68 +3134,21 @@ export async function buildTanStackStart({
             ],
           ]),
           false,
-          discover ? undefined : inputs?.server,
-          discover ? undefined : inspect,
-          rpc.server,
+          inputs?.server,
+          inspect,
+          compileStart,
           react,
           undefined,
-          !rsc && rustCompiler ? resolve(root, rustCompiler) : undefined,
           solid,
-          discover,
           admitSource,
           rsc || undefined,
           undefined,
-          discover ? undefined : workspaceWatchFiles,
+          workspaceWatchFiles,
           undefined,
-          undefined,
-          serverMiddlewareSources,
-          middlewareResolver.resolutions.server,
-          verifiedServerMiddleware,
-          verifiedSelectorServerFiles,
+          explicitActions,
         ),
       ],
     });
-  if (automaticActions && analyze && rustCompiler) {
-    const canonicalRoot = await realpath(root);
-    const candidates = new Map<string, Promise<void>>();
-    let pending = Promise.resolve();
-    const discover =
-      (browser: boolean): DiscoverAction =>
-      async ({ file, path, kind }, source) => {
-        if (!/^(?:src\/.*\.[jt]sx?|node_modules\/.*\.tsx?)$/.test(file)) return undefined;
-        let candidate = candidates.get(file);
-        if (!candidate) {
-          if (candidates.size >= 128) {
-            throw new Error(
-              "Forge TanStack Start: automatic action discovery exceeded 128 candidates",
-            );
-          }
-          candidate = pending.then(async () => {
-            if (!(await analyze(file, source)).length) return;
-            if (
-              kind !== "workspace" &&
-              !(await exactStartPath(root, canonicalRoot, file)).isFile()
-            ) {
-              throw new Error(`Forge TanStack Start: expected an action source file: ${file}`);
-            }
-            await checkActionRuntime(file, path);
-            const compiled = await lowerRustStartFunctions(
-              resolve(root, rustCompiler),
-              file,
-              source,
-              runtime,
-            );
-            registerAction(file, path, compiled);
-          });
-          pending = candidate;
-          candidates.set(file, candidate);
-        }
-        await candidate;
-        return (browser ? rpc.browser : rpc.server).get(file);
-      };
-    await buildClient(discover(true));
-    await buildServer(undefined, discover(false));
-  }
   let client = await buildClient();
   let artifacts = browserArtifacts(
     client,
@@ -5470,7 +3169,7 @@ export async function buildTanStackStart({
     const transform = importedRouteComponent(root, { local: true });
     const targets: AutoRouteComponents["targets"] = new Map();
     const routes = new Set<string>();
-    const candidate = await buildClient(undefined, undefined, false, undefined, {
+    const candidate = await buildClient(undefined, false, undefined, {
       transform,
       targets,
       routes,
@@ -5502,7 +3201,7 @@ export async function buildTanStackStart({
     const styles = nestedStyles ? undefined : autoRouteStyles(verified);
     if (verified.size && styles) {
       const finalTargets: AutoRouteComponents["targets"] = new Map();
-      const final = await buildClient(undefined, undefined, false, undefined, {
+      const final = await buildClient(undefined, false, undefined, {
         transform,
         targets: finalTargets,
         verified,
@@ -5541,7 +3240,7 @@ export async function buildTanStackStart({
     lazyRoutes.size >= 2
   ) {
     const candidateRoutes = new Map(lazyRoutes);
-    const candidate = await buildClient(undefined, undefined, true);
+    const candidate = await buildClient(undefined, true);
     const candidateArtifacts = browserArtifacts(candidate, candidateRoutes, clientPrefix);
     const verified = await verifiedStartRouteCss(
       root,
@@ -5551,7 +3250,7 @@ export async function buildTanStackStart({
       clientPrefix,
     );
     if (verified) {
-      const final = await buildClient(undefined, undefined, true, verified.plan.byRoute);
+      const final = await buildClient(undefined, true, verified.plan.byRoute);
       const finalArtifacts = browserArtifacts(final, candidateRoutes, clientPrefix);
       const checked = await verifiedStartRouteCss(
         root,
@@ -5585,7 +3284,7 @@ export async function buildTanStackStart({
       [...initialFlightDeps].map(([artifact, { css }]) => [artifact, { js: [], css }]),
     );
     workspaceWatchFiles.clear();
-    client = await buildClient(undefined, cssOnly);
+    client = await buildClient(cssOnly);
     artifacts = browserArtifacts(client, lazyRoutes, clientPrefix, rsc?.artifacts);
     if (
       JSON.stringify(flightCss(artifacts.flightDeps)) !==
@@ -5636,14 +3335,22 @@ export async function buildTanStackStart({
   addImportedAssets();
   const classifiedActions = rsc?.mayRenderActions;
   const classifiedGlobalBuffer = rsc?.mustBufferGlobally;
-  let server = await buildServer(artifacts);
+  // Provider modules can reveal more server functions, so rebuild until the resolver is complete.
+  const buildCompleteServer = async () => {
+    for (;;) {
+      const known = serverFunctions.size;
+      const result = await buildServer(artifacts);
+      if (serverFunctions.size === known) return result;
+    }
+  };
+  let server = await buildCompleteServer();
   if (
     // Assets imported only by server code must join the server's asset table.
     addImportedAssets() ||
     (!classifiedActions && rsc?.mayRenderActions) ||
     (!classifiedGlobalBuffer && rsc?.mustBufferGlobally)
   )
-    server = await buildServer(artifacts);
+    server = await buildCompleteServer();
   const provider = rsc && (await rsc.buildProvider());
   if (flightDevPrefix && rsc) {
     for (const source of rsc.sources) workspaceWatchFiles.add(source);
@@ -5759,13 +3466,7 @@ export async function buildTanStackStart({
         },
       }),
     workspaceWatchFiles: [
-      ...new Set([
-        ...workspaceWatchFiles,
-        ...browserMiddlewareSources,
-        ...serverMiddlewareSources,
-        ...middlewareManifestWatchFiles,
-        ...publicEnv.files,
-      ]),
+      ...new Set([...workspaceWatchFiles, ...publicEnv.files, resolve(root, "package.json")]),
     ].sort(),
     ...(inspect && {
       rustAnalysis: {

@@ -46,9 +46,7 @@ test("runs an action calling a same-module environment helper during React SSR",
       outdir: "dist",
       rustCompiler,
     });
-    const { default: handler } = await import(
-      pathToFileURL(result.serverEntry).href
-    );
+    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
     const response = await handler.fetch(new Request("http://localhost/"));
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("private-environment-value");
@@ -80,8 +78,7 @@ test.each([
           dependencies: { [`@tanstack/${framework}-start`]: "1.170.1" },
         }),
       );
-      if (framework === "vue")
-        await Bun.write(join(root, "tsr.config.json"), '{"target":"vue"}');
+      if (framework === "vue") await Bun.write(join(root, "tsr.config.json"), '{"target":"vue"}');
       await Bun.write(
         join(root, "src/router.ts"),
         `
@@ -186,20 +183,15 @@ test.each([
         root,
         outdir: "dist",
         rustCompiler,
-        ...(mode === "explicit"
-          ? { serverFunctionModules: ["src/actions.ts"] }
-          : {}),
+        ...(mode === "explicit" ? { serverFunctionModules: ["src/actions.ts"] } : {}),
       });
-      const { default: handler } = await import(
-        pathToFileURL(result.serverEntry).href
-      );
+      const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
       const calls: string[] = [];
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         fetch(request) {
-          if (new URL(request.url).pathname.startsWith("/_serverFn/"))
-            calls.push(request.method);
+          if (new URL(request.url).pathname.startsWith("/_serverFn/")) calls.push(request.method);
           return handler.fetch(request);
         },
       });
@@ -214,9 +206,7 @@ test.each([
         cwd: join(root, "dist/public"),
         onlyFiles: true,
       })) {
-        const contents = await Bun.file(
-          join(root, "dist/public", asset),
-        ).text();
+        const contents = await Bun.file(join(root, "dist/public", asset)).text();
         for (const secret of [
           "first-server-private",
           "second-server-private",
@@ -231,7 +221,16 @@ test.each([
       expect(serverSource).not.toContain("first-client-private");
       expect(serverSource).not.toContain("second-client-private");
       expect(serverSource).not.toContain("browser-branch");
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              }
+            : "chrome",
+      });
       await browser.navigate(server.url.href);
       const waitFor = async (expression: string, expected: string) => {
         const deadline = AbortSignal.timeout(5_000);
@@ -244,10 +243,7 @@ test.each([
         expect(actual).toBe(expected);
       };
       await waitFor('document.querySelector("#rpc")?.dataset.ready', "true");
-      await waitFor(
-        'document.querySelector("#rpc")?.dataset.branch',
-        "browser-branch",
-      );
+      await waitFor('document.querySelector("#rpc")?.dataset.branch', "browser-branch");
       await browser.click("#rpc");
       await waitFor(
         'document.querySelector("output")?.textContent',
@@ -274,10 +270,7 @@ test.each(["react", "vue", "solid"] as const)(
     `,
       framework,
     );
-    expect(lowered.providers.map(({ binding }) => binding)).toEqual([
-      "first",
-      "second",
-    ]);
+    expect(lowered.providers.map(({ binding }) => binding)).toEqual(["first", "second"]);
     for (const [index, own, other] of [
       [0, "first", "second"],
       [1, "second", "first"],
@@ -302,7 +295,7 @@ test.each([
   ["solid", "explicit"],
   ["solid", "automatic"],
 ] as const)(
-  "rejects unproven environment helpers in %s action middleware (%s)",
+  "keeps environment helpers in %s action middleware private (%s)",
   async (framework, mode) => {
     const example = join(
       import.meta.dir,
@@ -333,19 +326,21 @@ test.each([
       export const action = createServerFn().middleware([middleware]).handler(() => "private-action");
     `,
       );
-      await expect(
-        buildTanStackStart({
-          root,
-          outdir: "dist",
-          rustCompiler,
-          ...(mode === "explicit"
-            ? { serverFunctionModules: ["src/actions.ts"] }
-            : {}),
-        }),
-      ).rejects.toThrow("Forge Rust compiler could not lower src/actions.ts");
-      expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(
-        false,
-      );
+      const result = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        ...(mode === "explicit" ? { serverFunctionModules: ["src/actions.ts"] } : {}),
+      });
+      expect(await Bun.file(result.serverEntry).text()).toContain("private-action");
+      let files = 0;
+      for await (const file of new Bun.Glob("{client,public}/**/*.js").scan(join(root, "dist"))) {
+        files++;
+        const output = await Bun.file(join(root, "dist", file)).text();
+        expect(output).not.toContain("private-action");
+        expect(output).not.toContain("private-middleware");
+      }
+      expect(files).toBeGreaterThan(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

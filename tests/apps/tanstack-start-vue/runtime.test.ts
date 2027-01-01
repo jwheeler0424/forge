@@ -143,7 +143,16 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
     expect(css).toContain(`[${scope}]`);
 
     using listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
-    await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+    await using browser = new Bun.WebView({
+      backend:
+        process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+            }
+          : "chrome",
+    });
     await browser.navigate(listening.url.href);
     const counter = 'document.querySelector("#sfc-counter")';
     const deadline = AbortSignal.timeout(5_000);
@@ -171,15 +180,52 @@ test("Forge renders and hydrates a Vue Start SFC companion with external blocks 
   }
 }, 15_000);
 
+test("keeps server-only closures from external Vue SFC scripts out of the browser", async () => {
+  const root = await mkdtemp(join(import.meta.dir, ".forge-sfc-"));
+  try {
+    await Bun.write(
+      join(root, "package.json"),
+      '{"dependencies":{"@tanstack/vue-start":"1.170.1"}}',
+    );
+    await Bun.write(
+      join(root, "src/router.ts"),
+      `
+      import { createRootRoute, createRouter } from "@tanstack/vue-router";
+      import Page from "./Page.vue";
+      export function getRouter() { return createRouter({ routeTree: createRootRoute({ component: Page }) }); }
+    `,
+    );
+    await Bun.write(
+      join(root, "src/blocks/page.ts"),
+      `
+      import { createServerOnlyFn } from "@tanstack/vue-start";
+      export default {};
+      export const secret = createServerOnlyFn(() => "forge-sfc-server-secret");
+    `,
+    );
+    await Bun.write(
+      join(root, "src/Page.vue"),
+      `<script src="./blocks/page.ts"></script><template><div>page</div></template>`,
+    );
+    await buildTanStackStart({ root, outdir: join(root, "dist") });
+    for await (const file of new Bun.Glob("client/**/*.js").scan(join(root, "dist"))) {
+      expect(await Bun.file(join(root, "dist", file)).text()).not.toContain(
+        "forge-sfc-server-secret",
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test.each([
-  ["inline", undefined, "unsupported server or environment transform in src/Page.vue"],
-  ["external", "page.ts", "unsupported server or environment transform in src/blocks/page.ts"],
+  ["inline", undefined, "Start factories must be called directly"],
   [
     "server-only",
     "page.server.ts",
     "server-only file in the browser graph: src/blocks/page.server.ts",
   ],
-  ["unproven helper", undefined, "could not project browser environment functions in src/Page.vue"],
+  ["unproven helper", undefined, "Start factories must be called directly"],
 ] as const)(
   "Forge rejects %s Vue SFC scripts that cannot be shipped",
   async (kind, file, diagnostic) => {
@@ -336,7 +382,16 @@ test.each(["explicit", "automatic"] as const)(
       const api = await fetch(new URL("/api/item", server.url));
       expect(api.status).toBe(200);
       expect(await api.text()).toBe("vue-handler-private:item");
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              }
+            : "chrome",
+      });
       await browser.navigate(server.url.href);
       const waitFor = async (expression: string, expected: string) => {
         const deadline = AbortSignal.timeout(5_000);
@@ -384,7 +439,16 @@ test("Forge detects, builds and renders the Vue Start fixture", async () => {
     ).toContain("font-family");
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              }
+            : "chrome",
+      });
       await browser.navigate(listening.url.href);
       expect(await browser.evaluate('document.querySelector("#counter") !== null')).toBe(true);
       const deadline = AbortSignal.timeout(5_000);
@@ -576,7 +640,16 @@ test("Forge links Vue file routes without a React router dependency", async () =
     );
     const listening = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: server.fetch });
     try {
-      await using browser = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"] } : "chrome" });
+      await using browser = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              }
+            : "chrome",
+      });
       await browser.navigate(listening.url.href);
       const navigationStart = await browser.evaluate("performance.timeOrigin");
       await browser.click("#counter");
@@ -607,11 +680,18 @@ test("Forge links Vue file routes without a React router dependency", async () =
       join(root, "src/routes/index.ts"),
       `
       import { createFileRoute } from "@tanstack/vue-router";
-      export const Route = createFileRoute("/")({ server: { handlers: { GET: () => new Response() } } });
+      export const Route = createFileRoute("/")({ server: { handlers: { GET: () => new Response("forge-vue-handler-secret") } } });
     `,
     );
-    await expect(buildTanStackStart({ root, outdir: join(root, "dist") })).rejects.toThrow(
-      /unsupported.*transform/i,
+    const handlers = await buildTanStackStart({ root, outdir: join(root, "dist") });
+    for await (const file of new Bun.Glob("client/**/*.js").scan(join(root, "dist"))) {
+      expect(await Bun.file(join(root, "dist", file)).text()).not.toContain(
+        "forge-vue-handler-secret",
+      );
+    }
+    const handlerServer = await import(`${pathToFileURL(handlers.serverEntry).href}?handlers`);
+    expect(await (await handlerServer.default.fetch(new Request("http://localhost/"))).text()).toBe(
+      "forge-vue-handler-secret",
     );
   } finally {
     await rm(root, { recursive: true, force: true });

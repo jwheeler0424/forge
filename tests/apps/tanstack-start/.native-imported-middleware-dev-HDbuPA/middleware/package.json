@@ -1,0 +1,1 @@
+{"name":"middleware-watch-fixture","type":"module","exports":{"browser":"./first.ts","default":"./server-index.ts"}}

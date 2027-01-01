@@ -176,15 +176,12 @@ test("dispatches file route handlers without publishing private imports", async 
     );
     await expect(
       buildTanStackStart({ root, outdir: "escaped-middleware-rejected", rustCompiler }),
-    ).rejects.toThrow("unsupported file route handler");
+    ).rejects.toThrow("server-only file in the browser graph");
     expect(await Bun.file(join(root, "escaped-middleware-rejected/server.mjs")).exists()).toBe(
       false,
     );
     await Bun.write(route, `${source}\nconst unrelated = { server: true };`);
-    await expect(buildTanStackStart({ root, outdir: "rejected", rustCompiler })).rejects.toThrow(
-      "unsupported server or environment transform",
-    );
-    expect(await Bun.file(join(root, "rejected/server.mjs")).exists()).toBe(false);
+    await buildTanStackStart({ root, outdir: "unrelated", rustCompiler });
     await Bun.write(
       route,
       `import { createFileRoute } from "@tanstack/react-router";

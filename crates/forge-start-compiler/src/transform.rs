@@ -8,7 +8,7 @@ use oxc_ast::{
     ast::{
         CallExpression, Declaration, ExportDefaultDeclarationKind, Expression,
         ImportDeclarationSpecifier, JSXElementName, ObjectExpression, ObjectPropertyKind,
-        Statement,
+        PropertyKey, Statement,
     },
 };
 use oxc_parser::Parser;
@@ -1023,9 +1023,34 @@ impl<'m, 'a> Analyzer<'m, 'a> {
         }
     }
 
+    /// A property name, following computed keys bound to string constants.
+    fn key_name(&self, key: &PropertyKey<'a>) -> Option<String> {
+        if let Some(name) = key.static_name() {
+            return name.as_str().map(str::to_owned);
+        }
+        let mut expression = key.as_expression()?;
+        let mut seen = HashSet::new();
+        loop {
+            if let Expression::StringLiteral(literal) = unwrap(expression) {
+                return literal.value.as_str().map(str::to_owned);
+            }
+            let symbol = self.symbol(expression)?;
+            if !seen.insert(symbol) {
+                return None;
+            }
+            let declaration = self.semantic.scoping().symbol_declaration(symbol);
+            let AstKind::VariableDeclarator(declarator) = self.semantic.nodes().kind(declaration)
+            else {
+                return None;
+            };
+            expression = declarator.init.as_ref()?;
+        }
+    }
+
     /// Client bundles never carry a route's `server` option.
     fn strip_server_routes(&self, edits: &mut Vec<Edit>) -> Result<(), StartDiagnostic> {
         let mut routed = false;
+        let mut api_only = true;
         let mut removed = HashSet::new();
         for node in self.semantic.nodes().iter() {
             let AstKind::CallExpression(call) = node.kind() else {
@@ -1036,13 +1061,19 @@ impl<'m, 'a> Analyzer<'m, 'a> {
             };
             routed = true;
             let Some(object) = self.object(options) else {
+                api_only = false;
                 continue;
             };
             for property in &object.properties {
                 let ObjectPropertyKind::ObjectProperty(property) = property else {
+                    api_only = false;
                     continue;
                 };
-                if !property.key.static_name().is_some_and(|name| name == "server") {
+                if !self
+                    .key_name(&property.key)
+                    .is_some_and(|name| name == "server")
+                {
+                    api_only = false;
                     continue;
                 }
                 if removed.insert(property.span.start) {
@@ -1056,6 +1087,32 @@ impl<'m, 'a> Analyzer<'m, 'a> {
         }
         if !routed {
             return Ok(());
+        }
+        // An API-only route file's otherwise unused imports exist for its server handlers.
+        if api_only && !removed.is_empty() {
+            for statement in self.body {
+                if let Statement::ImportDeclaration(declaration) = statement
+                    && declaration.specifiers.iter().flatten().all(|specifier| {
+                        let symbol = match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(item) => &item.local,
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(item) => &item.local,
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(item) => &item.local,
+                        }
+                        .symbol_id();
+                        self.semantic
+                            .scoping()
+                            .get_resolved_references(symbol)
+                            .next()
+                            .is_none()
+                    })
+                {
+                    edits.push(Edit {
+                        start: declaration.span.start,
+                        end: declaration.span.end,
+                        pieces: Vec::new(),
+                    });
+                }
+            }
         }
         for node in self.semantic.nodes().iter() {
             let AstKind::ObjectProperty(property) = node.kind() else {

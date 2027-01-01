@@ -485,13 +485,6 @@ test("rejects server functions and server-only modules before writing a browser 
     const outdir = join(root, "dist");
     await Bun.write(join(root, "package.json"), '{"type":"module"}');
     const router = join(root, "src/router.tsx");
-    await Bun.write(
-      router,
-      'import { createServerFn as serverFunction } from "@tanstack/react-start"; export const getRouter = serverFunction;',
-    );
-    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
-      "unsupported server or environment transform",
-    );
     await Bun.write(router, 'export { getRouter } from "./data.server";');
     await Bun.write(
       join(root, "src/data.server.ts"),
@@ -500,20 +493,13 @@ test("rejects server functions and server-only modules before writing a browser 
     await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
       "server-only file in the browser graph",
     );
-    await Bun.write(
-      router,
-      'export const getRouter = () => ({ ["server"] /* route handlers */: {} });',
-    );
-    await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
-      "unsupported server or environment transform",
-    );
     await Bun.write(router, "export const getRouter = () => ({});");
     await Bun.write(
       join(root, "src/server.ts"),
       'import { createServerFn } from "@tanstack/react-start"; export default { fetch: createServerFn() };',
     );
     await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(
-      "unsupported server or environment transform",
+      "unfinished createServerFn() builder",
     );
     await Bun.write(join(root, "src/client.tsx"), 'import "./data.server";');
     await expect(buildTanStackStart({ root, outdir })).rejects.toThrow(

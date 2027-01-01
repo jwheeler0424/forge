@@ -182,7 +182,17 @@ test("multiple actions in one module run in production SSR and browser RPC", asy
       expect(browserBytes.includes(Buffer.from("forge-multiple-first-private"))).toBe(false);
       expect(browserBytes.includes(Buffer.from("forge-multiple-second-private"))).toBe(false);
 
-      view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      view = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await view.navigate(server.url.href);
       await view.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);
@@ -293,7 +303,17 @@ test("named reexports retain the defining action ID across runtime targets", asy
     });
     let view: Bun.WebView | undefined;
     try {
-      view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+      view = new Bun.WebView({
+        backend:
+          process.platform === "linux"
+            ? {
+                type: "chrome",
+                path: "/usr/bin/chromium",
+                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                url: false,
+              }
+            : { type: "chrome", url: false },
+      });
       await view.navigate(`http://localhost:${serverRuntime.port}`);
       await view.evaluate(`new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { clearInterval(interval); reject(new Error("hydration timed out")); }, 5000);
@@ -366,23 +386,19 @@ test("discovery fails closed on empty, noncanonical, or invalid explicitly selec
     const module = "src/actions/invalid.functions.ts";
     await Bun.write(join(root, module), "export const value = 42;");
     await expect(build({ serverFunctionDirectory: "src/actions" })).rejects.toThrow(
-      `could not lower ${module}`,
+      `no createServerFn declarations in ${module}`,
     );
     await expect(build({ serverFunctionModules: [module] })).rejects.toThrow(
-      `could not lower ${module}`,
+      `no createServerFn declarations in ${module}`,
     );
     expect(await Bun.file(join(root, "dist/server.mjs")).exists()).toBe(false);
   });
 });
 
-test("duplicate compiler providers fail before publishing build artifacts", async () => {
+test("a malformed compiler response fails before publishing build artifacts", async () => {
   await fixture(async (root) => {
-    const file = "src/actions/duplicate.functions.ts";
+    const file = "src/actions/malformed.functions.ts";
     await Bun.write(join(root, file), "export const value = 42;");
-    const id = Buffer.from(`${file}\0first`).toString("base64url");
-    const fields = ["first", id, "first", "code"];
-    const provider = `${fields.map((field) => Buffer.byteLength(field)).join(" ")}\n${fields.join("")}`;
-    const output = `FORGE_START_LOWER_MANY 1\n1 1 2\nbs${provider}${provider}`;
     const realSpawn = Bun.spawn;
     const response = (text: string) =>
       realSpawn([process.execPath, "-e", `process.stdout.write(${JSON.stringify(text)})`], {
@@ -390,11 +406,11 @@ test("duplicate compiler providers fail before publishing build artifacts", asyn
       });
     const spawn = spyOn(Bun, "spawn")
       .mockImplementationOnce(() => response("FORGE_START_COMPILER 1\n"))
-      .mockImplementationOnce(() => response(output));
+      .mockImplementationOnce(() => response("unexpected"));
     try {
       await expect(
         buildTanStackStart({ root, outdir: "dist", rustCompiler, serverFunctionModules: [file] }),
-      ).rejects.toThrow("Invalid Forge Rust lowering frame");
+      ).rejects.toThrow(`${file}:compiler exited with 0`);
       expect(await readdir(root)).not.toContain("dist");
     } finally {
       spawn.mockRestore();
@@ -423,12 +439,11 @@ test("an explicit conventional file opts in without scanning or changing middlew
     ).rejects.toThrow("Invalid or duplicate Start server function module");
 
     await Bun.write(join(root, "src/start.ts"), "export const startInstance = undefined;");
-    await expect(
-      buildTanStackStart({
-        ...options,
-        serverFunctionModules: [],
-        serverFunctionDirectory: "src/actions",
-      }),
-    ).rejects.toThrow("default Start server and middleware");
+    const custom = await buildTanStackStart({
+      ...options,
+      serverFunctionModules: [],
+      serverFunctionDirectory: "src/actions",
+    });
+    expect(await Bun.file(custom.serverEntry).text()).toContain("forge-explicit-provider");
   });
 });

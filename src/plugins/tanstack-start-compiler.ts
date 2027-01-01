@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { invokeRustStartCompiler, type StartFramework } from "./tanstack-start-rust.ts";
 
@@ -31,10 +31,19 @@ export function needsStartTransform(source: string, environment: StartEnvironmen
 
 let defaultCompiler: Promise<string> | undefined;
 
+// Cargo build scripts exceed Windows MAX_PATH inside deeply nested installs.
+async function targetDirectory() {
+  if (process.platform !== "win32" || crate.length <= 100) return join(crate, "target");
+  const sources = ["Cargo.lock", ...new Bun.Glob("src/**/*.rs").scanSync({ cwd: crate })].sort();
+  const hasher = new Bun.CryptoHasher("sha256");
+  for (const file of sources) hasher.update(await Bun.file(join(crate, file)).bytes());
+  return join(homedir(), ".forge", "start-compiler", hasher.digest("hex").slice(0, 16));
+}
+
 /** Builds (a no-op when current) the compiler shipped with Forge; never searches the app or PATH for it. */
 async function buildDefaultCompiler(root: string) {
   const manifest = join(crate, "Cargo.toml");
-  const target = join(crate, "target");
+  const target = await targetDirectory();
   const executable = join(
     target,
     "release",
@@ -83,12 +92,11 @@ export function createStartCompiler({
 
   const run = async (
     mode: "inspect" | StartEnvironment,
-    file: string,
+    name: string,
     source: string,
     externals: ReadonlyMap<string, Role>,
     ids: ReadonlyMap<string, string> = new Map(),
   ) => {
-    const name = localName(file);
     const header = [
       ...[...externals].map(([local, { role, kind }]) => `ext\t${local}\t${role}\t${kind}\n`),
       ...[...ids].map(([exportName, id]) => `id\t${exportName}\t${id}\n`),
@@ -98,7 +106,7 @@ export function createStartCompiler({
       throw new Error(`Forge TanStack Start: ${name} exceeds the 4 MiB compiler limit`);
     const { output, stderr, code } = await invokeRustStartCompiler(
       await executable(),
-      ["compile-v1", /\.[cm]?ts$/.test(file) ? "ts" : "tsx", mode, name, framework],
+      ["compile-v1", /\.(?:[cm]?ts|vue)$/.test(name) ? "ts" : "tsx", mode, name, framework],
       { input, maxStdoutBytes: 16 * 1024 * 1024, timeoutMs: 30_000 },
     );
     const prefix = "FORGE_START_COMPILE 1\n";
@@ -153,13 +161,13 @@ export function createStartCompiler({
       !/@tanstack\//.test(source)
     )
       return undefined;
-    const { inspection } = await describe(file, source, seen);
+    const { inspection } = await describe(localName(file), file, source, seen);
     const direct = inspection.kinds.get(name);
     if (direct) return direct;
     const forwarded = inspection.from.get(name);
     if (forwarded) {
       const target = resolveModule(forwarded[1], file);
-      return target && exportRole(target, forwarded[0], seen);
+      return target ? exportRole(target, forwarded[0], seen) : undefined;
     }
     if (name === "default") return undefined;
     for (const specifier of inspection.stars) {
@@ -180,11 +188,11 @@ export function createStartCompiler({
     return result;
   };
 
-  const describe = async (file: string, source: string, seen = new Set<string>()) => {
+  const describe = async (file: string, path: string, source: string, seen = new Set<string>()) => {
     const externals = new Map<string, Role>();
     let inspection = await inspect(file, source, externals);
     for (const [local, imported, specifier] of inspection.needs) {
-      const target = resolveModule(specifier, file);
+      const target = resolveModule(specifier, path);
       // `@tanstack` packages are recognised by name, not by reading them.
       if (!target || /[/\\]node_modules[/\\]@tanstack[/\\]/.test(target)) continue;
       const role = await exportRole(target, imported, new Set(seen));
@@ -197,17 +205,17 @@ export function createStartCompiler({
   const identify = (file: string, functions: Inspection["functions"]): StartServerFunction[] =>
     functions.map((entry) => ({
       ...entry,
-      id: createHash("sha256")
-        .update(`${localName(file)}--${entry.exportName}`)
-        .digest("hex"),
+      id: Buffer.from(functions.length === 1 ? file : `${file}\0${entry.variable}`).toString(
+        "base64url",
+      ),
     }));
 
   return {
-    async functions(file: string, source: string) {
-      return identify(file, (await describe(file, source)).inspection.functions);
+    async functions(file: string, path: string, source: string) {
+      return identify(file, (await describe(file, path, source)).inspection.functions);
     },
-    async compile(file: string, source: string, environment: StartEnvironment) {
-      const { externals, inspection } = await describe(file, source);
+    async compile(file: string, path: string, source: string, environment: StartEnvironment) {
+      const { externals, inspection } = await describe(file, path, source);
       const functions = identify(file, inspection.functions);
       const code = await run(
         environment,
