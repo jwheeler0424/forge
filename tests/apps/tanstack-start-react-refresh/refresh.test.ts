@@ -75,10 +75,36 @@ test("ordinary Start refreshes a loaded React leaf in place and reloads for a ho
     } finally {
       reader.releaseLock();
     }
-    await using view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+    await using view = new Bun.WebView({
+      backend:
+        process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              url: false,
+            }
+          : { type: "chrome", url: false },
+    });
     const hmr = new WebSocket(new URL("/_hmr", url.replace(/^http:/, "ws:")));
     const events: unknown[] = [];
     hmr.addEventListener("message", (event) => events.push(JSON.parse(event.data)));
+    const nextEvent = () =>
+      new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          hmr.removeEventListener("message", onMessage);
+          reject(
+            new Error(
+              `Start HMR event timed out; child exit: ${child?.exitCode}; events: ${JSON.stringify(events)}; output: ${output}`,
+            ),
+          );
+        }, 5_000);
+        const onMessage = (event: MessageEvent) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(event.data));
+        };
+        hmr.addEventListener("message", onMessage, { once: true });
+      });
     try {
       await expect.poll(() => hmr.readyState).toBe(WebSocket.OPEN);
       await view.navigate(url);
@@ -102,21 +128,20 @@ test("ordinary Start refreshes a loaded React leaf in place and reloads for a ho
       ).toBe(true);
       const initialNavigation = await navigation();
 
-      await Bun.write(stylesheet, "#counter { color: blue; }");
-      await expect
-        .poll(() => events.at(-1))
-        .toMatchObject({ type: "update", stylesheet: { to: expect.any(String) } });
+      const [cssEvent] = await Promise.all([
+        nextEvent(),
+        Bun.write(stylesheet, "#counter { color: blue; }"),
+      ]);
+      expect(cssEvent).toMatchObject({ type: "update", stylesheet: { to: expect.any(String) } });
       await expect.poll(color).toBe("rgb(0, 0, 255)");
       expect(await text()).toBe("Before: 1");
       expect(await sameNode()).toBe(true);
 
-      await Bun.write(leaf, counter("After"));
-      await expect
-        .poll(() => events.at(-1))
-        .toMatchObject({
-          type: "update",
-          reactRefresh: { id: expect.any(String), url: expect.any(String) },
-        });
+      const [refreshEvent] = await Promise.all([nextEvent(), Bun.write(leaf, counter("After"))]);
+      expect(refreshEvent).toMatchObject({
+        type: "update",
+        reactRefresh: { id: expect.any(String), url: expect.any(String) },
+      });
       await expect.poll(text).toBe("After: 1");
       expect(await navigation()).toBe(initialNavigation);
       expect(await sameNode()).toBe(true);
@@ -124,13 +149,20 @@ test("ordinary Start refreshes a loaded React leaf in place and reloads for a ho
       await view.click("#counter");
       await expect.poll(text).toBe("After: 2");
 
-      await Bun.write(leaf, "export function Counter( {");
-      await expect.poll(() => events.at(-1)).toMatchObject({ type: "error" });
+      const [errorEvent] = await Promise.all([
+        nextEvent(),
+        Bun.write(leaf, "export function Counter( {"),
+      ]);
+      expect(errorEvent).toMatchObject({ type: "error" });
       expect(await navigation()).toBe(initialNavigation);
       expect(await sameNode()).toBe(true);
       expect(await text()).toBe("After: 2");
 
-      await Bun.write(leaf, counter("Incompatible", true));
+      const [reloadEvent] = await Promise.all([
+        nextEvent(),
+        Bun.write(leaf, counter("Incompatible", true)),
+      ]);
+      expect(reloadEvent).toEqual({ type: "update", paths: ["src/Counter.tsx"] });
       await expect.poll(navigation).not.toBe(initialNavigation);
       expect(events.at(-1)).toEqual({ type: "update", paths: ["src/Counter.tsx"] });
       await expect.poll(text).toBe("Incompatible: 0!");

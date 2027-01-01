@@ -515,14 +515,137 @@ function lowerInlineFlightAction(
   );
   const unique = (base: string) => {
     while (names.has(base)) base += "_";
+    names.add(base);
     return base;
   };
-  const hoisted = unique("__forgeInlineFlightAction");
   const register = unique("__forgeRegisterFlightFile");
   const bind = unique("__forgeBindFlightAction");
-  let transformed: string | undefined;
+  const edits: { start: number; end: number; text: string }[] = [];
+  const declarations: { definition: string; registration: string; stateful: string }[] = [];
+  const arrowDeclarations: string[] = [];
+  const namedOwners = new Set<number>();
+  const targets = new Set<string>();
+  let needsBind = false;
+  let exportedHoistedFunction = false;
+  let capturedNamedAction = false;
   const directEvals: ScopePath[] = [];
+  const checkedStatefulCalls = new Set<SyntaxNode>();
+  const checkStatefulCalls: (() => void)[] = [];
+  const resolveStaticValue = (
+    node: SyntaxNode | null | undefined,
+    scope: ScopePath,
+    seen: Set<ScopePath>,
+  ): { node: SyntaxNode; scope: ScopePath } | undefined => {
+    while (
+      node &&
+      [
+        "ParenthesizedExpression",
+        "TSAsExpression",
+        "TSSatisfiesExpression",
+        "TSTypeAssertion",
+        "TSNonNullExpression",
+      ].includes(node.type)
+    )
+      node = node.expression;
+    if (!node) return;
+    if (node.type === "Identifier" && node.name) {
+      const binding = scope.scope.getBinding(node.name);
+      if (!binding || !binding.constant || seen.has(binding.path)) return;
+      seen.add(binding.path);
+      if (binding.path.node.type === "VariableDeclarator")
+        return resolveStaticValue(binding.path.node.init, binding.path, seen);
+      if (binding.path.node.type === "FunctionDeclaration")
+        return { node: binding.path.node, scope: binding.path };
+      return;
+    }
+    if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+      const name = node.computed
+        ? node.property?.type === "StringLiteral"
+          ? node.property.value
+          : undefined
+        : node.property?.name;
+      if (typeof name !== "string") return;
+      const object = resolveStaticValue(node.object, scope, seen);
+      if (object?.node.type !== "ObjectExpression") return;
+      for (const property of [...(object.node.properties ?? [])].reverse()) {
+        if (property.type !== "ObjectProperty" || property.computed) return;
+        const key = property.key?.name ?? property.key?.value;
+        if (key === name && property.value && typeof property.value === "object")
+          return resolveStaticValue(property.value, object.scope, seen);
+      }
+      return;
+    }
+    return { node, scope };
+  };
+  const containsInlineAction = (
+    node: SyntaxNode | null | undefined,
+    scope: ScopePath,
+    seen: Set<ScopePath>,
+  ): boolean => {
+    while (
+      node &&
+      [
+        "ParenthesizedExpression",
+        "TSAsExpression",
+        "TSSatisfiesExpression",
+        "TSTypeAssertion",
+        "TSNonNullExpression",
+      ].includes(node.type)
+    )
+      node = node.expression;
+    if (!node) return false;
+    if (
+      ["FunctionDeclaration", "ArrowFunctionExpression"].includes(node.type) &&
+      hasNestedServerDirective(node)
+    )
+      return true;
+    if (node.type === "Identifier" && node.name) {
+      const binding = scope.scope.getBinding(node.name);
+      if (!binding || !binding.constant || seen.has(binding.path)) return false;
+      seen.add(binding.path);
+      if (binding.path.node.type === "FunctionDeclaration")
+        return hasNestedServerDirective(binding.path.node);
+      return (
+        binding.path.node.type === "VariableDeclarator" &&
+        containsInlineAction(binding.path.node.init, binding.path, seen)
+      );
+    }
+    if (node.type === "ObjectExpression")
+      return (node.properties ?? []).some((property) =>
+        property.type === "SpreadElement"
+          ? containsInlineAction(property.argument, scope, seen)
+          : property.type === "ObjectProperty" &&
+            typeof property.value === "object" &&
+            containsInlineAction(property.value, scope, seen),
+      );
+    if (node.type === "ArrayExpression")
+      return (node.elements ?? []).some((element) => containsInlineAction(element, scope, seen));
+    if (node.type === "SpreadElement") return containsInlineAction(node.argument, scope, seen);
+    if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+      const value = resolveStaticValue(node, scope, new Set(seen));
+      return !!value && containsInlineAction(value.node, value.scope, seen);
+    }
+    return false;
+  };
   traverse(ast, {
+    "ExportNamedDeclaration|ExportDefaultDeclaration"(path) {
+      const declaration = path.node.declaration;
+      if (declaration?.type === "FunctionDeclaration") exportedHoistedFunction = true;
+      const names = [
+        ...(declaration?.type === "Identifier" ? [declaration] : []),
+        ...(!path.node.source
+          ? (path.node.specifiers ?? []).map((specifier) => specifier.local)
+          : []),
+      ];
+      if (
+        names.some(
+          (name) =>
+            name?.name &&
+            path.scope.getBinding(name.name)?.path.node.type === "FunctionDeclaration",
+        )
+      )
+        exportedHoistedFunction = true;
+    },
     CallExpression(path) {
       let callee = path.node.callee;
       while (
@@ -548,7 +671,10 @@ function lowerInlineFlightAction(
       if (!isDirective(path.node, "use server")) return;
       const body = path.parentPath;
       const action = body?.parentPath;
-      const ownerBody = action?.parentPath;
+      const arrow = action?.node.type === "ArrowFunctionExpression";
+      const declarator = arrow ? action?.parentPath : undefined;
+      const variable = declarator?.parentPath;
+      const ownerBody = arrow ? variable?.parentPath : action?.parentPath;
       const owner = ownerBody?.parentPath;
       const ownerParent = owner?.parentPath;
       const module = ownerParent?.node.type.startsWith("Export")
@@ -556,8 +682,14 @@ function lowerInlineFlightAction(
         : ownerParent;
       if (
         !action ||
-        action.node.type !== "FunctionDeclaration" ||
+        (action.node.type !== "FunctionDeclaration" && !arrow) ||
         !asyncFunction(action.node) ||
+        (arrow &&
+          (declarator?.node.type !== "VariableDeclarator" ||
+            declarator.node.init !== action.node ||
+            variable?.node.type !== "VariableDeclaration" ||
+            variable.node.kind !== "const" ||
+            variable.node.declarations?.length !== 1)) ||
         !owner ||
         owner.node.type !== "FunctionDeclaration" ||
         module?.node.type !== "Program" ||
@@ -567,17 +699,20 @@ function lowerInlineFlightAction(
         return reject(
           "expected a file-level directive or a named async declaration directly inside a top-level provider function",
         );
-      const actionName = action.node.id;
+      const actionName = arrow ? declarator?.node.id : action.node.id;
       const ownerName = owner.node.id?.name;
       if (!actionName?.name || !ownerName || !/^[A-Z]/.test(ownerName)) {
         return reject("expected a named provider component and action function");
       }
       const declarationBinding = owner.scope.getBinding(actionName.name);
-      if (declarationBinding?.path !== action || !declarationBinding.constant) {
+      if (
+        !declarationBinding ||
+        declarationBinding.path !== (arrow ? declarator : action) ||
+        !declarationBinding.constant
+      ) {
         return reject("expected a unique, unmodified action binding");
       }
-      if (transformed !== undefined)
-        return reject("only one inline action per module is supported");
+      const hoisted = unique("__forgeInlineFlightAction");
 
       const captures = new Set<string>();
       action.traverse({
@@ -591,6 +726,53 @@ function lowerInlineFlightAction(
             if (reference.node.start < body.node.start) {
               reject(`captures local binding ${literal(name)} in action parameters`);
             }
+            let capturedBinding: typeof binding | undefined = binding;
+            const seenBindings = new Set<ScopePath>();
+            while (capturedBinding && !seenBindings.has(capturedBinding.path)) {
+              seenBindings.add(capturedBinding.path);
+              if (
+                capturedBinding.path.node.type === "FunctionDeclaration" &&
+                hasNestedServerDirective(capturedBinding.path.node)
+              )
+                reject(`captures inline action ${literal(name)}`);
+              if (capturedBinding.path.node.type !== "VariableDeclarator") break;
+              let initializer = capturedBinding.path.node.init;
+              while (
+                initializer &&
+                [
+                  "ParenthesizedExpression",
+                  "TSAsExpression",
+                  "TSSatisfiesExpression",
+                  "TSTypeAssertion",
+                  "TSNonNullExpression",
+                ].includes(initializer.type)
+              )
+                initializer = initializer.expression;
+              if (
+                initializer?.type === "ArrowFunctionExpression" &&
+                hasNestedServerDirective(initializer)
+              )
+                reject(`captures inline action ${literal(name)}`);
+              if (
+                initializer &&
+                ["ArrowFunctionExpression", "FunctionExpression", "ClassExpression"].includes(
+                  initializer.type,
+                )
+              )
+                reject(`captures unsupported local binding ${literal(name)}`);
+              if (
+                !capturedBinding.constant ||
+                initializer?.type !== "Identifier" ||
+                !initializer.name
+              )
+                break;
+              capturedBinding = capturedBinding.path.scope.getBinding(initializer.name);
+            }
+            if (
+              binding.path.node.type === "VariableDeclarator" &&
+              containsInlineAction(binding.path.node.init, binding.path, new Set())
+            )
+              reject(`captures inline action ${literal(name)}`);
             const declaration = binding.path.parentPath;
             if (
               !binding.constant ||
@@ -626,7 +808,10 @@ function lowerInlineFlightAction(
         )
       )
         return reject(`${count ? "captured " : "inline "}action is exposed to direct eval`);
-      const target = literal(targetId(`inline:${ownerName}:${actionName.name}`));
+      const targetName = targetId(`inline:${ownerName}:${actionName.name}`);
+      if (targets.has(targetName)) return reject("inline action identity is not unique");
+      targets.add(targetName);
+      const target = literal(targetName);
       const unwrap = (node: SyntaxNode | null | undefined): SyntaxNode | null | undefined => {
         while (
           node &&
@@ -1216,7 +1401,6 @@ function lowerInlineFlightAction(
       if (escapedHelper)
         reject("inline action helper escapes analysis; call statefulFlightAction directly");
       let statefulImport: string | undefined;
-      const checkedStatefulCalls = new Set<SyntaxNode>();
       const references = declarationBinding.referencePaths.map((reference) => ({
         reference,
         safe: true,
@@ -1362,62 +1546,109 @@ function lowerInlineFlightAction(
           checkedStatefulCalls.add(ancestor.node);
         }
       }
-      owner.traverse({
-        "CallExpression|OptionalCallExpression"(call) {
-          if (checkedStatefulCalls.has(call.node)) return;
-          const imported = statefulCallee(call, call.node.callee);
-          if (!imported) return;
-          const callee = unwrap(call.node.callee);
-          const bindingHelper =
-            callee &&
-            ["MemberExpression", "OptionalMemberExpression"].includes(callee.type) &&
-            propertyName(callee) === "bind";
-          if (bindingHelper && call.node.arguments?.length === 1) return;
-          const indirect =
-            callee &&
-            ["MemberExpression", "OptionalMemberExpression"].includes(callee.type) &&
-            (propertyName(callee) === "call" || propertyName(callee) === "bind");
-          let argument =
-            indirect && call.node.arguments?.length === 2
-              ? unwrap(call.node.arguments[1])
-              : call.node.arguments?.length === 1 && unwrap(call.node.arguments[0]);
-          let argumentPath = call;
-          const seen = new Set<ScopePath>();
-          while (argument && argument.type === "Identifier" && argument.name) {
-            const binding = argumentPath.scope.getBinding(argument.name);
-            if (!binding || seen.has(binding.path)) break;
-            if (binding.scope.path.node.type === "Program") return;
+      checkStatefulCalls.push(() =>
+        owner.traverse({
+          "CallExpression|OptionalCallExpression"(call) {
+            if (checkedStatefulCalls.has(call.node)) return;
+            const imported = statefulCallee(call, call.node.callee);
+            if (!imported) return;
+            const callee = unwrap(call.node.callee);
+            const bindingHelper =
+              callee &&
+              ["MemberExpression", "OptionalMemberExpression"].includes(callee.type) &&
+              propertyName(callee) === "bind";
+            if (bindingHelper && call.node.arguments?.length === 1) return;
+            const indirect =
+              callee &&
+              ["MemberExpression", "OptionalMemberExpression"].includes(callee.type) &&
+              (propertyName(callee) === "call" || propertyName(callee) === "bind");
+            let argument =
+              indirect && call.node.arguments?.length === 2
+                ? unwrap(call.node.arguments[1])
+                : call.node.arguments?.length === 1 && unwrap(call.node.arguments[0]);
+            let argumentPath = call;
+            const seen = new Set<ScopePath>();
+            while (argument && argument.type === "Identifier" && argument.name) {
+              const binding = argumentPath.scope.getBinding(argument.name);
+              if (!binding || seen.has(binding.path)) break;
+              if (binding.scope.path.node.type === "Program") return;
+              if (
+                !binding.constant ||
+                binding.kind !== "const" ||
+                binding.path.node.type !== "VariableDeclarator"
+              )
+                break;
+              seen.add(binding.path);
+              argumentPath = binding.path;
+              argument = unwrap(binding.path.node.init);
+            }
             if (
-              !binding.constant ||
-              binding.kind !== "const" ||
-              binding.path.node.type !== "VariableDeclarator"
+              argument &&
+              ["MemberExpression", "OptionalMemberExpression"].includes(argument.type) &&
+              propertyName(argument) &&
+              argument.object?.type === "Identifier" &&
+              argument.object.name &&
+              argumentPath.scope.getBinding(argument.object.name)?.path.node.type ===
+                "ImportNamespaceSpecifier"
             )
-              break;
-            seen.add(binding.path);
-            argumentPath = binding.path;
-            argument = unwrap(binding.path.node.init);
-          }
-          if (
-            argument &&
-            ["MemberExpression", "OptionalMemberExpression"].includes(argument.type) &&
-            propertyName(argument) &&
-            argument.object?.type === "Identifier" &&
-            argument.object.name &&
-            argumentPath.scope.getBinding(argument.object.name)?.path.node.type ===
-              "ImportNamespaceSpecifier"
-          )
-            return;
-          if (imported.evalRisk) reject("stateful inline action helper is exposed to direct eval");
-          reject(
-            "stateful inline action identity is ambiguous; pass an unmodified action directly",
-          );
-        },
-      });
+              return;
+            if (imported.evalRisk)
+              reject("stateful inline action helper is exposed to direct eval");
+            reject(
+              "stateful inline action identity is ambiguous; pass an unmodified action directly",
+            );
+          },
+        }),
+      );
+      if (arrow) {
+        if (statefulImport) return reject("stateful inline arrow actions are not supported");
+        if (count > 32) return reject("too many captured arguments");
+        const parameter = ast.tokens.find(
+          ({ start, type }) =>
+            start >= (action.node.typeParameters?.end ?? action.node.start + 5) && !!type.label,
+        );
+        if (parameter?.type.label !== "(")
+          return reject("inline arrow action parameters must be parenthesized");
+        const prefix = [...captures].join(", ");
+        const declaration =
+          `const ${hoisted} = ` +
+          contents.slice(start, parameter.end) +
+          prefix +
+          (count && action.node.params?.length ? ", " : "") +
+          contents.slice(parameter.end, path.node.start) +
+          contents.slice(path.node.end, end) +
+          ";";
+        needsBind = true;
+        edits.push({ start, end, text: `${bind}(${hoisted}${count ? `, ${prefix}` : ""})` });
+        arrowDeclarations.push(`${declaration}\n${register}(${target}, ${hoisted}, ${count});`);
+        return;
+      }
       if (count) {
         if (count > 32) return reject("too many captured arguments");
         if (declarationBinding.referencePaths.some((reference) => reference.node.start < start)) {
           return reject("captured action is referenced before its declaration");
         }
+        if (
+          declarationBinding.referencePaths.some((reference) => {
+            let ancestor = reference.parentPath;
+            while (ancestor && ancestor !== owner) {
+              if (
+                [
+                  "FunctionDeclaration",
+                  "FunctionExpression",
+                  "ArrowFunctionExpression",
+                  "ObjectMethod",
+                  "ClassMethod",
+                  "ClassPrivateMethod",
+                ].includes(ancestor.node.type)
+              )
+                return true;
+              ancestor = ancestor.parentPath;
+            }
+            return false;
+          })
+        )
+          return reject("captured action is referenced from a nested function");
         const parameter = ast.tokens.find(
           ({ start, type }) =>
             start >= (action.node.typeParameters?.end ?? actionName.end) && type.label === "(",
@@ -1431,12 +1662,18 @@ function lowerInlineFlightAction(
           (action.node.params?.length ? ", " : "") +
           contents.slice(parameter, path.node.start) +
           contents.slice(path.node.end, end);
-        transformed =
-          contents.slice(0, start) +
-          `const ${actionName.name} = ${bind}(${hoisted}, ${prefix});` +
-          contents.slice(end) +
-          `\n${declaration}\nimport { registerFlightFileFunction as ${register}, bindFlightFileFunction as ${bind} } from ${literal(functionsId)};\n` +
-          `${register}(${target}, ${hoisted}, ${count});`;
+        needsBind = true;
+        capturedNamedAction = true;
+        edits.push({
+          start,
+          end,
+          text: `const ${actionName.name} = ${bind}(${hoisted}, ${prefix});`,
+        });
+        declarations.push({
+          definition: declaration,
+          registration: `${register}(${target}, ${hoisted}, ${count});`,
+          stateful: "",
+        });
         return;
       }
       const declaration =
@@ -1445,17 +1682,79 @@ function lowerInlineFlightAction(
         contents.slice(actionName.end, path.node.start) +
         contents.slice(path.node.end, end);
       const first = (ownerBody.node.body as SyntaxNode[])[0]!.start;
-      const withoutAction = contents.slice(0, start) + contents.slice(end);
-      transformed =
-        withoutAction.slice(0, first) +
-        `var ${actionName.name} = ${hoisted};\n` +
-        withoutAction.slice(first) +
-        `\n${declaration}\nimport { registerFlightFileFunction as ${register} } from ${literal(functionsId)};\n` +
-        `${register}(${target}, ${hoisted});` +
-        (statefulImport ? `\n${statefulImport}(${hoisted});` : "");
+      namedOwners.add(first);
+      edits.push({ start, end, text: "" });
+      edits.push({ start: first, end: first, text: `var ${actionName.name} = ${hoisted};\n` });
+      declarations.push({
+        definition: declaration,
+        registration: `${register}(${target}, ${hoisted});`,
+        stateful: statefulImport ? `\n${statefulImport}(${hoisted});` : "",
+      });
     },
   });
-  if (transformed === undefined) return reject("no supported action declaration found");
+  for (const check of checkStatefulCalls) check();
+  if (!declarations.length && !arrowDeclarations.length)
+    return reject("no supported action declaration found");
+  const runtimeImport =
+    `import { registerFlightFileFunction as ${register}` +
+    `${needsBind ? `, bindFlightFileFunction as ${bind}` : ""} } from ${literal(functionsId)};\n`;
+  let earlyRegistration = false;
+  if (
+    arrowDeclarations.length ||
+    capturedNamedAction ||
+    declarations.some(({ stateful }) => stateful)
+  ) {
+    if (exportedHoistedFunction && (arrowDeclarations.length || capturedNamedAction))
+      return reject(
+        "inline actions requiring early registration cannot coexist with exported hoisted functions",
+      );
+    const first = ast.program.body[0]!.start;
+    let earlyDeclarations: string[];
+    if (exportedHoistedFunction) {
+      if (directEvals.length)
+        return reject("guarded inline registration is exposed to direct eval");
+      const ensure = unique("__forgeEnsureFlightRegistration");
+      const status = unique("__forgeFlightRegistrationStatus");
+      earlyDeclarations = [
+        ...declarations.map(({ definition }) => definition),
+        `var ${status};\nfunction ${ensure}() {\n` +
+          `if (${status} === 2) return;\n` +
+          `if (${status}) throw new Error("Forge Flight registration failed or is reentrant");\n` +
+          `${status} = 1;\n` +
+          declarations.map(({ registration }) => registration).join("\n") +
+          `\n${status} = 2;\n}\n${ensure}();`,
+      ];
+      for (const owner of namedOwners)
+        edits.push({ start: owner, end: owner, text: `${ensure}();\n` });
+    } else {
+      earlyDeclarations = declarations.map(
+        ({ definition, registration }) => `${definition}\n${registration}`,
+      );
+    }
+    for (const declaration of declarations) {
+      declaration.definition = "";
+      declaration.registration = "";
+    }
+    edits.push({
+      start: first,
+      end: first,
+      text: `\n${runtimeImport}${arrowDeclarations.concat(earlyDeclarations).join("\n")}\n`,
+    });
+    earlyRegistration = true;
+  }
+  let transformed = contents;
+  for (const edit of edits.sort(
+    (left, right) => right.start - left.start || right.end - left.end,
+  )) {
+    transformed = transformed.slice(0, edit.start) + edit.text + transformed.slice(edit.end);
+  }
+  transformed +=
+    `\n${earlyRegistration ? "" : runtimeImport}` +
+    declarations
+      .map(({ definition, registration, stateful }) =>
+        [definition, registration + stateful].filter(Boolean).join("\n"),
+      )
+      .join("\n");
   return {
     kind: "inline" as const,
     exports: new Map<string, string>(),

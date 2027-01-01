@@ -200,7 +200,12 @@ test("generated client returns ordinary File-containing FormData after one mutat
     const output = await child.stdout.getReader().read();
     const url = new TextDecoder().decode(output.value).trim();
     expect(url).toMatch(/^http:\/\//);
-    browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
+    browser = await chromium.launch({
+      ...(process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     const page = await browser.newPage();
     await page.goto(url);
     await page.waitForFunction(
@@ -421,7 +426,12 @@ test("Chrome preserves ordinary FormData and rich scalar action state through Pa
     const output = await child.stdout.getReader().read();
     const url = new TextDecoder().decode(output.value).trim();
     expect(url).toMatch(/^http:\/\//);
-    browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
+    browser = await chromium.launch({
+      ...(process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     const page = await browser.newPage();
     page.setDefaultTimeout(8_000);
     await page.goto(url);
@@ -1450,7 +1460,7 @@ test.each([false, true])(
       .replace('import * as actions from "./actions";', "")
       .replace(
         /import \{ registerFlightFileFunction as __forgeRegisterFlightFile(?:, bindFlightFileFunction as __forgeBindFlightAction)? \} from "forge-start:flight-functions";/,
-        "const __forgeRegisterFlightFile = registerFlightFileFunction, __forgeBindFlightAction = bindFlightFileFunction;",
+        "function __forgeRegisterFlightFile(...args) { return registerFlightFileFunction(...args); } function __forgeBindFlightAction(...args) { return bindFlightFileFunction(...args); }",
       );
     const result = await run(
       `${generated}
@@ -3679,7 +3689,12 @@ test("React resumes and hydrates pre-bound action state with the dispatched arit
     ],
   });
   expect(build.success).toBe(true);
-  const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
+  const browser = await chromium.launch({
+    ...(process.platform === "linux"
+      ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+      : { channel: "chrome" }),
+    timeout: 10_000,
+  });
   try {
     const page = await browser.newPage();
     const pageErrors: string[] = [];
@@ -5333,7 +5348,12 @@ test("Chrome resumes explicit binary graph forms and submits again after hydrati
         );
       },
     });
-    browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
+    browser = await chromium.launch({
+      ...(process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     const context = await browser.newContext();
     const page = await context.newPage();
     const errors: string[] = [];
@@ -6006,7 +6026,12 @@ test("interoperates between Bun and Chrome for rich hydration graphs", async () 
     },
   });
   try {
-    const browser = await chromium.launch({ ...(process.platform === "linux" ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] } : { channel: "chrome"}), timeout: 10_000 });
+    const browser = await chromium.launch({
+      ...(process.platform === "linux"
+        ? { executablePath: "/usr/bin/chromium", args: ["--no-sandbox", "--disable-dev-shm-usage"] }
+        : { channel: "chrome" }),
+      timeout: 10_000,
+    });
     try {
       const page = await browser.newPage();
       const errors: string[] = [];

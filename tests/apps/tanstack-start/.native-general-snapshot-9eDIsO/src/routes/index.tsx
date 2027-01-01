@@ -1,0 +1,1 @@
+import { createFileRoute } from "@tanstack/react-router"; import { first } from "../actions"; import { generation } from "../shared"; import { packageGeneration } from "snapshot-fixture"; export const Route = createFileRoute("/")({ loader: async () => [await first(), generation, packageGeneration], component: () => <p>{Route.useLoaderData().join("|")}</p> });

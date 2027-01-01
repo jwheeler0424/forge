@@ -1,0 +1,1 @@
+import { createMiddleware, createServerFn } from "@tanstack/react-start"; const client = createMiddleware({ type: "function" }).client(({ next }) => next({ sendContext: { generation: "public-generation-after" } })); export const first = createServerFn().middleware([client]).handler(() => "private-generation-after");

@@ -1,0 +1,1 @@
+import { createServerFn } from "@tanstack/react-start"; export const generation = "ordinary-after"; export const secret = createServerFn().handler(() => "ordinary-private-after");

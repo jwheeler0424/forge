@@ -69,12 +69,14 @@ export function createStartAssets({
   root,
   prefix,
   isServerModule,
-  isPrivateScript,
+  readScriptSource,
+  isSafeScriptSource,
 }: {
   root: string;
   prefix: string;
   isServerModule: (local: string) => boolean;
-  isPrivateScript: (source: string) => boolean;
+  readScriptSource: (path: string) => Promise<string>;
+  isSafeScriptSource: (local: string, path: string, source: string) => Promise<boolean>;
 }) {
   const files = new Map<string, StartAsset>();
   const add = (name: string, bytes: Uint8Array<ArrayBuffer>) => {
@@ -123,6 +125,8 @@ export function createStartAssets({
   };
 
   function plugin(browser: boolean, watched?: Set<string>): BunPlugin {
+    const checkedSources = new Map<string, string>();
+    const checkedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
     const check = async (file: string, query: string) => {
       const [canonicalRoot, canonical] = await Promise.all([realpath(root), realpath(file)]);
       const dependency = /[/\\]node_modules[/\\]/.test(file);
@@ -141,12 +145,21 @@ export function createStartAssets({
         throw new Error(`Forge TanStack Start: server-only file in the browser graph: ${local}`);
       }
       // A published or inlined script must not disclose server-only code.
-      if (
-        (query === "url" || (query === "raw" && browser)) &&
-        /\.[cm]?[jt]sx?$|\.vue$/i.test(canonical) &&
-        isPrivateScript(await Bun.file(canonical).text())
-      ) {
-        throw new Error(`Forge TanStack Start: ?${query} would expose server code: ${local}`);
+      if ((query === "url" || query === "raw") && /\.[cm]?[jt]sx?$|\.vue$/i.test(canonical)) {
+        const source = await readScriptSource(canonical);
+        if ((browser || query === "url") && !(await isSafeScriptSource(local, canonical, source))) {
+          throw new Error(`Forge TanStack Start: ?${query} would expose server code: ${local}`);
+        }
+        checkedSources.set(file, source);
+        if (query === "url") {
+          const bytes = await Bun.file(canonical)
+            .bytes()
+            .catch(() => undefined);
+          checkedBytes.set(
+            file,
+            bytes && new TextDecoder().decode(bytes) === source ? bytes : Buffer.from(source),
+          );
+        }
       }
       if (!dependency) watched?.add(canonical);
     };
@@ -169,13 +182,15 @@ export function createStartAssets({
           return { path: resolved.path, namespace: `forge-start-${query || "url"}` };
         });
         builder.onLoad({ filter: /.*/, namespace: "forge-start-raw" }, async ({ path }) => ({
-          contents: `export default ${JSON.stringify(await Bun.file(path).text())};`,
+          contents: `export default ${JSON.stringify(
+            checkedSources.get(path) ?? (await Bun.file(path).text()),
+          )};`,
           loader: "js",
         }));
         builder.onLoad({ filter: /.*/, namespace: "forge-start-url" }, async ({ path }) => {
           const url = /\.css$/i.test(path)
             ? await stylesheet(path)
-            : emit(path, await Bun.file(path).bytes());
+            : emit(path, checkedBytes.get(path) ?? (await Bun.file(path).bytes()));
           return { contents: `export default ${JSON.stringify(url)};`, loader: "js" };
         });
       },

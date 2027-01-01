@@ -35,6 +35,14 @@ const parse = loadFlightParser(root);
 const lower = (source: string) =>
   lowerFlightServerFile("src/actions.ts", source, parse, (name) => name);
 
+async function decodeFlightResult(body: string): Promise<unknown> {
+  const require = createRequire(join(root, "package.json"));
+  const codec = require("react-server-dom-parcel/client.browser") as {
+    createFromReadableStream(stream: ReadableStream<Uint8Array>): Promise<unknown>;
+  };
+  return codec.createFromReadableStream(new Response(body).body!);
+}
+
 test("plans inline Flight actions without exposing module exports", () => {
   const lowered = lower(`
     import { offset } from './state';
@@ -60,6 +68,954 @@ test("binds provider parameters and earlier constants at the inline declaration"
   expect(lowered?.contents).toContain("__forgeInlineFlightAction(label, offset, value: number)");
   expect(lowered?.contents).toContain(
     "__forgeBindFlightAction(__forgeInlineFlightAction, label, offset)",
+  );
+});
+
+test("lowers multiple inline actions with independent registrations and captures", async () => {
+  const lowered = lower(`
+    function Provider(offset: number) {
+      const early = plain;
+      const anotherEarly = subtract;
+      async function plain(value: number) { 'use server'; return value * 2; }
+      async function subtract(value: number) { 'use server'; return value - 1; }
+      async function add(value: number) { 'use server'; return offset + value; }
+      return [early, anotherEarly, add];
+    }
+    function Other() {
+      async function plain(value: number) { 'use server'; return value * 3; }
+      return plain;
+    }
+  `);
+  const registrations = new Map<
+    string,
+    { action: (...args: number[]) => Promise<number>; count: number }
+  >();
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const { Provider, Other } = new Function(
+    "__forgeRegisterFlightFile",
+    "__forgeBindFlightAction",
+    `${code}\nreturn { Provider, Other };`,
+  )(
+    (name: string, action: (...args: number[]) => Promise<number>, count = 0) =>
+      registrations.set(name, { action, count }),
+    (action: (...args: number[]) => Promise<number>, ...captures: number[]) =>
+      (...args: number[]) =>
+        action(...captures, ...args),
+  ) as {
+    Provider: (offset: number) => ((value: number) => Promise<number>)[];
+    Other: () => (value: number) => Promise<number>;
+  };
+  const [plain, subtract, add] = Provider(10);
+  expect(await plain!(4)).toBe(8);
+  expect(await subtract!(4)).toBe(3);
+  expect(await add!(4)).toBe(14);
+  expect(await Other()(4)).toBe(12);
+  expect([...registrations.keys()]).toEqual([
+    "inline:Provider:plain",
+    "inline:Provider:subtract",
+    "inline:Provider:add",
+    "inline:Other:plain",
+  ]);
+  expect([...registrations.values()].map(({ count }) => count)).toEqual([0, 0, 1, 0]);
+});
+
+test("rejects unsafe captures in any inline action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      async function first() { 'use server'; return 1; }
+      let secret = 2;
+      async function second() { 'use server'; return secret; }
+      return [first, second];
+    }
+  `),
+  ).toThrow('captures unsupported local binding "secret"');
+});
+
+test("rejects an inline action captured by another inline action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      const a = async () => { 'use server'; return 1; };
+      const b = async () => { 'use server'; return a(); };
+      return b;
+    }
+  `),
+  ).toThrow('captures inline action "a"');
+});
+
+test("rejects an aliased inline action captured by another inline action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      const a = async () => { 'use server'; return 1; };
+      const alias = a;
+      const b = async () => { 'use server'; return alias(); };
+      return b;
+    }
+  `),
+  ).toThrow('captures inline action "alias"');
+});
+
+test("rejects an aliased named action captured by another inline action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      async function a() { 'use server'; return 1; }
+      const alias = a;
+      const b = async () => { 'use server'; return alias(); };
+      return b;
+    }
+  `),
+  ).toThrow('captures inline action "alias"');
+});
+
+test.each([
+  "const carrier = { first };",
+  "const alias = first; const carrier = { alias };",
+  "const inner = { first }; const alias = inner; const carrier = { nested: alias };",
+  "const carrier = { nested: [{ first }] };",
+  "const inner = { first }; const carrier = { ...inner };",
+  "const inner = { first }; const alias = inner.first; const carrier = { alias };",
+])("rejects objects that indirectly capture inline actions: %s", (declarations) => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      const first = async () => { 'use server'; return 1; };
+      ${declarations}
+      const second = async () => { 'use server'; return carrier; };
+      return second;
+    }
+  `),
+  ).toThrow('captures inline action "carrier"');
+});
+
+test("rejects an object containing an aliased named action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      async function first() { 'use server'; return 1; }
+      const alias = first;
+      const carrier = { nested: { alias } };
+      const second = async () => { 'use server'; return carrier.nested.alias(); };
+      return second;
+    }
+  `),
+  ).toThrow('captures inline action "carrier"');
+});
+
+test("rejects a named action extracted through nested object aliases", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      async function first() { 'use server'; return 1; }
+      const inner = { nested: { first } };
+      const alias = inner.nested.first;
+      const carrier = { alias };
+      const second = async () => { 'use server'; return carrier.alias(); };
+      return second;
+    }
+  `),
+  ).toThrow('captures inline action "carrier"');
+});
+
+test("accepts serializable object captures through aliases and nesting", () => {
+  expect(() =>
+    lower(`
+    function Provider(value) {
+      const inner = { value, items: [1, { enabled: true }] };
+      const alias = inner;
+      const carrier = { nested: alias, first: 'ordinary value', ...{ count: 2 } };
+      const action = async () => { 'use server'; return carrier; };
+      return action;
+    }
+  `),
+  ).not.toThrow();
+});
+
+test("accepts a safe property extracted from an object that also contains an action", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      const first = async () => { 'use server'; return 1; };
+      const inner = { first, value: 2 };
+      const alias = inner.value;
+      const carrier = { alias };
+      const second = async () => { 'use server'; return carrier.alias; };
+      return second;
+    }
+  `),
+  ).not.toThrow();
+});
+
+test.each([
+  "const helper = () => action;",
+  "const original = () => action; const helper = original;",
+  "const helper = function () { return action; };",
+])("rejects function captures that transitively reference an inline action: %s", (helper) => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      ${helper}
+      const action = async () => { 'use server'; return helper()(); };
+      return action;
+    }
+  `),
+  ).toThrow('captures unsupported local binding "helper"');
+});
+
+test("rejects captured named actions referenced through nested functions", () => {
+  expect(() =>
+    lower(`
+    function Provider(x) {
+      const result = call();
+      async function action() { 'use server'; return x; }
+      function call() { return action(); }
+      return result;
+    }
+  `),
+  ).toThrow("captured action is referenced from a nested function");
+});
+
+test("registers captured named actions before module initialization invokes their provider", async () => {
+  const lowered = lower(`
+    function Provider(x) {
+      async function action() { 'use server'; return x; }
+      return action;
+    }
+    const initialized = Provider(2);
+  `);
+  const registered = new Set<(...args: number[]) => Promise<number>>();
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const initialized = new Function(
+    "__forgeRegisterFlightFile",
+    "__forgeBindFlightAction",
+    `${code}\nreturn initialized;`,
+  )(
+    (_name: string, action: (...args: number[]) => Promise<number>) => registered.add(action),
+    (action: (...args: number[]) => Promise<number>, ...captures: number[]) => {
+      if (!registered.has(action)) throw new Error("Action not registered");
+      return (...args: number[]) => action(...captures, ...args);
+    },
+  ) as () => Promise<number>;
+  expect(await initialized()).toBe(2);
+});
+
+test("registers stateful named actions before module initialization alongside arrows", async () => {
+  const lowered = lower(`
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    function Provider() {
+      async function action(value) { 'use server'; return value + 1; }
+      return statefulFlightAction(action);
+    }
+    function Other() {
+      const action = async () => { 'use server'; return 2; };
+      return action;
+    }
+    const initialized = Provider();
+  `);
+  const registered = new Set<(...args: number[]) => Promise<number>>();
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, ""),
+  );
+  const initialized = new Function(
+    "__forgeRegisterFlightFile",
+    "__forgeBindFlightAction",
+    "statefulFlightAction",
+    `${code}\nreturn initialized;`,
+  )(
+    (_name: string, action: (...args: number[]) => Promise<number>) => registered.add(action),
+    (action: (...args: number[]) => Promise<number>) => action,
+    (action: (...args: number[]) => Promise<number>) => {
+      if (!registered.has(action)) throw new Error("Action not registered");
+      return action;
+    },
+  ) as (value: number) => Promise<number>;
+  expect(await initialized(2)).toBe(3);
+});
+
+test("dispatches module-initialized stateful named and arrow actions", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    function Provider() {
+      async function named(value) { 'use server'; return value + 1; }
+      return statefulFlightAction(named);
+    }
+    function Other() {
+      const arrow = async (value) => { 'use server'; return value * 2; };
+      return arrow;
+    }
+    const initialized = [Provider(), Other()];
+  `,
+    parse,
+    (name) => (name.endsWith(":named") ? first : second),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    const __forgeBindFlightAction = bindFlightFileFunction;
+    ${provider}
+    const values = await Promise.all(initialized.map((action) => action(4)));
+    const results = [];
+    for (const id of [${JSON.stringify(first)} + ':forge-state', ${JSON.stringify(second)}]) {
+      const response = await dispatchFlightServerFunction(new Request('https://example.test/action', {
+        method: 'POST', headers: { origin: 'https://example.test', 'content-type': 'text/plain', 'x-forge-flight-action': 'forge:file#' + id }, body: '[4]'
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ values, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    values: number[];
+    results: { status: number; body: string }[];
+  };
+  expect(result.values).toEqual([5, 8]);
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    5, 8,
+  ]);
+});
+
+test("registers two named actions before module initialization invokes a stateful provider", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    const trace = ['before'];
+    function Provider() {
+      async function first(value) { 'use server'; return value + 1; }
+      async function second(value) { 'use server'; return value * 2; }
+      trace.push('provider');
+      return [statefulFlightAction(first), second];
+    }
+    const initialized = Provider();
+    trace.push('after');
+  `,
+    parse,
+    (name) => (name.endsWith(":first") ? first : second),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    ${provider}
+    const values = await Promise.all(initialized.map((action) => action(4)));
+    const results = [];
+    for (const id of [${JSON.stringify(first)} + ':forge-state', ${JSON.stringify(second)}]) {
+      const response = await dispatchFlightServerFunction(new Request('https://example.test/action', {
+        method: 'POST', headers: { origin: 'https://example.test', 'content-type': 'text/plain', 'x-forge-flight-action': 'forge:file#' + id }, body: '[4]'
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ trace, values, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    trace: string[];
+    values: number[];
+    results: { status: number; body: string }[];
+  };
+  expect(result.trace).toEqual(["before", "provider", "after"]);
+  expect(result.values).toEqual([5, 8]);
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    5, 8,
+  ]);
+});
+
+test("dispatches exported module-initialized providers with stateful and other named actions", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    import { statefulFlightAction as markStateful } from 'forge-start:flight-functions';
+    events.push('before');
+    export function Provider() {
+      async function first(value) { 'use server'; return value + 1; }
+      async function second(value) { 'use server'; return value * 2; }
+      events.push('provider');
+      return [markStateful(first), second];
+    }
+    const initialized = Provider();
+    events.push('after');
+  `,
+    parse,
+    (name) => (name.endsWith(":first") ? first : second),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents
+      .replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, "")
+      .replace("export function Provider", "function Provider"),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const events = [];
+    const __forgeRegisterFlightFile = (id, action, ...args) => {
+      events.push('register:' + id);
+      return registerFlightFileFunction(id, action, ...args);
+    };
+    const markStateful = (action) => {
+      events.push('stateful');
+      return statefulFlightAction(action);
+    };
+    events.push('dependency');
+    const beforeModule = Provider();
+    ${provider}
+    const values = await Promise.all([...beforeModule, ...initialized].map((action) => action(4)));
+    const results = [];
+    for (const id of [${JSON.stringify(first)} + ':forge-state', ${JSON.stringify(second)}]) {
+      const response = await dispatchFlightServerFunction(new Request('https://example.test/action', {
+        method: 'POST', headers: { origin: 'https://example.test', 'content-type': 'text/plain', 'x-forge-flight-action': 'forge:file#' + id }, body: '[4]'
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ events, values, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    events: string[];
+    values: number[];
+    results: { status: number; body: string }[];
+  };
+  expect(result.events).toEqual([
+    "dependency",
+    `register:${first}`,
+    `register:${second}`,
+    "provider",
+    "stateful",
+    "before",
+    "provider",
+    "stateful",
+    "after",
+    "stateful",
+  ]);
+  expect(result.values).toEqual([5, 8, 5, 8]);
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    5, 8,
+  ]);
+});
+
+test("keeps exported providers fail-closed after registration fails", () => {
+  const lowered = lower(`
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    export function Provider() {
+      async function action() { 'use server'; return 1; }
+      return statefulFlightAction(action);
+    }
+  `);
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents
+      .replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, "")
+      .replace("export function Provider", "function Provider"),
+  );
+  const invoke = new Function(
+    "__forgeRegisterFlightFile",
+    "statefulFlightAction",
+    `let first, second;
+    try { Provider(); } catch (error) { first = error.message; }
+    try { Provider(); } catch (error) { second = error.message; }
+    return [first, second];
+    ${code}`,
+  ) as (register: () => never, stateful: (action: unknown) => unknown) => string[];
+  let attempts = 0;
+  expect(
+    invoke(
+      () => {
+        attempts++;
+        throw new Error("registration failed");
+      },
+      (action) => action,
+    ),
+  ).toEqual(["registration failed", "Forge Flight registration failed or is reentrant"]);
+  expect(attempts).toBe(1);
+});
+
+test("rejects direct eval when exported stateful providers need guarded registration", () => {
+  expect(() =>
+    lower(`
+      import { statefulFlightAction } from 'forge-start:flight-functions';
+      eval('__forgeFlightRegistrationStatus = 2');
+      export function Provider() {
+        async function action() { 'use server'; return 1; }
+        return statefulFlightAction(action);
+      }
+    `),
+  ).toThrow("direct eval");
+});
+
+test("supports captured and stateful named actions in the same module", () => {
+  const lowered = lower(`
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    function Provider(x) {
+      async function captured() { 'use server'; return x; }
+      return captured;
+    }
+    function Other() {
+      async function stateful() { 'use server'; return 1; }
+      return statefulFlightAction(stateful);
+    }
+  `);
+  expect(lowered?.contents).toContain('"inline:Provider:captured"');
+  expect(lowered?.contents).toContain('"inline:Other:stateful"');
+});
+
+test("dispatches stateful and other named actions returned together", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    import { statefulFlightAction } from 'forge-start:flight-functions';
+    function Provider() {
+      async function named(value) { 'use server'; return value + 1; }
+      async function other(value) { 'use server'; return value * 2; }
+      return [statefulFlightAction(named), other];
+    }
+  `,
+    parse,
+    (name) => (name.endsWith(":named") ? first : second),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from ['"]forge-start:flight-functions['"];?/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    ${provider}
+    const references = Provider();
+    const values = await Promise.all(references.map((action) => action(4)));
+    const results = [];
+    for (const id of [${JSON.stringify(first)} + ':forge-state', ${JSON.stringify(second)}]) {
+      const response = await dispatchFlightServerFunction(new Request('https://example.test/action', {
+        method: 'POST', headers: { origin: 'https://example.test', 'content-type': 'text/plain', 'x-forge-flight-action': 'forge:file#' + id }, body: '[4]'
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ values, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    values: number[];
+    results: { status: number; body: string }[];
+  };
+  expect(result.values).toEqual([5, 8]);
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    5, 8,
+  ]);
+});
+
+test("rejects captured named actions alongside exported hoisted functions", () => {
+  expect(() =>
+    lower(`
+    export function Provider(x) {
+      async function action() { 'use server'; return x; }
+      return action;
+    }
+  `),
+  ).toThrow("exported hoisted functions");
+});
+
+test("rejects colliding inline action targets", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "src/actions.ts",
+      `
+      function Provider() {
+        async function first() { 'use server'; return 1; }
+        async function second() { 'use server'; return 2; }
+        return [first, second];
+      }
+    `,
+      parse,
+      () => "same",
+    ),
+  ).toThrow("inline action identity is not unique");
+});
+
+test("renders and dispatches multiple lowered inline actions through Flight", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    const privateMarker = "private-server-source-marker";
+    function Provider(offset: number) {
+      async function plain(value: number) { 'use server'; return value * 2 + privateMarker.length - privateMarker.length; }
+      async function add(value: number) { 'use server'; return offset + value; }
+      return [plain, add];
+    }
+  `,
+    parse,
+    (name) => (name.endsWith(":plain") ? first : second),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    const __forgeBindFlightAction = bindFlightFileFunction;
+    ${provider}
+    const references = Provider(10);
+    const flight = await new Response(renderToReadableStream(references, { onError: () => {} })).text();
+    const results = [];
+    for (const [id, body] of [[${JSON.stringify(first)}, '[4]'], [${JSON.stringify(second)}, '[10,4]']]) {
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#" + id }, body
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ flight, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    flight: string;
+    results: { status: number; body: string }[];
+  };
+  expect(result.flight).toContain(first);
+  expect(result.flight).toContain(second);
+  expect(result.flight).not.toContain("private-server-source-marker");
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    8, 14,
+  ]);
+});
+
+test("dispatches parenthesized inline arrows with comments after async", async () => {
+  const id = "0123456789abcdef01234567";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    function Provider(offset) {
+      const action = async /* comment */ (value) => { 'use server'; return offset + value; };
+      return action;
+    }
+  `,
+    parse,
+    () => id,
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    const __forgeBindFlightAction = bindFlightFileFunction;
+    ${provider}
+    const action = Provider(3);
+    const value = await action(4);
+    const response = await dispatchFlightServerFunction(new Request('https://example.test/action', {
+      method: 'POST', headers: { origin: 'https://example.test', 'content-type': 'text/plain', 'x-forge-flight-action': 'forge:file#${id}' }, body: '[3,4]'
+    }));
+    console.log(JSON.stringify({ value, status: response.status, body: await response.text() }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as { value: number; status: number; body: string };
+  expect(result.value).toBe(7);
+  expect(result.status).toBe(200);
+  expect(await decodeFlightResult(result.body)).toBe(7);
+});
+
+test("rejects unparenthesized inline arrows even with comments after async", () => {
+  expect(() =>
+    lower(`
+    function Provider() {
+      const action = async /* comment */ value => { 'use server'; return value; };
+      return action;
+    }
+  `),
+  ).toThrow("inline arrow action parameters must be parenthesized");
+});
+
+test("renders and dispatches mixed inline arrow actions without changing initialization", async () => {
+  const first = "0123456789abcdef01234567";
+  const second = "abcdef0123456789abcdef01";
+  const third = "fedcba9876543210fedcba98";
+  const lowered = lowerFlightServerFile(
+    "src/actions.ts",
+    `
+    const privateMarker = "private-arrow-server-source-marker";
+    function Provider(offset: number) {
+      let before;
+      try { before = add; } catch (error) { before = error instanceof ReferenceError; }
+      const bonus = 3;
+      async function plain(value: number) { 'use server'; return value * 2; }
+      const add = async (value: number) => { 'use server'; return offset + bonus + value + privateMarker.length - privateMarker.length; };
+      const subtract = async (value: number) => { 'use server'; return value - 1; };
+      return [before, plain, add, subtract];
+    }
+  `,
+    parse,
+    (name) => (name.endsWith(":plain") ? first : name.endsWith(":add") ? second : third),
+  );
+  const provider = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const generated = createTanStackFlightModules({ root, boundaries: [] }).source(
+    "rsc",
+    "forge-start:flight-functions",
+  );
+  const child = spawnFlightScript(`${generated}
+    const __forgeRegisterFlightFile = registerFlightFileFunction;
+    const __forgeBindFlightAction = bindFlightFileFunction;
+    ${provider}
+    const [before, plain, add, subtract] = Provider(10);
+    const distinct = add !== Provider(10)[2];
+    const flight = await new Response(renderToReadableStream([plain, add, subtract], { onError: () => {} })).text();
+    const results = [];
+    for (const [id, body] of [[${JSON.stringify(first)}, '[4]'], [${JSON.stringify(second)}, '[10,3,4]'], [${JSON.stringify(third)}, '[4]']]) {
+      const response = await dispatchFlightServerFunction(new Request("https://example.test/action", {
+        method: "POST", headers: { origin: "https://example.test", "content-type": "text/plain", "x-forge-flight-action": "forge:file#" + id }, body
+      }));
+      results.push({ status: response.status, body: await response.text() });
+    }
+    console.log(JSON.stringify({ before, distinct, flight, results }));`);
+  const [output, error, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ exitCode, error }).toEqual({ exitCode: 0, error: "" });
+  const result = JSON.parse(output) as {
+    before: boolean;
+    distinct: boolean;
+    flight: string;
+    results: { status: number; body: string }[];
+  };
+  expect(result.before).toBe(true);
+  expect(result.distinct).toBe(true);
+  expect(result.flight).toContain(first);
+  expect(result.flight).toContain(second);
+  expect(result.flight).toContain(third);
+  expect(result.flight).not.toContain("private-arrow-server-source-marker");
+  expect(result.results.map(({ status }) => status)).toEqual([200, 200, 200]);
+  expect(await Promise.all(result.results.map(({ body }) => decodeFlightResult(body)))).toEqual([
+    8, 17, 3,
+  ]);
+  const renderer = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "-e",
+      `
+    import React from "react";
+    import { renderToReadableStream } from "react-dom/server";
+    import { createFromReadableStream } from "react-server-dom-parcel/client.node";
+    globalThis.parcelRequire = Object.assign(() => ({}), { meta: {} });
+    const [, action] = await createFromReadableStream(new Response(${JSON.stringify(result.flight)}).body);
+    const html = await new Response(await renderToReadableStream(React.createElement("form", { action }))).text();
+    console.log(JSON.stringify(html));
+  `,
+    ],
+    { cwd: root, stdout: "pipe", stderr: "pipe" },
+  );
+  const [html, renderError, renderExit] = await Promise.all([
+    new Response(renderer.stdout).text(),
+    new Response(renderer.stderr).text(),
+    renderer.exited,
+  ]);
+  expect({ renderExit, renderError }).toEqual({ renderExit: 0, renderError: "" });
+  expect(JSON.parse(html)).toContain(second);
+  expect(JSON.parse(html)).not.toContain("private-arrow-server-source-marker");
+});
+
+test("keeps zero-capture inline arrows distinct and initialized in declaration order", async () => {
+  const lowered = lower(`
+    function Provider() {
+      const read = () => action;
+      let before;
+      try { read(); } catch (error) { before = error instanceof ReferenceError; }
+      const action = async (value: number) => { 'use server'; return value * 2; };
+      return [before, read(), action];
+    }
+  `);
+  const registrations = new Map<string, (...args: number[]) => Promise<number>>();
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const Provider = new Function(
+    "__forgeRegisterFlightFile",
+    "__forgeBindFlightAction",
+    `${code}\nreturn Provider;`,
+  )(
+    (name: string, action: (...args: number[]) => Promise<number>) =>
+      registrations.set(name, action),
+    (action: (...args: number[]) => Promise<number>) =>
+      (...args: number[]) =>
+        action(...args),
+  ) as () => [boolean, (value: number) => Promise<number>, (value: number) => Promise<number>];
+  const [before, read, action] = Provider();
+  expect(before).toBe(true);
+  expect(read).toBe(action);
+  expect(Provider()[2]).not.toBe(action);
+  expect(await action(4)).toBe(8);
+  expect(await registrations.get("inline:Provider:action")!(4)).toBe(8);
+});
+
+test("initializes inline arrows when their provider runs during module evaluation", async () => {
+  const lowered = lower(`
+    function Provider(offset: number) {
+      const action = async (value: number) => { 'use server'; return offset + value; };
+      return action;
+    }
+    const initialized = Provider(10);
+  `);
+  const registered = new Set<(...args: number[]) => Promise<number>>();
+  const code = new Bun.Transpiler({ loader: "ts" }).transformSync(
+    lowered!.contents.replace(/import \{[^}]+\} from "forge-start:flight-functions";/g, ""),
+  );
+  const initialized = new Function(
+    "__forgeRegisterFlightFile",
+    "__forgeBindFlightAction",
+    `${code}\nreturn initialized;`,
+  )(
+    (_name: string, action: (...args: number[]) => Promise<number>) => registered.add(action),
+    (action: (...args: number[]) => Promise<number>, ...captures: number[]) => {
+      if (!registered.has(action)) throw new Error("Action not registered");
+      return (...args: number[]) => action(...captures, ...args);
+    },
+  ) as (value: number) => Promise<number>;
+  expect(await initialized(4)).toBe(14);
+});
+
+test("preserves module directives before inline arrow registration", () => {
+  const lowered = lower(`'use strict';
+    function Provider() {
+      const action = async () => { 'use server'; return 1; };
+      return action;
+    }
+    export const value = 1;
+  `);
+  expect(lowered?.contents.trimStart().startsWith("'use strict';")).toBe(true);
+  expect(lowered?.contents).toContain("inline:Provider:action");
+});
+
+test.each([
+  "export function Provider() { const action = async () => { 'use server'; }; return action; }",
+  "export default function Provider() { const action = async () => { 'use server'; }; return action; }",
+  "function Provider() { const action = async () => { 'use server'; }; return action; } export { Provider };",
+  "function Provider() { const action = async () => { 'use server'; }; return action; } export function invoke() { return Provider(); }",
+  "function Provider() { const action = async () => { 'use server'; }; return action; } function invoke() { return Provider(); } export { invoke };",
+])("rejects inline arrows in modules exposing hoisted functions: %s", (source) => {
+  expect(() => lower(source)).toThrow("exported hoisted functions");
+});
+
+test.each([
+  ["", "let secret = 1;", "", "", 'captures unsupported local binding "secret"'],
+  ["", "", "const secret = 1;", "", 'captures unsupported local binding "secret"'],
+  [
+    "secret: number",
+    "",
+    "",
+    "value = secret",
+    'captures local binding "secret" in action parameters',
+  ],
+])(
+  "rejects unsafe inline arrow captures: %s %s %s %s",
+  (providerParams, before, after, params, reason) => {
+    expect(() =>
+      lower(`
+    function Provider(${providerParams}) {
+      ${before}
+      const action = async (${params}) => { 'use server'; return secret; };
+      ${after}
+      return action;
+    }
+  `),
+    ).toThrow(reason);
+  },
+);
+
+test("rejects target collisions between named and arrow inline actions", () => {
+  expect(() =>
+    lowerFlightServerFile(
+      "src/actions.ts",
+      `
+    function Provider() {
+      async function first() { 'use server'; return 1; }
+      const second = async () => { 'use server'; return 2; };
+      return [first, second];
+    }
+  `,
+      parse,
+      () => "same",
+    ),
+  ).toThrow("inline action identity is not unique");
+});
+
+test.each([
+  "let action = async () => { 'use server'; };",
+  "const action = async value => { 'use server'; return value; };",
+  "const action = async () => { 'use server'; }, other = 1;",
+  "const action = async () => { 'use server'; return action; };",
+  "const action = async () => { 'use server'; return this; };",
+  "const action = async () => { 'use server'; return arguments; };",
+  "const action = async () => { 'use server'; return eval('1'); };",
+  "const action = async () => { 'use server'; }; eval('action');",
+])("rejects unsupported inline arrow shape: %s", (declaration) => {
+  expect(() => lower(`function Provider() { ${declaration} return action; }`)).toThrow(
+    "unsupported inline Flight use server",
   );
 });
 

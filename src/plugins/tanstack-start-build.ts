@@ -32,6 +32,8 @@ import {
 import {
   createStartCompiler,
   needsStartTransform,
+  readStartSource,
+  startSourceIdentity,
   type StartEnvironment,
   type StartServerFunction,
 } from "./tanstack-start-compiler.ts";
@@ -743,6 +745,10 @@ function scriptLoader(file: string): "js" | "jsx" | "ts" | "tsx" {
   return /\.[cm]?ts$/.test(file) ? "ts" : "js";
 }
 
+function isScriptLoader(loader: string): loader is ReturnType<typeof scriptLoader> {
+  return loader === "js" || loader === "jsx" || loader === "ts" || loader === "tsx";
+}
+
 function compilerInputs() {
   type Scan = ReturnType<Bun.Transpiler["scan"]>;
   const modules = new Map<string, Scan>();
@@ -851,6 +857,8 @@ function nativePlugin(
   inputs: ReturnType<typeof compilerInputs> | undefined,
   inspect: ((file: string, source: string, browser: boolean) => Promise<void>) | undefined,
   compileStart: CompileStart,
+  isSafeScriptSource: ReturnType<typeof createStartCompiler>["safeAttributedSource"],
+  actionSources: Map<string, Promise<string>>,
   react?: Awaited<ReturnType<typeof loadReactCompiler>>,
   lazyRoutes?: Map<string, string>,
   solid?: Awaited<ReturnType<typeof loadSolidCompiler>>,
@@ -895,6 +903,7 @@ function nativePlugin(
   const loadLowered = async (
     path: string,
     source: string,
+    loader?: ReturnType<typeof scriptLoader>,
   ): Promise<{
     contents: string;
     loader: ReturnType<typeof scriptLoader>;
@@ -903,7 +912,7 @@ function nativePlugin(
     const compileSolid = /\.[jt]sx$/.test(path) ? solid : undefined;
     return {
       contents: compileSolid ? await compileSolid(path, source, browser) : source,
-      loader: compileSolid ? (path.endsWith(".tsx") ? "ts" : "js") : scriptLoader(path),
+      loader: compileSolid ? (path.endsWith(".tsx") ? "ts" : "js") : (loader ?? scriptLoader(path)),
       resolveDir: dirname(path),
     };
   };
@@ -928,12 +937,12 @@ function nativePlugin(
         const contents = autoRouteModules.get(resolve(path));
         if (contents !== undefined) return loadLowered(path, contents);
       });
-      if (runtime === "vue" && browser) {
+      if (runtime === "vue") {
         builder.onResolve({ filter: /^forge-start:vue-style:/ }, ({ path }) => {
-          if (vueStyles.has(path)) return { path, namespace: "forge-start-vue-style" };
+          if (!browser || vueStyles.has(path)) return { path, namespace: "forge-start-vue-style" };
         });
         builder.onLoad({ filter: /.*/, namespace: "forge-start-vue-style" }, ({ path }) => ({
-          ...vueStyles.get(path)!,
+          ...(browser ? vueStyles.get(path)! : { contents: "", resolveDir: root }),
           loader: "css",
         }));
       }
@@ -988,12 +997,15 @@ function nativePlugin(
         const module = modules.get(path)!;
         if (typeof module === "string")
           return { contents: module, loader: "jsx", resolveDir: root };
-        const source = module.path.endsWith(".vue")
-          ? await compileVueSfc(root, module.path, {
-              validateScript() {},
-              stylesheet: () => undefined,
-            })
-          : await Bun.file(module.path).text();
+        const identity = await startSourceIdentity(module.path);
+        const source =
+          (await actionSources.get(identity)) ??
+          (module.path.endsWith(".vue")
+            ? await compileVueSfc(root, module.path, {
+                validateScript() {},
+                stylesheet: () => undefined,
+              })
+            : await readStartSource(actionSources, identity));
         return loadLowered(
           module.path,
           await compileStart(module.file, module.path, source, "provider"),
@@ -1133,7 +1145,7 @@ function nativePlugin(
           path: Bun.resolveSync(target.startsWith(".") ? resolve(root, target) : target, root),
         };
       });
-      builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath }) => {
+      builder.onLoad({ filter: /.*/ }, async ({ path: resolvedPath, loader, with: attributes }) => {
         const orderedRendererPath = resolve(import.meta.dir, "../renderer/upstream-ordered.ts");
         if (
           (await realpath(resolvedPath).catch(() => resolvedPath)) ===
@@ -1168,6 +1180,7 @@ function nativePlugin(
         }
         if (admitted?.kind === "workspace") workspaceWatchFiles?.add(admitted.path);
         const path = admitted?.path ?? resolvedPath;
+        const identity = await startSourceIdentity(path);
         const local = admitted?.file ?? relative(root, resolvedPath).replaceAll("\\", "/");
         const dependency = admitted
           ? admitted.kind !== "app"
@@ -1182,10 +1195,33 @@ function nativePlugin(
             `Forge TanStack Start: Unsupported middleware path: server-only module in the browser graph: ${local}`,
           );
         }
+        const loadAttributed = async () => {
+          if (!scriptFile.test(path)) return undefined;
+          const override = attributes?.type ?? (isScriptLoader(loader) ? undefined : loader);
+          if (override === undefined) return undefined;
+          if (override !== "text" && override !== "json")
+            throw new Error(
+              `Forge TanStack Start: unsupported script loader override ${JSON.stringify(override)} in ${local}`,
+            );
+          const source = await readStartSource(actionSources, identity);
+          if (browser && !(await isSafeScriptSource(local, path, source)))
+            throw new Error(
+              `Forge TanStack Start: ${override} import would expose server code: ${local}`,
+            );
+          return {
+            contents: source,
+            loader: override === "text" ? ("text" as const) : ("json" as const),
+            resolveDir: dirname(path),
+          };
+        };
         const compileDependency = async () => {
-          if (!scriptFile.test(path) || startPackagePath.test(path)) return undefined;
-          const source = await Bun.file(path).text();
-          const compiled = await transformStart(local, path, source);
+          const attributed = await loadAttributed();
+          if (attributed) return attributed;
+          if (!scriptFile.test(path) || !isScriptLoader(loader)) return undefined;
+          const source = await readStartSource(actionSources, identity);
+          const compiled = startPackagePath.test(path)
+            ? source
+            : await transformStart(local, path, source);
           const name = actionPackagePath.exec(local)?.[0];
           if (name) {
             const files = packageFiles.get(name) ?? new Set<string>();
@@ -1193,7 +1229,8 @@ function nativePlugin(
             if (needsStartTransform(source, environment)) startPackages.add(name);
             if (startPackages.has(name)) for (const file of files) workspaceWatchFiles?.add(file);
           }
-          return compiled === source ? undefined : loadLowered(path, compiled);
+          if (compiled === source) return { contents: source, loader, resolveDir: dirname(path) };
+          return loadLowered(path, compiled, loader);
         };
         if (
           dependency &&
@@ -1212,6 +1249,9 @@ function nativePlugin(
         if (browser && serverModule.test(local)) {
           throw new Error(`Forge TanStack Start: server-only file in the browser graph: ${local}`);
         }
+        const attributed = await loadAttributed();
+        if (attributed) return attributed;
+        if (attributes?.type && !scriptFile.test(path)) return undefined;
         if (runtime === "vue" && local.endsWith(".vue")) {
           const contents = await compileVueSfc(root, path, {
             validateScript(source, file) {
@@ -1230,13 +1270,17 @@ function nativePlugin(
             },
           });
           return {
-            contents: await transformStart(local, path, contents),
+            contents: await transformStart(
+              local,
+              path,
+              (await actionSources.get(identity)) ?? contents,
+            ),
             loader: "js",
             resolveDir: dirname(path),
           };
         }
-        if (scriptFile.test(local)) {
-          let source = await Bun.file(path).text();
+        if (scriptFile.test(local) && isScriptLoader(loader)) {
+          let source = await readStartSource(actionSources, identity);
           if (!browser && flightSource) {
             if (!dependency) {
               const imports = new Bun.Transpiler({ loader: scriptLoader(path) }).scanImports(
@@ -1277,7 +1321,10 @@ function nativePlugin(
           const original = source;
           if (explicitActions && !dependency) workspaceWatchFiles?.add(await realpath(path));
           source = await transformStart(local, path, source);
-          if (dependency) return source === original ? undefined : loadLowered(path, source);
+          if (dependency)
+            return source === original
+              ? { contents: source, loader, resolveDir: dirname(path) }
+              : loadLowered(path, source, loader);
           await inspect?.(local, original, browser);
           checkUseServer(local, source);
           inputs?.record(local, source);
@@ -1315,7 +1362,7 @@ function nativePlugin(
             const contents = await react(path, source);
             if (contents !== source) return { contents, loader: "js", resolveDir: dirname(path) };
           }
-          if (source !== original) return loadLowered(path, source);
+          return loadLowered(path, source, loader);
         }
         return undefined;
       });
@@ -2480,13 +2527,6 @@ export async function buildTanStackStart({
       PROD: !dev,
       SSR: ssr,
     });
-  const startAssets = createStartAssets({
-    root,
-    prefix: clientPrefix,
-    isServerModule: (local) => serverModule.test(local),
-    isPrivateScript: (source) =>
-      unsupportedSource.test(source) || /\bcreateMiddleware\b/.test(source),
-  });
   const refresh =
     dev &&
     publicBase === "/" &&
@@ -2498,7 +2538,24 @@ export async function buildTanStackStart({
       : undefined;
   const ownedStyles = await buildOwnedRouteStyles(root, clientPrefix, routeStylesheets);
   const explicitActions = serverFunctionModules.length > 0 || serverFunctionDirectory !== undefined;
-  const compiler = createStartCompiler({ root, framework: runtime, rustCompiler });
+  const actionSources = new Map<string, Promise<string>>();
+  const compiler = createStartCompiler({
+    root,
+    framework: runtime,
+    rustCompiler,
+    sources: actionSources,
+  });
+  const isSafeScriptSource: typeof compiler.safeAttributedSource = async (file, path, source) =>
+    !unsupportedSource.test(source) &&
+    !/\bcreateMiddleware\b/.test(source) &&
+    (await compiler.safeAttributedSource(file, path, source));
+  const startAssets = createStartAssets({
+    root,
+    prefix: clientPrefix,
+    isServerModule: (local) => serverModule.test(local),
+    readScriptSource: (path) => readStartSource(actionSources, path),
+    isSafeScriptSource,
+  });
   const serverFunctions = new Map<
     string,
     { provider: string; exportName: string; client: boolean }
@@ -2536,6 +2593,13 @@ export async function buildTanStackStart({
   };
   const compileStart: CompileStart = async (file, path, source, environment) => {
     provisionalMiddlewareFiles?.add(path);
+    const identity = await startSourceIdentity(path);
+    let pending = actionSources.get(identity);
+    if (!pending) {
+      pending = Promise.resolve(source);
+      actionSources.set(identity, pending);
+    }
+    source = await pending;
     const { code, functions } = await compiler.compile(file, path, source, environment);
     await register(file, path, functions, environment === "client");
     return code;
@@ -2548,6 +2612,7 @@ export async function buildTanStackStart({
         ? []
         : await discoverServerFunctionModules(root, canonicalRoot, serverFunctionDirectory);
     const seen = new Set<string>();
+    const entries: { file: string; path: string; source: string }[] = [];
     for (const entry of [...serverFunctionModules, ...discovered]) {
       const path = resolve(root, entry.replaceAll("\\", "/"));
       const file = relative(root, path).replaceAll("\\", "/");
@@ -2565,6 +2630,10 @@ export async function buildTanStackStart({
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         await Bun.file(path).arrayBuffer(),
       );
+      actionSources.set(await startSourceIdentity(path), Promise.resolve(source));
+      entries.push({ file, path, source });
+    }
+    for (const { file, path, source } of entries) {
       const functions = await compiler.functions(file, path, source);
       if (!functions.length)
         throw new Error(`Forge TanStack Start: no createServerFn declarations in ${file}`);
@@ -2803,6 +2872,8 @@ export async function buildTanStackStart({
           inputs?.browser,
           inspect,
           compileStart,
+          isSafeScriptSource,
+          actionSources,
           react,
           lazyRoutes,
           solid,
@@ -3164,6 +3235,8 @@ export async function buildTanStackStart({
           inputs?.server,
           inspect,
           compileStart,
+          isSafeScriptSource,
+          actionSources,
           react,
           undefined,
           solid,

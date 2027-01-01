@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { invokeRustStartCompiler, type StartFramework } from "./tanstack-start-rust.ts";
@@ -21,6 +22,19 @@ const chained = /\.\s*(?:handler|server|client)\s*(?:<[^()]*>\s*)?\(/;
 const routeFactory = /\bcreate(?:Lazy)?(?:File|Root)?(?:Lazy)?Route/;
 const scriptFile = /\.[cm]?[jt]sx?$/;
 const crate = resolve(import.meta.dir, "../../crates/forge-start-compiler");
+
+export async function startSourceIdentity(file: string) {
+  return realpath(file);
+}
+
+export function readStartSource(sources: Map<string, Promise<string>>, identity: string) {
+  let source = sources.get(identity);
+  if (!source) {
+    source = Bun.file(identity).text();
+    sources.set(identity, source);
+  }
+  return source;
+}
 
 export function needsStartTransform(source: string, environment: StartEnvironment) {
   if (factories.test(source)) return true;
@@ -74,10 +88,12 @@ export function createStartCompiler({
   root,
   framework,
   rustCompiler,
+  sources = new Map<string, Promise<string>>(),
 }: {
   root: string;
   framework: StartFramework;
   rustCompiler?: string;
+  sources?: Map<string, Promise<string>>;
 }) {
   const inspections = new Map<string, Promise<Inspection>>();
   const localName = (file: string) => relative(root, file).replaceAll("\\", "/");
@@ -153,7 +169,8 @@ export function createStartCompiler({
     const key = `${file}\0${name}`;
     if (seen.has(key)) return undefined;
     seen.add(key);
-    const source = await Bun.file(file).text();
+    const identity = await startSourceIdentity(file);
+    const source = await readStartSource(sources, identity);
     // Installed packages can only provide Start values if they mention Start.
     if (
       /[/\\]node_modules[/\\]/.test(file) &&
@@ -213,6 +230,37 @@ export function createStartCompiler({
   return {
     async functions(file: string, path: string, source: string) {
       return identify(file, (await describe(file, path, source)).inspection.functions);
+    },
+    async safeAttributedSource(file: string, path: string, source: string) {
+      const plain = (value: string) => /^[\p{L}\p{M}\p{N}\s.,!?:_\-]*$/u.test(value);
+      if (plain(source)) return true;
+      try {
+        const data: unknown = JSON.parse(source);
+        const safeData = (value: unknown): boolean => {
+          if (typeof value === "string") return plain(value);
+          if (Array.isArray(value)) return value.every(safeData);
+          if (value && typeof value === "object")
+            return Object.entries(value).every(([key, item]) => plain(key) && safeData(item));
+          return value === null || typeof value === "number" || typeof value === "boolean";
+        };
+        if (safeData(data)) return true;
+      } catch {}
+      try {
+        const { externals, inspection } = await describe(file, path, source);
+        if (
+          externals.size ||
+          inspection.kinds.size ||
+          inspection.functions.length ||
+          inspection.needs.length ||
+          inspection.from.size ||
+          inspection.stars.length
+        )
+          return false;
+        return /^(?:\s*(?:export\s+)?const\s+[A-Za-z_$][\w$]*\s*=\s*(?:-?(?:0|[1-9]\d*)(?:\.\d+)?|true|false|null)\s*;)+\s*$/.test(
+          source,
+        );
+      } catch {}
+      return false;
     },
     async compile(file: string, path: string, source: string, environment: StartEnvironment) {
       const { externals, inspection } = await describe(file, path, source);

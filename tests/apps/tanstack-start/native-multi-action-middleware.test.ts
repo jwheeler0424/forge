@@ -2832,342 +2832,400 @@ test.each([
   30_000,
 );
 
-test.each(["literal self-import", "computed local import"])("preserves shared provider behavior through a %s", async (kind) => {
-  const root = await mkdtemp(join(import.meta.dir, ".native-shared-self-import-"));
-  const name = "__forgeSelfImportEvents";
-  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
-  const probeName = "__forgeSelfImportBuildProbe";
-  const probeDescriptor = Object.getOwnPropertyDescriptor(globalThis, probeName);
-  const pathName = "__forgeSelfImportPath";
-  const pathDescriptor = Object.getOwnPropertyDescriptor(globalThis, pathName);
-  const computed = kind === "computed local import";
-  const expectedResult = computed ? "dynamic:probe" : "identity:false";
-  const events: string[] = [];
-  const reads: string[] = [];
-  try {
-    Object.defineProperty(globalThis, name, { configurable: true, value: events });
-    Object.defineProperty(globalThis, probeName, {
-      configurable: true,
-      get() {
-        reads.push(probeName);
-      },
-    });
-    await Promise.all(
-      Object.entries({
-        "package.json": '{"type":"module"}',
-        "src/router.ts":
-          'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
-        "src/routes/__root.tsx":
-          'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; globalThis.__forgeSelfImportBuildProbe; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSelfImportEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });',
-        "src/routes/index.tsx":
-          'import { useEffect, useState } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first } from "../actions"; export const Route = createFileRoute("/")({ loader: () => first(), component: Page }); function Page() { const value = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{value}</p><button id="run" onClick={async () => setResult(await first())}>Run</button><output>{result}</output></>; }',
-        "src/dynamic-probe.mjs":
-          'globalThis.__forgeSelfImportEvents.push("loaded"); export const value = "dynamic:probe";',
-        "src/actions.ts": `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+test.each([
+  "literal self-import",
+  "computed local import",
+  "missing computed local import",
+  "static node:path import",
+])(
+  "preserves shared provider behavior through a %s",
+  async (kind) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-self-import-"));
+    const name = "__forgeSelfImportEvents";
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    const probeName = "__forgeSelfImportBuildProbe";
+    const probeDescriptor = Object.getOwnPropertyDescriptor(globalThis, probeName);
+    const pathName = "__forgeSelfImportPath";
+    const pathDescriptor = Object.getOwnPropertyDescriptor(globalThis, pathName);
+    const computed = kind === "computed local import" || kind === "missing computed local import";
+    const missing = kind === "missing computed local import";
+    const staticImport = kind === "static node:path import";
+    const target = join(root, missing ? "src/missing-probe.mjs" : "src/dynamic-probe.mjs");
+    const events: string[] = [];
+    const reads: string[] = [];
+    try {
+      Object.defineProperty(globalThis, name, { configurable: true, value: events });
+      Object.defineProperty(globalThis, probeName, {
+        configurable: true,
+        get() {
+          reads.push(probeName);
+        },
+      });
+      await Promise.all(
+        Object.entries({
+          "package.json": '{"type":"module"}',
+          "src/router.ts":
+            'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+          "src/routes/__root.tsx":
+            'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; globalThis.__forgeSelfImportBuildProbe; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSelfImportEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });',
+          "src/routes/index.tsx":
+            'import { useEffect, useState } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first } from "../actions"; export const Route = createFileRoute("/")({ loader: () => first(), component: Page }); function Page() { const value = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{value}</p><button id="run" onClick={async () => setResult(await first())}>Run</button><output>{result}</output></>; }',
+          "src/dynamic-probe.mjs":
+            'globalThis.__forgeSelfImportEvents.push("loaded"); export const value = "dynamic:probe";',
+          "src/actions.ts": `import { createServerFn, createMiddleware } from "@tanstack/react-start";
+        ${staticImport ? 'import { join as serverJoin } from "node:path";' : ""}
         globalThis.__forgeSelfImportBuildProbe;
         globalThis.__forgeSelfImportEvents.push("initialize");
         const client = createMiddleware({ type: "function" }).client(({ next }) => { globalThis.__forgeSelfImportEvents.push("client"); return next(); });
         const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeSelfImportEvents ? [client] : []);
-        export const first = createServerFn().middleware([group]).handler(async () => {
+        export const first = createServerFn().middleware([group]).handler(${staticImport ? "" : "async "}() => {
           globalThis.__forgeSelfImportEvents.push("handler");
-          ${computed ? 'const loaded = await import(globalThis.__forgeSelfImportPath); return loaded.value;' : 'const loaded = await import("./actions"); return loaded.first === first ? "identity:true" : "identity:false";'}
+          ${staticImport ? 'return serverJoin("private-node-path-marker", "value").replaceAll("\\\\", "/");' : computed ? 'try { const loaded = await import(globalThis.__forgeSelfImportPath); return loaded.value; } catch (error) { globalThis.__forgeSelfImportEvents.push("error:" + error.name); return "error:" + error.name; }' : 'const loaded = await import("./actions"); return loaded.first === first ? "identity:true" : "identity:false";'}
         });
-        export const second = createServerFn().middleware([group]).handler(() => "private-self-import-marker");`,
-      }).map(([file, contents]) => Bun.write(join(root, file), contents)),
-    );
-    const source = await Bun.file(join(root, "src/actions.ts")).text();
-    const runtimeManifestPath = createRequire(join(import.meta.dir, "package.json")).resolve(
-      "@tanstack/react-start/package.json",
-    );
-    const runtimeManifest = await Bun.file(runtimeManifestPath).json();
-    expect(runtimeManifest.version).toBe("1.170.1");
-    expect(runtimeManifest.dependencies["@tanstack/start-plugin-core"]).toBe("1.173.1");
-    const compilerManifestPath = createRequire(runtimeManifestPath).resolve(
-      "@tanstack/start-plugin-core/package.json",
-    );
-    const compilerManifest = await Bun.file(compilerManifestPath).json();
-    expect(compilerManifest.version).toBe("1.173.1");
-    const compilerDir = join(
-      dirname(compilerManifestPath),
-      dirname(compilerManifest.exports["."].import.default),
-      "start-compiler",
-    );
-    const { StartCompiler, getLookupKindsForEnv } = await import(
-      pathToFileURL(join(compilerDir, "compiler.js")).href
-    );
-    const { getLookupConfigurationsForEnv } = await import(
-      pathToFileURL(join(compilerDir, "config.js")).href
-    );
-    const compiler = new StartCompiler({
-      env: "server",
-      envName: "ssr",
-      root: root.replaceAll("\\", "/"),
-      lookupConfigurations: getLookupConfigurationsForEnv("server", "react"),
-      lookupKinds: getLookupKindsForEnv("server"),
-      loadModule: async () => {},
-      resolveId: async () => null,
-      framework: "react",
-      providerEnvName: "server",
-      mode: "build",
-      getKnownServerFns: () => ({}),
-    });
-    const id = join(root, "src/actions.ts").replaceAll("\\", "/");
-    const caller = await compiler.compile({ code: source, id });
-    const provider = await compiler.compile({ code: source, id: `${id}?tss-serverfn-split` });
-    const clientCompiler = new StartCompiler({
-      env: "client",
-      envName: "client",
-      root: root.replaceAll("\\", "/"),
-      lookupConfigurations: getLookupConfigurationsForEnv("client", "react"),
-      lookupKinds: getLookupKindsForEnv("client"),
-      loadModule: async () => {},
-      resolveId: async () => null,
-      framework: "react",
-      providerEnvName: "server",
-      mode: "build",
-      getKnownServerFns: () => ({}),
-    });
-    const client = await clientCompiler.compile({ code: source, id });
-    expect(caller).not.toBeNull();
-    expect(provider).not.toBeNull();
-    expect(client).not.toBeNull();
-    const callerFile = join(root, "src/upstream-caller.mjs");
-    const resolverFile = join(root, "src/upstream-resolver.mjs");
-    await Bun.write(callerFile, caller.code);
-    await Bun.write(join(root, "src/upstream-provider.mjs"), provider.code);
-    await Bun.write(join(root, "src/upstream-client.mjs"), client.code);
-    await Bun.write(
-      join(root, "src/upstream-browser.mjs"),
-      'import { first } from "./upstream-client.mjs"; document.getElementById("run").onclick = async () => { document.querySelector("output").textContent = await first(); }; document.body.dataset.ready = "true";',
-    );
-    await Bun.write(
-      resolverFile,
-      'export async function getServerFnById() { return (await import("./upstream-provider.mjs")).first_createServerFn_handler; }',
-    );
-    const upstreamBuild = await Bun.build({
-      entrypoints: [callerFile],
-      outdir: join(root, "upstream"),
-      target: "bun",
-      splitting: true,
-      plugins: [
-        {
-          name: "self-import-resolver",
-          setup(builder) {
-            builder.onResolve({ filter: /^#tanstack-start-server-fn-resolver$/ }, () => ({
-              path: resolverFile,
-            }));
-            builder.onResolve({ filter: /^\.\/actions$/ }, () => ({ path: callerFile }));
-          },
-        },
-      ],
-    });
-    expect(upstreamBuild.success).toBe(true);
-    const browserBuild = await Bun.build({
-      entrypoints: [join(root, "src/upstream-browser.mjs")],
-      outdir: join(root, "upstream-browser"),
-      target: "browser",
-      define: {
-        "process.env.NODE_ENV": '"production"',
-        "process.env.TSS_SERVER_FN_BASE": '"/_serverFn/"',
-      },
-      plugins: [
-        {
-          name: "browser-server-context",
-          setup(builder) {
-            builder.onResolve(
-              { filter: /(?:getStartContextServerOnly|getStartOptions)\.js$/ },
-              ({ path }) => ({ path, namespace: "self-import-browser" }),
-            );
-            builder.onLoad({ filter: /.*/, namespace: "self-import-browser" }, ({ path }) => ({
-              contents: path.includes("getStartOptions")
-                ? "export const getStartOptions = () => window.__TSS_START_OPTIONS__;"
-                : 'export function getStartContextServerOnly() { throw new Error("server-only"); }',
-              loader: "js",
-            }));
-          },
-        },
-      ],
-    });
-    expect(browserBuild.success).toBe(true);
-    const upstreamBrowser = await Bun.file(
-      join(root, "upstream-browser/upstream-browser.js"),
-    ).text();
-    for await (const asset of new Bun.Glob("**/*").scan({
-      cwd: join(root, "upstream-browser"),
-      onlyFiles: true,
-    })) {
-      expect(await Bun.file(join(root, "upstream-browser", asset)).text()).not.toContain(
-        "private-self-import-marker",
+        export const second = createServerFn().middleware([group]).handler(() => ${staticImport ? 'serverJoin("private-second-path-marker", "value")' : '"private-self-import-marker"'});`,
+        }).map(([file, contents]) => Bun.write(join(root, file), contents)),
       );
-      expect(asset).not.toMatch(/\.map$/i);
-    }
-    expect(events).toEqual([]);
-    expect(reads).toEqual([]);
-    Reflect.set(globalThis, pathName, `${pathToFileURL(join(root, "src/dynamic-probe.mjs")).href}?upstream`);
-    const upstream = await import(pathToFileURL(join(root, "upstream/upstream-caller.js")).href);
-    const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
-    const upstreamResult = await storage.run(
-      {
-        startOptions: {},
-        contextAfterGlobalMiddlewares: {},
-        request: new Request("http://localhost/"),
-      },
-      () => upstream.first(),
-    );
-    const upstreamEvents = events.splice(0);
-    expect(upstreamResult).toBe(expectedResult);
-    expect(upstreamEvents).toEqual(["initialize", "client", "initialize", "handler", ...(computed ? ["loaded"] : [])]);
-    reads.length = 0;
-    Reflect.set(globalThis, pathName, `${pathToFileURL(join(root, "src/dynamic-probe.mjs")).href}?forge`);
-    const result = await buildTanStackStart({
-      root,
-      outdir: "dist",
-      rustCompiler,
-      serverFunctionModules: ["src/actions.ts"],
-    });
-    expect(events).toEqual([]);
-    expect(reads).toEqual([]);
-    const scripts: string[] = [];
-    for await (const asset of new Bun.Glob("**/*").scan({
-      cwd: join(root, "dist/public"),
-      onlyFiles: true,
-    })) {
-      expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toContain(
-        "private-self-import-marker",
+      const source = await Bun.file(join(root, "src/actions.ts")).text();
+      const runtimeManifestPath = createRequire(join(import.meta.dir, "package.json")).resolve(
+        "@tanstack/react-start/package.json",
       );
-      expect(asset).not.toMatch(/\.map$/i);
-      if (asset.endsWith(".js")) scripts.push(asset);
-    }
-    expect(scripts.length).toBeGreaterThan(0);
-    const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
-    const response = await handler.fetch(new Request("http://localhost/"));
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain(upstreamResult);
-    expect(events).toEqual(upstreamEvents);
-    events.length = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(request) {
-        const url = new URL(request.url);
-        if (url.pathname === "/upstream")
-          return new Response(
-            '<html><head><script>globalThis.__forgeSelfImportEvents = [];</script></head><body><button id="run">Run</button><output>waiting</output><script type="module" src="/upstream-browser.js"></script></body></html>',
-            { headers: { "content-type": "text/html" } },
-          );
-        if (url.pathname === "/upstream-browser.js")
-          return new Response(upstreamBrowser, { headers: { "content-type": "text/javascript" } });
-        if (url.pathname.endsWith(`/${upstream.first.serverFnMeta.id}`))
-          url.pathname = `/_serverFn/${Buffer.from("src/actions.ts\0first").toString("base64url")}`;
-        return handler.fetch(new Request(url, request));
-      },
-    });
-    try {
-      for (const asset of scripts)
-        await expectPrivateClientAsset(
-          new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
-          await Bun.file(join(root, "dist/public", asset)).text(),
-          /private-self-import-marker/,
-        );
-      await using browser = new Bun.WebView({
-        backend:
-          process.platform === "linux"
-            ? {
-                type: "chrome",
-                path: "/usr/bin/chromium",
-                argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
-                url: false,
-              }
-            : { type: "chrome", url: false },
+      const runtimeManifest = await Bun.file(runtimeManifestPath).json();
+      expect(runtimeManifest.version).toBe("1.170.1");
+      expect(runtimeManifest.dependencies["@tanstack/start-plugin-core"]).toBe("1.173.1");
+      const compilerManifestPath = createRequire(runtimeManifestPath).resolve(
+        "@tanstack/start-plugin-core/package.json",
+      );
+      const compilerManifest = await Bun.file(compilerManifestPath).json();
+      expect(compilerManifest.version).toBe("1.173.1");
+      const compilerDir = join(
+        dirname(compilerManifestPath),
+        dirname(compilerManifest.exports["."].import.default),
+        "start-compiler",
+      );
+      const { StartCompiler, getLookupKindsForEnv } = await import(
+        pathToFileURL(join(compilerDir, "compiler.js")).href
+      );
+      const { getLookupConfigurationsForEnv } = await import(
+        pathToFileURL(join(compilerDir, "config.js")).href
+      );
+      const compiler = new StartCompiler({
+        env: "server",
+        envName: "ssr",
+        root: root.replaceAll("\\", "/"),
+        lookupConfigurations: getLookupConfigurationsForEnv("server", "react"),
+        lookupKinds: getLookupKindsForEnv("server"),
+        loadModule: async () => {},
+        resolveId: async () => null,
+        framework: "react",
+        providerEnvName: "server",
+        mode: "build",
+        getKnownServerFns: () => ({}),
       });
-      const browserEvents: unknown[] = [];
-      for (const path of ["/upstream", "/"]) {
-        Reflect.set(globalThis, pathName, `${pathToFileURL(join(root, "src/dynamic-probe.mjs")).href}?${path === "/upstream" ? "upstream" : "forge"}`);
-        await browser.navigate(new URL(path, server.url).href);
-        await browser.evaluate(
-          'new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not initialize")); requestAnimationFrame(check); } check(); })',
+      const id = join(root, "src/actions.ts").replaceAll("\\", "/");
+      const caller = await compiler.compile({ code: source, id });
+      const provider = await compiler.compile({ code: source, id: `${id}?tss-serverfn-split` });
+      const clientCompiler = new StartCompiler({
+        env: "client",
+        envName: "client",
+        root: root.replaceAll("\\", "/"),
+        lookupConfigurations: getLookupConfigurationsForEnv("client", "react"),
+        lookupKinds: getLookupKindsForEnv("client"),
+        loadModule: async () => {},
+        resolveId: async () => null,
+        framework: "react",
+        providerEnvName: "server",
+        mode: "build",
+        getKnownServerFns: () => ({}),
+      });
+      const client = await clientCompiler.compile({ code: source, id });
+      expect(caller).not.toBeNull();
+      expect(provider).not.toBeNull();
+      expect(client).not.toBeNull();
+      const callerFile = join(root, "src/upstream-caller.mjs");
+      const resolverFile = join(root, "src/upstream-resolver.mjs");
+      await Bun.write(callerFile, caller.code);
+      await Bun.write(join(root, "src/upstream-provider.mjs"), provider.code);
+      await Bun.write(join(root, "src/upstream-client.mjs"), client.code);
+      await Bun.write(
+        join(root, "src/upstream-browser.mjs"),
+        'import { first } from "./upstream-client.mjs"; document.getElementById("run").onclick = async () => { document.querySelector("output").textContent = await first(); }; document.body.dataset.ready = "true";',
+      );
+      await Bun.write(
+        resolverFile,
+        'export async function getServerFnById() { return (await import("./upstream-provider.mjs")).first_createServerFn_handler; }',
+      );
+      const upstreamBuild = await Bun.build({
+        entrypoints: [callerFile],
+        outdir: join(root, "upstream"),
+        target: "bun",
+        splitting: true,
+        plugins: [
+          {
+            name: "self-import-resolver",
+            setup(builder) {
+              builder.onResolve({ filter: /^#tanstack-start-server-fn-resolver$/ }, () => ({
+                path: resolverFile,
+              }));
+              builder.onResolve({ filter: /^\.\/actions$/ }, () => ({ path: callerFile }));
+            },
+          },
+        ],
+      });
+      expect(upstreamBuild.success).toBe(true);
+      const browserBuild = await Bun.build({
+        entrypoints: [join(root, "src/upstream-browser.mjs")],
+        outdir: join(root, "upstream-browser"),
+        target: "browser",
+        define: {
+          "process.env.NODE_ENV": '"production"',
+          "process.env.TSS_SERVER_FN_BASE": '"/_serverFn/"',
+        },
+        plugins: [
+          {
+            name: "browser-server-context",
+            setup(builder) {
+              builder.onResolve(
+                { filter: /(?:getStartContextServerOnly|getStartOptions)\.js$/ },
+                ({ path }) => ({ path, namespace: "self-import-browser" }),
+              );
+              builder.onLoad({ filter: /.*/, namespace: "self-import-browser" }, ({ path }) => ({
+                contents: path.includes("getStartOptions")
+                  ? "export const getStartOptions = () => window.__TSS_START_OPTIONS__;"
+                  : 'export function getStartContextServerOnly() { throw new Error("server-only"); }',
+                loader: "js",
+              }));
+            },
+          },
+        ],
+      });
+      expect(browserBuild.success).toBe(true);
+      const upstreamBrowser = await Bun.file(
+        join(root, "upstream-browser/upstream-browser.js"),
+      ).text();
+      for await (const asset of new Bun.Glob("**/*").scan({
+        cwd: join(root, "upstream-browser"),
+        onlyFiles: true,
+      })) {
+        expect(await Bun.file(join(root, "upstream-browser", asset)).text()).not.toMatch(
+          /private-(self-import|node-path|second-path)-marker/,
         );
-        expect(events.splice(0)).toEqual(path === "/" ? ["client", "handler"] : []);
-        await browser.click("#run");
-        await browser.evaluate(
-          `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent === ${JSON.stringify(expectedResult)}) return resolve(true); if (performance.now() > deadline) return reject(new Error("Action did not finish")); requestAnimationFrame(check); } check(); })`,
-        );
-        expect(events.splice(0)).toEqual(["handler"]);
-        browserEvents.push(await browser.evaluate("globalThis.__forgeSelfImportEvents"));
+        expect(asset).not.toMatch(/\.map$/i);
       }
-      expect(browserEvents).toEqual([
-        ["initialize", "client"],
-        ["initialize", "client"],
+      expect(events).toEqual([]);
+      expect(reads).toEqual([]);
+      Reflect.set(globalThis, pathName, `${pathToFileURL(target).href}?upstream`);
+      const upstream = await import(pathToFileURL(join(root, "upstream/upstream-caller.js")).href);
+      const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+      const upstreamResult = await storage.run(
+        {
+          startOptions: {},
+          contextAfterGlobalMiddlewares: {},
+          request: new Request("http://localhost/"),
+        },
+        () => upstream.first(),
+      );
+      const upstreamEvents = events.splice(0);
+      if (missing) expect(upstreamResult).toMatch(/^error:/);
+      else
+        expect(upstreamResult).toBe(
+          staticImport
+            ? "private-node-path-marker/value"
+            : computed
+              ? "dynamic:probe"
+              : "identity:false",
+        );
+      expect(upstreamEvents).toEqual([
+        "initialize",
+        "client",
+        "initialize",
+        "handler",
+        ...(missing ? [upstreamResult] : computed ? ["loaded"] : []),
       ]);
+      reads.length = 0;
+      Reflect.set(globalThis, pathName, `${pathToFileURL(target).href}?forge`);
+      const result = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      });
+      expect(events).toEqual([]);
+      expect(reads).toEqual([]);
+      const scripts: string[] = [];
+      for await (const asset of new Bun.Glob("**/*").scan({
+        cwd: join(root, "dist/public"),
+        onlyFiles: true,
+      })) {
+        expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toMatch(
+          /private-(self-import|node-path|second-path)-marker/,
+        );
+        expect(asset).not.toMatch(/\.map$/i);
+        if (asset.endsWith(".js")) scripts.push(asset);
+      }
+      expect(scripts.length).toBeGreaterThan(0);
+      const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
+      const response = await handler.fetch(new Request("http://localhost/"));
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(upstreamResult);
+      expect(events).toEqual(upstreamEvents);
+      events.length = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/upstream")
+            return new Response(
+              '<html><head><script>globalThis.__forgeSelfImportEvents = [];</script></head><body><button id="run">Run</button><output>waiting</output><script type="module" src="/upstream-browser.js"></script></body></html>',
+              { headers: { "content-type": "text/html" } },
+            );
+          if (url.pathname === "/upstream-browser.js")
+            return new Response(upstreamBrowser, {
+              headers: { "content-type": "text/javascript" },
+            });
+          if (url.pathname.endsWith(`/${upstream.first.serverFnMeta.id}`))
+            url.pathname = `/_serverFn/${Buffer.from("src/actions.ts\0first").toString("base64url")}`;
+          return handler.fetch(new Request(url, request));
+        },
+      });
+      try {
+        await expectPrivateClientAsset(
+          new URL("/upstream-browser.js", server.url),
+          upstreamBrowser,
+          /private-(self-import|node-path|second-path)-marker/,
+        );
+        for (const asset of scripts)
+          await expectPrivateClientAsset(
+            new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
+            await Bun.file(join(root, "dist/public", asset)).text(),
+            /private-(self-import|node-path|second-path)-marker/,
+          );
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
+        const browserEvents: unknown[] = [];
+        for (const path of ["/upstream", "/"]) {
+          Reflect.set(
+            globalThis,
+            pathName,
+            `${pathToFileURL(target).href}?${path === "/upstream" ? "upstream" : "forge"}`,
+          );
+          await browser.navigate(new URL(path, server.url).href);
+          await browser.evaluate(
+            'new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not initialize")); requestAnimationFrame(check); } check(); })',
+          );
+          expect(events.splice(0)).toEqual(
+            path === "/" ? ["client", "handler", ...(missing ? [upstreamResult] : [])] : [],
+          );
+          await browser.click("#run");
+          await browser.evaluate(
+            `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent === ${JSON.stringify(upstreamResult)}) return resolve(true); if (performance.now() > deadline) return reject(new Error("Action did not finish")); requestAnimationFrame(check); } check(); })`,
+          );
+          expect(events.splice(0)).toEqual(["handler", ...(missing ? [upstreamResult] : [])]);
+          browserEvents.push(await browser.evaluate("globalThis.__forgeSelfImportEvents"));
+        }
+        expect(browserEvents).toEqual([
+          ["initialize", "client"],
+          ["initialize", "client"],
+        ]);
+      } finally {
+        await server.stop(true);
+      }
     } finally {
-      await server.stop(true);
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+      if (probeDescriptor) Object.defineProperty(globalThis, probeName, probeDescriptor);
+      else Reflect.deleteProperty(globalThis, probeName);
+      if (pathDescriptor) Object.defineProperty(globalThis, pathName, pathDescriptor);
+      else Reflect.deleteProperty(globalThis, pathName);
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-    if (probeDescriptor) Object.defineProperty(globalThis, probeName, probeDescriptor);
-    else Reflect.deleteProperty(globalThis, probeName);
-    if (pathDescriptor) Object.defineProperty(globalThis, pathName, pathDescriptor);
-    else Reflect.deleteProperty(globalThis, pathName);
-    await rm(root, { recursive: true, force: true });
-  }
-}, 30_000);
+  },
+  30_000,
+);
 
-test("rejects shared provider dynamic module loads during build before executing app code", async () => {
-  const root = await mkdtemp(join(import.meta.dir, ".native-shared-dynamic-import-"));
-  const name = "__forgeDynamicImportExecuted";
-  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
-  const reads: string[] = [];
-  try {
-    Object.defineProperty(globalThis, name, {
-      configurable: true,
-      get() {
-        reads.push(name);
-        return true;
-      },
-    });
-    await Bun.write(join(root, "package.json"), '{"type":"module"}');
-    await Bun.write(
-      join(root, "src/router.ts"),
-      `import { createRouter } from "@tanstack/react-router";
+test.each([
+  ["computed import", `(await import(globalThis.__forgeDynamicPath)).first === first`],
+  ["literal require", `require("./actions").first === first`],
+  ["computed require", `require(globalThis.__forgeDynamicPath).first === first`],
+  [
+    "destructured global require",
+    `(() => { const { require: loader } = globalThis; return loader("./actions"); })()`,
+  ],
+  [
+    "destructured createRequire",
+    `(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()`,
+  ],
+  [
+    "literal computed createRequire",
+    `(() => { const { ["createRequire"]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts"); })()`,
+  ],
+  [
+    "concatenated createRequire",
+    `process.getBuiltinModule("module")["create" + "Require"](import.meta.url)("node:path")`,
+  ],
+  [
+    "computed createRequire",
+    `process.getBuiltinModule("module")[globalThis.__forgeDynamicName](import.meta.url)("node:path")`,
+  ],
+  [
+    "destructured computed createRequire",
+    `(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()`,
+  ],
+  ["global module createRequire", `globalThis.module.createRequire("/tmp/actions")("./actions")`],
+  ["eval", `globalThis.eval("require('./actions')")`],
+  ["Function constructor", `new Function("return require('./actions')")()`],
+  ["function constructor property", `(() => {}).constructor("return require('./actions')")()`],
+  ["computed global call", `globalThis[globalThis.__forgeDynamicName]("./actions")`],
+  ["nested import", `({ nested: () => import("./actions") })`],
+])(
+  "rejects shared provider dynamic module loads during build before executing app code: %s",
+  async (_kind, expression) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-shared-dynamic-import-"));
+    const name = "__forgeDynamicImportExecuted";
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    const reads: string[] = [];
+    try {
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get() {
+          reads.push(name);
+          return true;
+        },
+      });
+      await Bun.write(join(root, "package.json"), '{"type":"module"}');
+      await Bun.write(
+        join(root, "src/router.ts"),
+        `import { createRouter } from "@tanstack/react-router";
        import { routeTree } from "virtual:tanstack-route-tree";
        export const getRouter = () => createRouter({ routeTree });`,
-    );
-    await Bun.write(
-      join(root, "src/routes/__root.tsx"),
-      `import { createRootRoute, Outlet } from "@tanstack/react-router";
+      );
+      await Bun.write(
+        join(root, "src/routes/__root.tsx"),
+        `import { createRootRoute, Outlet } from "@tanstack/react-router";
        globalThis.__forgeDynamicImportExecuted;
        export const Route = createRootRoute({ component: () => <Outlet/> });`,
-    );
-    await Bun.write(
-      join(root, "src/routes/index.tsx"),
-      `import { createFileRoute } from "@tanstack/react-router";
+      );
+      await Bun.write(
+        join(root, "src/routes/index.tsx"),
+        `import { createFileRoute } from "@tanstack/react-router";
        export const Route = createFileRoute("/")({ component: () => null });`,
-    );
-    for (const expression of [
-      `(await import(globalThis.__forgeDynamicPath)).first === first`,
-      `require("./actions").first === first`,
-      `require(globalThis.__forgeDynamicPath).first === first`,
-      `(() => { const { require: loader } = globalThis; return loader("./actions"); })()`,
-      `(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()`,
-      `(() => { const { ["createRequire"]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts"); })()`,
-      `process.getBuiltinModule("module")["create" + "Require"](import.meta.url)("node:path")`,
-      `process.getBuiltinModule("module")[globalThis.__forgeDynamicName](import.meta.url)("node:path")`,
-      `(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()`,
-      `globalThis.module.createRequire("/tmp/actions")("./actions")`,
-      `globalThis.eval("require('./actions')")`,
-      `new Function("return require('./actions')")()`,
-      `(() => {}).constructor("return require('./actions')")()`,
-      `globalThis[globalThis.__forgeDynamicName]("./actions")`,
-      `({ nested: () => import("./actions") })`,
-    ]) {
+      );
       await Bun.write(
         join(root, "src/actions.ts"),
         `import { createServerFn, createMiddleware } from "@tanstack/react-start";
-         const client = createMiddleware({ type: "function" }).client(({ next }) => next());
-         const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeDynamicImportExecuted ? [client] : []);
-         export const first = createServerFn().middleware([group]).handler(async () => ${expression});
-         export const second = createServerFn().middleware([group]).handler(() => 2);`,
+       const client = createMiddleware({ type: "function" }).client(({ next }) => next());
+       const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeDynamicImportExecuted ? [client] : []);
+       export const first = createServerFn().middleware([group]).handler(async () => ${expression});
+        export const second = createServerFn().middleware([group]).handler(() => 2);`,
       );
       await expect(
         buildTanStackStart({
@@ -3179,31 +3237,15 @@ test("rejects shared provider dynamic module loads during build before executing
       ).rejects.toThrow(
         "Forge Rust compiler could not lower src/actions.ts (exit 6): shared dynamic middleware cannot use runtime imports",
       );
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+      await rm(root, { recursive: true, force: true });
       expect(reads).toEqual([]);
     }
-    await Bun.write(
-      join(root, "src/actions.ts"),
-      `import { createServerFn, createMiddleware } from "@tanstack/react-start";
-       import { join as serverJoin } from "node:path";
-       const client = createMiddleware({ type: "function" }).client(({ next }) => next());
-       const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeDynamicImportExecuted ? [client] : []);
-       export const first = createServerFn().middleware([group]).handler(() => serverJoin("private-first", "value"));
-       export const second = createServerFn().middleware([group]).handler(() => serverJoin("private-second", "value"));`,
-    );
-    await expect(
-      buildTanStackStart({
-        root,
-        outdir: "dist",
-        rustCompiler,
-        serverFunctionModules: ["src/actions.ts"],
-      }),
-    ).rejects.toThrow("Unsupported middleware import node:path");
-    expect(reads).toEqual([]);
-  } finally {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-  }
-}, 30_000);
+  },
+  30_000,
+);
 
 // The client projection now excludes a direct server-only leaf, so shared dynamic
 // middleware is supported when its runtime behavior and privacy remain intact.
