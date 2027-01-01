@@ -2655,6 +2655,12 @@ test.each([
       expect(await Bun.file(sentinel).exists()).toBe(false);
       expect(await Bun.file(result.serverEntry).text()).toContain("private-inline-leaf-marker");
       const upstream = await import(pathToFileURL(join(root, "upstream/upstream-caller.js")).href);
+      if (multiple) {
+        expect(upstream.first).not.toBe(upstream.second);
+        expect(upstream.first.serverFnMeta.id).not.toBe(upstream.second.serverFnMeta.id);
+      } else {
+        expect(upstream.second).toBeUndefined();
+      }
       Object.defineProperty(globalThis, names[2], {
         configurable: true,
         value: [
@@ -2837,24 +2843,138 @@ test.each([
   "computed local import",
   "missing computed local import",
   "static node:path import",
+  "computed require",
+  "missing computed require",
+  "computed global call",
+  "literal require",
+  "destructured global require",
+  "eval",
+  "Function constructor",
+  "function constructor property",
+  "concatenated createRequire",
+  "computed createRequire",
+  "destructured computed createRequire",
+  "computed import identity",
+  "nested import",
+  "destructured createRequire relative resolution",
+  "literal computed createRequire relative resolution",
+  "global module createRequire relative resolution",
 ])(
   "preserves shared provider behavior through a %s",
   async (kind) => {
+    const globalExpressions: Record<string, string> = {
+      "destructured global require":
+        '(() => { const { require: loader } = globalThis; return loader("./actions"); })()',
+      eval: "globalThis.eval(\"require(\\'./actions\\')\")",
+      "Function constructor": "new Function(\"return require(\\'./actions\\')\")()",
+      "function constructor property":
+        "(() => {}).constructor(\"return require(\\'./actions\\')\")()",
+    };
+    const createRequireExpressions: Record<string, string> = {
+      "concatenated createRequire":
+        'process.getBuiltinModule("module")["create" + "Require"](import.meta.url)("node:path")',
+      "computed createRequire":
+        'process.getBuiltinModule("module")[globalThis.__forgeDynamicName](import.meta.url)("node:path")',
+      "destructured computed createRequire":
+        '(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()',
+      "destructured createRequire relative resolution":
+        '(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()',
+      "literal computed createRequire relative resolution":
+        '(() => { const { ["createRequire"]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts"); })()',
+      "global module createRequire relative resolution":
+        'globalThis.module.createRequire("/tmp/actions")("./actions")',
+    };
     const root = await mkdtemp(join(import.meta.dir, ".native-shared-self-import-"));
     const name = "__forgeSelfImportEvents";
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
     const probeName = "__forgeSelfImportBuildProbe";
     const probeDescriptor = Object.getOwnPropertyDescriptor(globalThis, probeName);
-    const pathName = "__forgeSelfImportPath";
+    const globalRequire = kind in globalExpressions;
+    const createRequireCase = kind in createRequireExpressions;
+    const relativeCreateRequire = kind.endsWith("createRequire relative resolution");
+    const extended =
+      [
+        "computed require",
+        "missing computed require",
+        "computed global call",
+        "literal require",
+        "computed import identity",
+        "nested import",
+      ].includes(kind) ||
+      globalRequire ||
+      createRequireCase;
+    const requireCase = kind === "computed require" || kind === "missing computed require";
+    const pathName =
+      requireCase || kind === "computed import identity"
+        ? "__forgeDynamicPath"
+        : "__forgeSelfImportPath";
     const pathDescriptor = Object.getOwnPropertyDescriptor(globalThis, pathName);
-    const computed = kind === "computed local import" || kind === "missing computed local import";
-    const missing = kind === "missing computed local import";
+    const idsName = "__forgeSelfImportIds";
+    const idsDescriptor = Object.getOwnPropertyDescriptor(globalThis, idsName);
+    const dynamicNameDescriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeDynamicName");
+    const loaderDescriptor = Object.getOwnPropertyDescriptor(globalThis, "__forgeSelfImportLoader");
+    const requireDescriptor = Object.getOwnPropertyDescriptor(globalThis, "require");
+    const moduleDescriptor = Object.getOwnPropertyDescriptor(globalThis, "module");
+    const computed =
+      kind === "computed local import" || kind === "missing computed local import" || extended;
+    const missing = kind === "missing computed local import" || kind === "missing computed require";
     const staticImport = kind === "static node:path import";
     const target = join(root, missing ? "src/missing-probe.mjs" : "src/dynamic-probe.mjs");
+    const forgeTarget = requireCase && !missing ? join(root, "src/forge-probe.mjs") : target;
     const events: string[] = [];
     const reads: string[] = [];
+    const handlerBodies: Record<string, string> = {
+      "computed require":
+        'return "identity:" + (require(globalThis.__forgeDynamicPath).first === first);',
+      "missing computed require":
+        'return "identity:" + (require(globalThis.__forgeDynamicPath).first === first);',
+      "literal require": 'return "identity:" + (require("./actions").first === first);',
+      "computed import identity":
+        'return "identity:" + ((await import(globalThis.__forgeDynamicPath)).first === first);',
+      "nested import":
+        'const value = ({ nested: () => import("./actions") }); return "identity:" + ((await value.nested()).first === first);',
+      "computed global call": 'return globalThis[globalThis.__forgeDynamicName]("./actions");',
+      ...Object.fromEntries(
+        Object.entries(globalExpressions).map(([key, value]) => [key, `return ${value};`]),
+      ),
+      ...Object.fromEntries(
+        Object.entries(createRequireExpressions).map(([key, value]) => [
+          key,
+          `const loaded = ${value}; ${relativeCreateRequire ? 'return "loaded:" + typeof loaded;' : 'return loaded.join("private-create-require-marker", "value").replaceAll("\\\\", "/");'}`,
+        ]),
+      ),
+    };
+    const handlerBody =
+      handlerBodies[kind] ??
+      "const loaded = await import(globalThis.__forgeSelfImportPath); return loaded.value;";
     try {
       Object.defineProperty(globalThis, name, { configurable: true, value: events });
+      const loader = (path: string) => {
+        events.push("loaded:" + path);
+        return "dynamic:probe";
+      };
+      if (kind === "computed global call") {
+        Object.defineProperty(globalThis, "__forgeDynamicName", {
+          configurable: true,
+          value: "__forgeSelfImportLoader",
+        });
+        Object.defineProperty(globalThis, "__forgeSelfImportLoader", {
+          configurable: true,
+          value: loader,
+        });
+      }
+      if (createRequireCase)
+        Object.defineProperty(globalThis, "__forgeDynamicName", {
+          configurable: true,
+          value: "createRequire",
+        });
+      if (kind === "global module createRequire relative resolution")
+        Object.defineProperty(globalThis, "module", {
+          configurable: true,
+          value: { createRequire },
+        });
+      if (globalRequire)
+        Object.defineProperty(globalThis, "require", { configurable: true, value: loader });
       Object.defineProperty(globalThis, probeName, {
         configurable: true,
         get() {
@@ -2868,21 +2988,23 @@ test.each([
             'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
           "src/routes/__root.tsx":
             'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; globalThis.__forgeSelfImportBuildProbe; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: "globalThis.__forgeSelfImportEvents = [];" }}/></head><body><Outlet/><Scripts/></body></html> });',
-          "src/routes/index.tsx":
-            'import { useEffect, useState } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first } from "../actions"; export const Route = createFileRoute("/")({ loader: () => first(), component: Page }); function Page() { const value = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{value}</p><button id="run" onClick={async () => setResult(await first())}>Run</button><output>{result}</output></>; }',
+          "src/routes/index.tsx": `import { useEffect, useState } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first${extended ? ", second" : ""} } from "../actions"; export const Route = createFileRoute("/")({ loader: async () => ${extended ? "[await first(), await second()].join('|')" : "first()"}, component: Page }); function Page() { const value = Route.useLoaderData(); const [result, setResult] = useState("waiting"); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><p>{value}</p><button id="run" onClick={async () => setResult(await first())}>Run</button><output>{result}</output></>; }`,
           "src/dynamic-probe.mjs":
+            'globalThis.__forgeSelfImportEvents.push("loaded"); export const value = "dynamic:probe";',
+          "src/forge-probe.mjs":
             'globalThis.__forgeSelfImportEvents.push("loaded"); export const value = "dynamic:probe";',
           "src/actions.ts": `import { createServerFn, createMiddleware } from "@tanstack/react-start";
         ${staticImport ? 'import { join as serverJoin } from "node:path";' : ""}
         globalThis.__forgeSelfImportBuildProbe;
         globalThis.__forgeSelfImportEvents.push("initialize");
-        const client = createMiddleware({ type: "function" }).client(({ next }) => { globalThis.__forgeSelfImportEvents.push("client"); return next(); });
-        const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeSelfImportEvents ? [client] : []);
+        const client = createMiddleware({ type: "function" }).client((args) => { globalThis.__forgeSelfImportEvents.push(${extended ? '"client:" + args.middleware.includes(client)' : '"client"'}); return args.next(); });
+        const group = createMiddleware({ type: "function" }).middleware(${extended ? '(globalThis.__forgeSelfImportEvents.push("selector"), globalThis.__forgeSelfImportEvents)' : "globalThis.__forgeSelfImportEvents"} ? [client] : []);
         export const first = createServerFn().middleware([group]).handler(${staticImport ? "" : "async "}() => {
           globalThis.__forgeSelfImportEvents.push("handler");
-          ${staticImport ? 'return serverJoin("private-node-path-marker", "value").replaceAll("\\\\", "/");' : computed ? 'try { const loaded = await import(globalThis.__forgeSelfImportPath); return loaded.value; } catch (error) { globalThis.__forgeSelfImportEvents.push("error:" + error.name); return "error:" + error.name; }' : 'const loaded = await import("./actions"); return loaded.first === first ? "identity:true" : "identity:false";'}
+          if (globalThis.__forgeSelfImportEvents.includes("return-private-marker")) return "private-first-handler-marker";
+          ${staticImport ? 'return serverJoin("private-node-path-marker", "value").replaceAll("\\\\", "/");' : computed ? `try { ${handlerBody} } catch (error) { const result = "error:" + error.name${requireCase || createRequireCase ? ' + ":" + (error.code ?? "")' : ""}; globalThis.__forgeSelfImportEvents.push(result); return result; }` : 'const loaded = await import("./actions"); return loaded.first === first ? "identity:true" : "identity:false";'}
         });
-        export const second = createServerFn().middleware([group]).handler(() => ${staticImport ? 'serverJoin("private-second-path-marker", "value")' : '"private-self-import-marker"'});`,
+        export const second = createServerFn().middleware([group]).handler(() => { ${extended ? 'globalThis.__forgeSelfImportEvents.push("second");' : ""} return ${staticImport ? 'serverJoin("private-second-path-marker", "value")' : '"private-self-import-marker"'}; });`,
         }).map(([file, contents]) => Bun.write(join(root, file), contents)),
       );
       const source = await Bun.file(join(root, "src/actions.ts")).text();
@@ -2952,7 +3074,7 @@ test.each([
       );
       await Bun.write(
         resolverFile,
-        'export async function getServerFnById() { return (await import("./upstream-provider.mjs")).first_createServerFn_handler; }',
+        'export async function getServerFnById(id) { const provider = await import("./upstream-provider.mjs"); return id === globalThis.__forgeSelfImportIds?.[1] ? provider.second_createServerFn_handler : provider.first_createServerFn_handler; }',
       );
       const upstreamBuild = await Bun.build({
         entrypoints: [callerFile],
@@ -3007,42 +3129,78 @@ test.each([
         onlyFiles: true,
       })) {
         expect(await Bun.file(join(root, "upstream-browser", asset)).text()).not.toMatch(
-          /private-(self-import|node-path|second-path)-marker/,
+          /private-(self-import|node-path|second-path|create-require|first-handler)-marker/,
         );
         expect(asset).not.toMatch(/\.map$/i);
       }
       expect(events).toEqual([]);
       expect(reads).toEqual([]);
-      Reflect.set(globalThis, pathName, `${pathToFileURL(target).href}?upstream`);
+      Reflect.set(
+        globalThis,
+        pathName,
+        requireCase ? target : `${pathToFileURL(target).href}?upstream`,
+      );
       const upstream = await import(pathToFileURL(join(root, "upstream/upstream-caller.js")).href);
+      Object.defineProperty(globalThis, idsName, {
+        configurable: true,
+        value: [upstream.first.serverFnMeta.id, upstream.second.serverFnMeta.id],
+      });
       const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
-      const upstreamResult = await storage.run(
+      const upstreamResults = await storage.run(
         {
           startOptions: {},
           contextAfterGlobalMiddlewares: {},
           request: new Request("http://localhost/"),
         },
-        () => upstream.first(),
+        async () => [await upstream.first(), ...(extended ? [await upstream.second()] : [])],
       );
+      const upstreamResult = upstreamResults[0];
       const upstreamEvents = events.splice(0);
-      if (missing) expect(upstreamResult).toMatch(/^error:/);
+      const repeatedLoadEvents =
+        missing || relativeCreateRequire
+          ? [upstreamResult]
+          : kind === "computed global call" || globalRequire
+            ? ["loaded:./actions"]
+            : [];
+      const initialLoadEvents = repeatedLoadEvents.length
+        ? repeatedLoadEvents
+        : kind === "literal require" || kind === "nested import" || createRequireCase
+          ? []
+          : computed
+            ? ["loaded"]
+            : [];
+      if (missing || relativeCreateRequire) expect(upstreamResult).toMatch(/^error:/);
       else
         expect(upstreamResult).toBe(
           staticImport
             ? "private-node-path-marker/value"
-            : computed
-              ? "dynamic:probe"
-              : "identity:false",
+            : createRequireCase
+              ? "private-create-require-marker/value"
+              : requireCase ||
+                  kind === "literal require" ||
+                  kind === "computed import identity" ||
+                  kind === "nested import"
+                ? "identity:false"
+                : computed
+                  ? "dynamic:probe"
+                  : "identity:false",
         );
       expect(upstreamEvents).toEqual([
         "initialize",
-        "client",
+        ...(extended ? ["selector", "client:false"] : ["client"]),
         "initialize",
+        ...(extended ? ["selector"] : []),
         "handler",
-        ...(missing ? [upstreamResult] : computed ? ["loaded"] : []),
+        ...initialLoadEvents,
+        ...(extended ? ["client:false", "second"] : []),
       ]);
+      if (extended) expect(upstreamResults[1]).toBe("private-self-import-marker");
       reads.length = 0;
-      Reflect.set(globalThis, pathName, `${pathToFileURL(target).href}?forge`);
+      Reflect.set(
+        globalThis,
+        pathName,
+        requireCase ? forgeTarget : `${pathToFileURL(target).href}?forge`,
+      );
       const result = await buildTanStackStart({
         root,
         outdir: "dist",
@@ -3057,7 +3215,7 @@ test.each([
         onlyFiles: true,
       })) {
         expect(await Bun.file(join(root, "dist/public", asset)).text()).not.toMatch(
-          /private-(self-import|node-path|second-path)-marker/,
+          /private-(self-import|node-path|second-path|create-require|first-handler)-marker/,
         );
         expect(asset).not.toMatch(/\.map$/i);
         if (asset.endsWith(".js")) scripts.push(asset);
@@ -3066,7 +3224,7 @@ test.each([
       const { default: handler } = await import(pathToFileURL(result.serverEntry).href);
       const response = await handler.fetch(new Request("http://localhost/"));
       expect(response.status).toBe(200);
-      expect(await response.text()).toContain(upstreamResult);
+      expect(await response.text()).toContain(upstreamResults.join("|"));
       expect(events).toEqual(upstreamEvents);
       events.length = 0;
       const server = Bun.serve({
@@ -3092,13 +3250,13 @@ test.each([
         await expectPrivateClientAsset(
           new URL("/upstream-browser.js", server.url),
           upstreamBrowser,
-          /private-(self-import|node-path|second-path)-marker/,
+          /private-(self-import|node-path|second-path|create-require|first-handler)-marker/,
         );
         for (const asset of scripts)
           await expectPrivateClientAsset(
             new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
             await Bun.file(join(root, "dist/public", asset)).text(),
-            /private-(self-import|node-path|second-path)-marker/,
+            /private-(self-import|node-path|second-path|create-require|first-handler)-marker/,
           );
         await using browser = new Bun.WebView({
           backend:
@@ -3116,26 +3274,37 @@ test.each([
           Reflect.set(
             globalThis,
             pathName,
-            `${pathToFileURL(target).href}?${path === "/upstream" ? "upstream" : "forge"}`,
+            requireCase
+              ? path === "/upstream"
+                ? target
+                : forgeTarget
+              : `${pathToFileURL(target).href}?${path === "/upstream" ? "upstream" : "forge"}`,
           );
           await browser.navigate(new URL(path, server.url).href);
           await browser.evaluate(
             'new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not initialize")); requestAnimationFrame(check); } check(); })',
           );
           expect(events.splice(0)).toEqual(
-            path === "/" ? ["client", "handler", ...(missing ? [upstreamResult] : [])] : [],
+            path === "/"
+              ? [
+                  extended ? "client:false" : "client",
+                  "handler",
+                  ...repeatedLoadEvents,
+                  ...(extended ? ["client:false", "second"] : []),
+                ]
+              : [],
           );
           await browser.click("#run");
           await browser.evaluate(
             `new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.querySelector("output").textContent === ${JSON.stringify(upstreamResult)}) return resolve(true); if (performance.now() > deadline) return reject(new Error("Action did not finish")); requestAnimationFrame(check); } check(); })`,
           );
-          expect(events.splice(0)).toEqual(["handler", ...(missing ? [upstreamResult] : [])]);
+          expect(events.splice(0)).toEqual(["handler", ...repeatedLoadEvents]);
           browserEvents.push(await browser.evaluate("globalThis.__forgeSelfImportEvents"));
         }
-        expect(browserEvents).toEqual([
-          ["initialize", "client"],
-          ["initialize", "client"],
-        ]);
+        const browserExpected = extended
+          ? ["initialize", "selector", "client:false"]
+          : ["initialize", "client"];
+        expect(browserEvents).toEqual([browserExpected, browserExpected]);
       } finally {
         await server.stop(true);
       }
@@ -3146,6 +3315,18 @@ test.each([
       else Reflect.deleteProperty(globalThis, probeName);
       if (pathDescriptor) Object.defineProperty(globalThis, pathName, pathDescriptor);
       else Reflect.deleteProperty(globalThis, pathName);
+      if (idsDescriptor) Object.defineProperty(globalThis, idsName, idsDescriptor);
+      else Reflect.deleteProperty(globalThis, idsName);
+      if (dynamicNameDescriptor)
+        Object.defineProperty(globalThis, "__forgeDynamicName", dynamicNameDescriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeDynamicName");
+      if (loaderDescriptor)
+        Object.defineProperty(globalThis, "__forgeSelfImportLoader", loaderDescriptor);
+      else Reflect.deleteProperty(globalThis, "__forgeSelfImportLoader");
+      if (requireDescriptor) Object.defineProperty(globalThis, "require", requireDescriptor);
+      else Reflect.deleteProperty(globalThis, "require");
+      if (moduleDescriptor) Object.defineProperty(globalThis, "module", moduleDescriptor);
+      else Reflect.deleteProperty(globalThis, "module");
       await rm(root, { recursive: true, force: true });
     }
   },
@@ -3153,13 +3334,441 @@ test.each([
 );
 
 test.each([
-  ["computed import", `(await import(globalThis.__forgeDynamicPath)).first === first`],
-  ["literal require", `require("./actions").first === first`],
-  ["computed require", `require(globalThis.__forgeDynamicPath).first === first`],
   [
-    "destructured global require",
-    `(() => { const { require: loader } = globalThis; return loader("./actions"); })()`,
+    "destructured createRequire",
+    `(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()`,
   ],
+  [
+    "literal computed createRequire",
+    `(() => { const { ["createRequire"]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts"); })()`,
+  ],
+  [
+    "concatenated createRequire",
+    `process.getBuiltinModule("module")["create" + "Require"](import.meta.url)("node:path")`,
+  ],
+  [
+    "computed createRequire",
+    `process.getBuiltinModule("module")[globalThis.__forgeDynamicName](import.meta.url)("node:path")`,
+  ],
+  [
+    "computed createRequire (unset)",
+    `process.getBuiltinModule("module")[globalThis.__forgeDynamicName](import.meta.url)("node:path")`,
+  ],
+  [
+    "destructured computed createRequire",
+    `(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()`,
+  ],
+  [
+    "destructured computed createRequire (unset)",
+    `(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()`,
+  ],
+  ["global module createRequire", `globalThis.module.createRequire("/tmp/actions")("./actions")`],
+  [
+    "global module createRequire (unset)",
+    `globalThis.module.createRequire("/tmp/actions")("./actions")`,
+  ],
+  ["nested import", `({ nested: () => import("./actions") })`],
+])(
+  "compares exact shared dynamic provider SSR: %s",
+  async (kind, expression) => {
+    const root = await mkdtemp(join(import.meta.dir, ".native-exact-dynamic-"));
+    const names = [
+      "__forgeExactEvents",
+      "__forgeExactProbe",
+      "__forgeExactIds",
+      "__forgeDynamicName",
+      "module",
+      "__forgeExactRootProbe",
+    ] as const;
+    const descriptors = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+    const events: string[] = [];
+    const reads: string[] = [];
+    try {
+      Object.defineProperty(globalThis, names[0], { configurable: true, value: events });
+      Object.defineProperty(globalThis, names[1], {
+        configurable: true,
+        get() {
+          reads.push("build");
+          events.push("selector");
+          return true;
+        },
+      });
+      Object.defineProperty(globalThis, names[5], {
+        configurable: true,
+        get() {
+          reads.push("root");
+        },
+      });
+      Object.defineProperty(globalThis, names[3], {
+        configurable: true,
+        value: kind.endsWith("(unset)") ? undefined : "createRequire",
+      });
+      Object.defineProperty(globalThis, names[4], {
+        configurable: true,
+        value: kind.endsWith("(unset)") ? undefined : { createRequire },
+      });
+      await Promise.all(
+        Object.entries({
+          "package.json": '{"type":"module"}',
+          "src/router.ts":
+            'import { createRouter } from "@tanstack/react-router"; import { routeTree } from "virtual:tanstack-route-tree"; export const getRouter = () => createRouter({ routeTree });',
+          "src/routes/__root.tsx":
+            'import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router"; globalThis.__forgeExactRootProbe; export const Route = createRootRoute({ component: () => <html><head><script dangerouslySetInnerHTML={{ __html: \'globalThis.__forgeExactEvents = []; Object.defineProperty(globalThis, "__forgeExactProbe", { get() { globalThis.__forgeExactEvents.push("selector"); return true; } });\' }}/></head><body><Outlet/><Scripts/></body></html> });',
+          "src/routes/index.tsx":
+            'import { useEffect } from "react"; import { createFileRoute } from "@tanstack/react-router"; import { first, second } from "../actions"; import { observe } from "../observe"; export const Route = createFileRoute("/")({ loader: async () => observe(first, second), component: Page }); function Page() { const data = Route.useLoaderData(); useEffect(() => { document.body.dataset.ready = "true"; }, []); return <><pre>{btoa(JSON.stringify(data))}</pre><button id="run" onClick={async () => { globalThis.__forgeExactResult = await observe(first, second); document.body.dataset.done = "true"; }}>Run</button></>; }',
+          "src/observe.ts":
+            'export async function observe(first, second) { if (first === second) throw new Error("Actions must be distinct"); const result = []; for (const action of [first, second]) { let value; try { value = await action(); } catch (error) { result.push({ name: error.name, code: error.code, digest: error.digest }); continue; } const observation = {}; try { observation.serialized = JSON.stringify(value); } catch (error) { observation.serializationError = { name: error.name, code: error.code, digest: error.digest }; } if (typeof value?.join === "function") observation.module = { join: value.join("one", "two").replaceAll("\\\\", "/"), keys: Object.keys(value).sort(), identity: value === process.getBuiltinModule("node:path") }; if (typeof value?.nested === "function") { try { const module = await value.nested(); observation.nested = { first: module.first === first, second: module.second === second, serialized: JSON.stringify(module) }; } catch (error) { observation.nested = { name: error.name, code: error.code, digest: error.digest }; } } result.push(observation); } return JSON.parse(JSON.stringify(result)); }',
+          "src/actions.ts": `import { createServerFn, createMiddleware } from "@tanstack/react-start"; globalThis.__forgeExactEvents.push("initialize"); const client = createMiddleware({ type: "function" }).client(({ next }) => { globalThis.__forgeExactEvents.push("client"); return next(); }); const group = createMiddleware({ type: "function" }).middleware(globalThis.__forgeExactProbe ? [client] : []); export const first = createServerFn().middleware([group]).handler(async () => { globalThis.__forgeExactEvents.push("private-exact-first-handler"); return ${expression}; }); export const second = createServerFn().middleware([group]).handler(() => { globalThis.__forgeExactEvents.push("private-exact-second-handler"); return 2; });`,
+        }).map(([file, contents]) => Bun.write(join(root, file), contents)),
+      );
+      const runtimeManifestPath = createRequire(join(import.meta.dir, "package.json")).resolve(
+        "@tanstack/react-start/package.json",
+      );
+      const compilerManifestPath = createRequire(runtimeManifestPath).resolve(
+        "@tanstack/start-plugin-core/package.json",
+      );
+      const compilerManifest = await Bun.file(compilerManifestPath).json();
+      expect((await Bun.file(runtimeManifestPath).json()).version).toBe("1.170.1");
+      expect(compilerManifest.version).toBe("1.173.1");
+      const compilerDir = join(
+        dirname(compilerManifestPath),
+        dirname(compilerManifest.exports["."].import.default),
+        "start-compiler",
+      );
+      const { StartCompiler, getLookupKindsForEnv } = await import(
+        pathToFileURL(join(compilerDir, "compiler.js")).href
+      );
+      const { getLookupConfigurationsForEnv } = await import(
+        pathToFileURL(join(compilerDir, "config.js")).href
+      );
+      const compiler = new StartCompiler({
+        env: "server",
+        envName: "ssr",
+        root: root.replaceAll("\\", "/"),
+        lookupConfigurations: getLookupConfigurationsForEnv("server", "react"),
+        lookupKinds: getLookupKindsForEnv("server"),
+        loadModule: async () => {},
+        resolveId: async () => null,
+        framework: "react",
+        providerEnvName: "server",
+        mode: "build",
+        getKnownServerFns: () => ({}),
+      });
+      const source = await Bun.file(join(root, "src/actions.ts")).text();
+      const id = join(root, "src/actions.ts").replaceAll("\\", "/");
+      const caller = await compiler.compile({ code: source, id });
+      const provider = await compiler.compile({ code: source, id: `${id}?tss-serverfn-split` });
+      const clientCompiler = new StartCompiler({
+        env: "client",
+        envName: "client",
+        root: root.replaceAll("\\", "/"),
+        lookupConfigurations: getLookupConfigurationsForEnv("client", "react"),
+        lookupKinds: getLookupKindsForEnv("client"),
+        loadModule: async () => {},
+        resolveId: async () => null,
+        framework: "react",
+        providerEnvName: "server",
+        mode: "build",
+        getKnownServerFns: () => ({}),
+      });
+      const client = await clientCompiler.compile({ code: source, id });
+      const callerFile = join(root, "src/upstream-caller.mjs");
+      const resolverFile = join(root, "src/upstream-resolver.mjs");
+      await Bun.write(callerFile, caller.code);
+      await Bun.write(join(root, "src/upstream-provider.mjs"), provider.code);
+      await Bun.write(join(root, "src/upstream-client.mjs"), client.code);
+      await Bun.write(
+        join(root, "src/upstream-browser.mjs"),
+        'import { first, second } from "./upstream-client.mjs"; import { observe } from "./observe.ts"; document.getElementById("run").onclick = async () => { globalThis.__forgeExactResult = await observe(first, second); document.body.dataset.done = "true"; }; document.body.dataset.ready = "true";',
+      );
+      const serverManifestPath = createRequire(runtimeManifestPath).resolve(
+        "@tanstack/start-server-core/package.json",
+      );
+      await Bun.write(
+        join(root, "src/upstream-rpc.mjs"),
+        `export { handleServerAction } from ${JSON.stringify(pathToFileURL(join(dirname(serverManifestPath), "dist/esm/server-functions-handler.js")).href)};`,
+      );
+      await Bun.write(
+        resolverFile,
+        'export async function getServerFnById(id) { const provider = await import("./upstream-provider.mjs"); return id === globalThis.__forgeExactIds[0] ? provider.first_createServerFn_handler : provider.second_createServerFn_handler; }',
+      );
+      const upstreamBuild = await Bun.build({
+        entrypoints: [callerFile, join(root, "src/upstream-rpc.mjs")],
+        outdir: join(root, "upstream"),
+        target: "bun",
+        splitting: true,
+        plugins: [
+          {
+            name: "exact-resolver",
+            setup(builder) {
+              builder.onResolve({ filter: /^#tanstack-start-server-fn-resolver$/ }, () => ({
+                path: resolverFile,
+              }));
+              builder.onResolve({ filter: /^\.\/actions$/ }, () => ({ path: callerFile }));
+            },
+          },
+        ],
+      });
+      expect(upstreamBuild.success).toBe(true);
+      const browserBuild = await Bun.build({
+        entrypoints: [join(root, "src/upstream-browser.mjs")],
+        outdir: join(root, "upstream-browser"),
+        target: "browser",
+        splitting: true,
+        define: {
+          "process.env.NODE_ENV": '"production"',
+          "process.env.TSS_SERVER_FN_BASE": '"/upstream-rpc/"',
+        },
+        plugins: [
+          {
+            name: "exact-browser-context",
+            setup(builder) {
+              builder.onResolve(
+                { filter: /(?:getStartContextServerOnly|getStartOptions)\.js$/ },
+                ({ path }) => ({ path, namespace: "exact-browser" }),
+              );
+              builder.onLoad({ filter: /.*/, namespace: "exact-browser" }, ({ path }) => ({
+                contents: path.includes("getStartOptions")
+                  ? "export const getStartOptions = () => window.__TSS_START_OPTIONS__;"
+                  : 'export function getStartContextServerOnly() { throw new Error("server-only"); }',
+                loader: "js",
+              }));
+            },
+          },
+        ],
+      });
+      expect(browserBuild.success).toBe(true);
+      const forgeBuild = await buildTanStackStart({
+        root,
+        outdir: "dist",
+        rustCompiler,
+        serverFunctionModules: ["src/actions.ts"],
+      });
+      expect(reads).toEqual([]);
+      expect(events).toEqual([]);
+      const upstream = await import(pathToFileURL(join(root, "upstream/upstream-caller.js")).href);
+      Object.defineProperty(globalThis, names[2], {
+        configurable: true,
+        value: [upstream.first.serverFnMeta.id, upstream.second.serverFnMeta.id],
+      });
+      const { observe } = await import(pathToFileURL(join(root, "src/observe.ts")).href);
+      const storage = Reflect.get(globalThis, Symbol.for("tanstack-start:start-storage-context"));
+      const upstreamResult = await storage.run(
+        {
+          startOptions: {},
+          contextAfterGlobalMiddlewares: {},
+          request: new Request("http://localhost/"),
+        },
+        () => observe(upstream.first, upstream.second),
+      );
+      const upstreamEvents = events.splice(0);
+      reads.length = 0;
+      const { default: handler } = await import(pathToFileURL(forgeBuild.serverEntry).href);
+      const response = await handler.fetch(new Request("http://localhost/"));
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      const match = html.match(/<pre>([^<]+)<\/pre>/);
+      const forgeResult = match
+        ? JSON.parse(Buffer.from(match[1]!, "base64").toString())
+        : { status: response.status, html };
+      expect(forgeResult).toEqual(upstreamResult);
+      expect(upstreamResult[1]).toEqual({ serialized: "2" });
+      if (kind === "nested import") {
+        expect(upstreamResult[0]).toEqual({
+          serialized: "{}",
+          nested: { first: true, second: true, serialized: "{}" },
+        });
+      } else if (kind.endsWith("(unset)")) {
+        expect(upstreamResult[0]).toEqual({ name: "TypeError" });
+      } else if (
+        (kind.includes("computed createRequire") && kind !== "literal computed createRequire") ||
+        kind === "concatenated createRequire"
+      ) {
+        expect(upstreamResult[0].serializationError).toEqual({ name: "TypeError" });
+        expect(upstreamResult[0].module).toMatchObject({ join: "one/two", identity: true });
+        expect(upstreamResult[0].module.keys).toContain("join");
+      } else {
+        expect(upstreamResult[0]).toEqual({ name: "ResolveMessage", code: "MODULE_NOT_FOUND" });
+      }
+      expect(upstreamEvents).toEqual([
+        "initialize",
+        "selector",
+        "client",
+        "initialize",
+        "selector",
+        "private-exact-first-handler",
+        "client",
+        "private-exact-second-handler",
+      ]);
+      expect(events).toEqual(upstreamEvents);
+      const privateCode = /private-exact-(first|second)-handler/;
+      const assets: string[] = [];
+      const upstreamAssets: string[] = [];
+      for (const directory of ["upstream-browser", "dist/public"]) {
+        for await (const asset of new Bun.Glob("**/*").scan({
+          cwd: join(root, directory),
+          onlyFiles: true,
+        })) {
+          const contents = await Bun.file(join(root, directory, asset)).text();
+          expect(asset).not.toMatch(privateCode);
+          expect(contents).not.toMatch(privateCode);
+          expect(asset).not.toMatch(/\.map$/i);
+          if (directory === "dist/public" && asset.endsWith(".js")) assets.push(asset);
+          if (directory === "upstream-browser" && asset.endsWith(".js")) upstreamAssets.push(asset);
+        }
+      }
+      expect(assets.length).toBeGreaterThan(0);
+      expect(upstreamAssets).toContain("upstream-browser.js");
+      const upstreamRpc = await import(pathToFileURL(join(root, "upstream/upstream-rpc.js")).href);
+      const requests: { path: string; status: number; body: string }[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/upstream")
+            return new Response(
+              '<html><head><script>globalThis.__forgeExactEvents = []; Object.defineProperty(globalThis, "__forgeExactProbe", { get() { globalThis.__forgeExactEvents.push("selector"); return true; } });</script></head><body><button id="run">Run</button><script type="module" src="/upstream-browser.js"></script></body></html>',
+              { headers: { "content-type": "text/html" } },
+            );
+          const upstreamAsset = upstreamAssets.find(
+            (asset) => `/${asset.replaceAll("\\", "/")}` === url.pathname,
+          );
+          if (upstreamAsset)
+            return new Response(
+              await Bun.file(join(root, "upstream-browser", upstreamAsset)).text(),
+              {
+                headers: { "content-type": "text/javascript" },
+              },
+            );
+          const result = url.pathname.startsWith("/upstream-rpc/")
+            ? await storage.run(
+                { startOptions: {}, contextAfterGlobalMiddlewares: {}, request },
+                () =>
+                  upstreamRpc.handleServerAction({
+                    request,
+                    serverFnId: url.pathname.slice("/upstream-rpc/".length),
+                  }),
+              )
+            : await handler.fetch(request);
+          const response = result instanceof Response ? result : result.createResponse({ request });
+          if (url.pathname.startsWith("/upstream-rpc/") || url.pathname.startsWith("/_serverFn/"))
+            requests.push({
+              path: url.pathname,
+              status: response.status,
+              body: await response.clone().text(),
+            });
+          return response;
+        },
+      });
+      try {
+        for (const asset of upstreamAssets)
+          await expectPrivateClientAsset(
+            new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
+            await Bun.file(join(root, "upstream-browser", asset)).text(),
+            privateCode,
+          );
+        for (const asset of assets)
+          await expectPrivateClientAsset(
+            new URL(`/${asset.replaceAll("\\", "/")}`, server.url),
+            await Bun.file(join(root, "dist/public", asset)).text(),
+            privateCode,
+          );
+        await using browser = new Bun.WebView({
+          backend:
+            process.platform === "linux"
+              ? {
+                  type: "chrome",
+                  path: "/usr/bin/chromium",
+                  argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+                  url: false,
+                }
+              : { type: "chrome", url: false },
+        });
+        const browserRuns: unknown[] = [];
+        const serverRuns: unknown[] = [];
+        for (const path of ["/upstream", "/"]) {
+          events.length = 0;
+          await browser.navigate(new URL(path, server.url).href);
+          await browser.evaluate(
+            'new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.ready === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Browser did not initialize")); requestAnimationFrame(check); } check(); })',
+          );
+          events.length = 0;
+          await browser.click("#run");
+          await browser.evaluate(
+            'new Promise((resolve, reject) => { const deadline = performance.now() + 5000; function check() { if (document.body.dataset.done === "true") return resolve(true); if (performance.now() > deadline) return reject(new Error("Actions did not finish")); requestAnimationFrame(check); } check(); })',
+          );
+          browserRuns.push({
+            result: await browser.evaluate("globalThis.__forgeExactResult"),
+            events: await browser.evaluate("globalThis.__forgeExactEvents"),
+          });
+          serverRuns.push(events.splice(0));
+        }
+        expect(browserRuns[0]).toEqual({
+          result: [{ name: "Error" }, { serialized: "2" }],
+          events: ["initialize", "selector", "client", "client"],
+        });
+        expect(browserRuns[1]).toEqual(browserRuns[0]);
+        expect(serverRuns[0]).toEqual([
+          "private-exact-first-handler",
+          "private-exact-second-handler",
+        ]);
+        expect(serverRuns[1]).toEqual(serverRuns[0]);
+        expect(requests).toHaveLength(4);
+        expect(requests[0]!.path).toBe(`/upstream-rpc/${upstream.first.serverFnMeta.id}`);
+        expect(requests[1]!.path).toBe(`/upstream-rpc/${upstream.second.serverFnMeta.id}`);
+        expect(requests[2]!.path).toBe(
+          `/_serverFn/${Buffer.from("src/actions.ts\0first").toString("base64url")}`,
+        );
+        expect(requests[3]!.path).toBe(
+          `/_serverFn/${Buffer.from("src/actions.ts\0second").toString("base64url")}`,
+        );
+        expect(requests[1]!.status).toBe(200);
+        expect(requests[0]!.status).toBe(
+          kind === "nested import" ||
+            kind === "concatenated createRequire" ||
+            (kind.includes("computed createRequire") &&
+              kind !== "literal computed createRequire" &&
+              !kind.endsWith("(unset)"))
+            ? 500
+            : 200,
+        );
+        if (requests[0]!.status === 500) {
+          expect(JSON.parse(requests[0]!.body).p.v[0].s.message.s).toBe(
+            "Seroval SRV001: https://seroval.pages.dev/docs/errors/SRV001",
+          );
+        }
+        if (kind === "destructured createRequire" || kind === "literal computed createRequire") {
+          expect(requests[0]!.status).toBe(requests[2]!.status);
+          const upstreamError = JSON.parse(requests[0]!.body).p.v[0].s.message.s;
+          const forgeError = JSON.parse(requests[2]!.body).p.v[0].s.message.s;
+          expect(upstreamError).toContain("Cannot find module './actions.ts'");
+          expect(forgeError).toContain("Cannot find module './actions.ts'");
+          expect(upstreamError).not.toBe(forgeError);
+          expect(requests[3]!.body).toBe(requests[1]!.body);
+          expect(requests[3]!.status).toBe(requests[1]!.status);
+        } else {
+          expect(requests.slice(2).map(({ status, body }) => ({ status, body }))).toEqual(
+            requests.slice(0, 2).map(({ status, body }) => ({ status, body })),
+          );
+        }
+      } finally {
+        await server.stop(true);
+      }
+    } finally {
+      names.forEach((name, index) => {
+        const descriptor = descriptors[index];
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      });
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+// Relative loader errors differ, and raw module/function SSR hydration remains unproven.
+test.each([
   [
     "destructured createRequire",
     `(() => { const { createRequire: load } = process.getBuiltinModule("module"); return load(import.meta.url)("./actions.ts").first === first; })()`,
@@ -3180,11 +3789,6 @@ test.each([
     "destructured computed createRequire",
     `(() => { const { [globalThis.__forgeDynamicName]: load } = process.getBuiltinModule("module"); return load(import.meta.url)("node:path"); })()`,
   ],
-  ["global module createRequire", `globalThis.module.createRequire("/tmp/actions")("./actions")`],
-  ["eval", `globalThis.eval("require('./actions')")`],
-  ["Function constructor", `new Function("return require('./actions')")()`],
-  ["function constructor property", `(() => {}).constructor("return require('./actions')")()`],
-  ["computed global call", `globalThis[globalThis.__forgeDynamicName]("./actions")`],
   ["nested import", `({ nested: () => import("./actions") })`],
 ])(
   "rejects shared provider dynamic module loads during build before executing app code: %s",

@@ -795,7 +795,7 @@ test.each(["globalThis.__forgeUnprovenPath", "123n"])(
       expect(client).not.toContain("private-action");
       expect(client).not.toContain(expression);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   },
   30_000,

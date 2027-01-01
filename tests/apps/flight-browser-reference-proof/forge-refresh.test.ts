@@ -118,8 +118,35 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     }
     hmr = new WebSocket(new URL("/_hmr", url.replace(/^http:/, "ws:")));
     hmr.addEventListener("message", (event) => events.push(JSON.parse(event.data)));
+    const socket = hmr;
+    const nextEvent = () =>
+      new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          socket.removeEventListener("message", onMessage);
+          reject(
+            new Error(
+              `Flight HMR event timed out; child exit: ${child?.exitCode}; events: ${JSON.stringify(events)}; output: ${output}`,
+            ),
+          );
+        }, 5_000);
+        const onMessage = (event: MessageEvent) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(event.data));
+        };
+        socket.addEventListener("message", onMessage, { once: true });
+      });
     await expect.poll(() => hmr?.readyState).toBe(WebSocket.OPEN);
-    await using view = new Bun.WebView({ backend: process.platform === "linux" ? { type: "chrome", path: "/usr/bin/chromium", argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"], url: false } : { type: "chrome", url: false } });
+    await using view = new Bun.WebView({
+      backend:
+        process.platform === "linux"
+          ? {
+              type: "chrome",
+              path: "/usr/bin/chromium",
+              argv: ["--no-sandbox", "--disable-dev-shm-usage", "--headless=new"],
+              url: false,
+            }
+          : { type: "chrome", url: false },
+    });
     await view.navigate(url);
     const text = () => view.evaluate('document.querySelector("#counter")?.textContent');
     const request = () => view.evaluate('document.querySelector("#counter")?.dataset.request');
@@ -145,25 +172,24 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     })`)) as [string, string][];
     expect(staleForm.some(([name]) => name.startsWith("$ACTION_REF_"))).toBe(true);
 
-    await Bun.write(stylesheet, "#counter { color: blue; }");
-    await expect
-      .poll(() => events.at(-1))
-      .toMatchObject({
-        type: "update",
-        stylesheet: expect.any(Object),
-      });
+    const [cssEvent] = await Promise.all([
+      nextEvent(),
+      Bun.write(stylesheet, "#counter { color: blue; }"),
+    ]);
+    expect(cssEvent).toMatchObject({
+      type: "update",
+      stylesheet: expect.any(Object),
+    });
     await expect.poll(color).toBe("rgb(0, 0, 255)");
     expect(await text()).toBe("Before: 1");
     expect(await sameNode()).toBe(true);
     expect(await navigation()).toBe(initialNavigation);
 
-    await Bun.write(leaf, counter("After"));
-    await expect
-      .poll(() => events.at(-1))
-      .toMatchObject({
-        type: "update",
-        reactRefresh: { flightToken: expect.any(String), url: expect.any(String) },
-      });
+    const [refreshEvent] = await Promise.all([nextEvent(), Bun.write(leaf, counter("After"))]);
+    expect(refreshEvent).toMatchObject({
+      type: "update",
+      reactRefresh: { flightToken: expect.any(String), url: expect.any(String) },
+    });
     await expect.poll(text).toBe("After: 1");
     expect(await sameNode()).toBe(true);
     await view.click("#invalidate");
@@ -192,20 +218,24 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
     await view.click("#counter");
     await expect.poll(text).toBe("After: 2");
 
-    await Bun.write(leaf, "export function Counter( {");
-    await expect.poll(() => events.at(-1)).toMatchObject({ type: "error" });
+    const [errorEvent] = await Promise.all([
+      nextEvent(),
+      Bun.write(leaf, "export function Counter( {"),
+    ]);
+    expect(errorEvent).toMatchObject({ type: "error" });
     expect(await text()).toBe("After: 2");
     expect(await sameNode()).toBe(true);
     expect(await navigation()).toBe(initialNavigation);
     expect(await (await fetch(url)).text()).toContain("After:");
 
-    await Bun.write(leaf, counter("Second"));
-    await expect
-      .poll(() => events.at(-1))
-      .toMatchObject({
-        type: "update",
-        reactRefresh: { flightToken: expect.any(String), url: expect.any(String) },
-      });
+    const [secondRefreshEvent] = await Promise.all([
+      nextEvent(),
+      Bun.write(leaf, counter("Second")),
+    ]);
+    expect(secondRefreshEvent).toMatchObject({
+      type: "update",
+      reactRefresh: { flightToken: expect.any(String), url: expect.any(String) },
+    });
     await expect.poll(text).toBe("Second: 2");
     const secondRequest = await request();
     await view.click("#invalidate");
@@ -223,17 +253,20 @@ test("Chrome preserves Flight state through CSS, sequential React patches, and p
       patchResource,
     ]);
 
-    await Bun.write(
-      leaf,
-      counter("Incompatible")
-        .replace(
-          "const [count, setCount] = useState(0);",
-          "const [count, setCount] = useState(0); const [offset] = useState(1);",
-        )
-        .replace("{count}</button>", "{count + offset}</button>"),
-    );
-    await expect.poll(() => events.at(-1)).not.toHaveProperty("reactRefresh");
-    await expect.poll(() => events.at(-1)).toMatchObject({ type: "update" });
+    const [reloadEvent] = await Promise.all([
+      nextEvent(),
+      Bun.write(
+        leaf,
+        counter("Incompatible")
+          .replace(
+            "const [count, setCount] = useState(0);",
+            "const [count, setCount] = useState(0); const [offset] = useState(1);",
+          )
+          .replace("{count}</button>", "{count + offset}</button>"),
+      ),
+    ]);
+    expect(reloadEvent).not.toHaveProperty("reactRefresh");
+    expect(reloadEvent).toMatchObject({ type: "update" });
     await expect.poll(navigation).not.toBe(initialNavigation);
     await expect.poll(text).toBe("Incompatible: 1");
 

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, mkdir, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BunPlugin } from "bun";
 
@@ -91,57 +90,221 @@ export function createStartAssets({
     const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
     return add(`asset-${hash}.${extension}`, bytes);
   };
-  const stylesheet = async (file: string) => {
-    const outdir = await mkdtemp(join(tmpdir(), "forge-start-css-"));
-    try {
-      // Bun.build inside a plugin callback can deadlock the bundler thread, so use a child process.
-      const build = Bun.spawn(
-        [
-          process.execPath,
-          "build",
-          file,
-          `--outdir=${outdir}`,
-          "--target=browser",
-          "--entry-naming=asset-[hash].[ext]",
-          "--asset-naming=asset-[hash].[ext]",
-          ...Object.keys(assetTypes).map((extension) => `--loader=.${extension}:file`),
-        ],
-        { stdout: "ignore", stderr: "pipe" },
-      );
-      const [code, errors] = await Promise.all([build.exited, new Response(build.stderr).text()]);
-      if (code !== 0) {
-        throw new Error(`Forge TanStack Start: could not build stylesheet ${file}\n${errors}`);
+  const stylesheet = async (
+    file: string,
+    check: (file: string, query: string) => Promise<string>,
+  ) => {
+    const pinned = new Map<string, Uint8Array<ArrayBuffer>>();
+    let total = 0;
+    const pin = async (path: string) => {
+      const cached = pinned.get(path);
+      if (cached) return cached;
+      const canonical = await check(path, "url");
+      const handle = await open(canonical, "r");
+      try {
+        const before = await handle.stat();
+        if (!before.isFile() || before.size > 16 * 1024 * 1024)
+          throw new Error(`Forge TanStack Start: could not verify stylesheet imports: ${file}`);
+        const bytes = Buffer.alloc(before.size);
+        const first = await handle.read(bytes, 0, bytes.length, 0);
+        const verification = Buffer.alloc(before.size);
+        const reread = await handle.read(verification, 0, verification.length, 0);
+        const after = await handle.stat();
+        const current = await stat(canonical);
+        if (
+          before.dev !== after.dev ||
+          before.ino !== after.ino ||
+          before.size !== after.size ||
+          before.mtimeMs !== after.mtimeMs ||
+          before.ctimeMs !== after.ctimeMs ||
+          after.dev !== current.dev ||
+          after.ino !== current.ino ||
+          after.size !== current.size ||
+          after.mtimeMs !== current.mtimeMs ||
+          after.ctimeMs !== current.ctimeMs ||
+          canonical !== (await check(path, "url")) ||
+          first.bytesRead !== bytes.length ||
+          reread.bytesRead !== bytes.length ||
+          !bytes.equals(verification)
+        )
+          throw new Error(`Forge TanStack Start: stylesheet input changed: ${path}`);
+        total += bytes.length;
+        if (total > 64 * 1024 * 1024 || pinned.size >= 4096)
+          throw new Error(`Forge TanStack Start: stylesheet snapshot exceeds limits: ${file}`);
+        pinned.set(path, bytes);
+        return bytes;
+      } finally {
+        await handle.close();
       }
-      let url: string | undefined;
-      for (const name of await readdir(outdir)) {
-        const added = add(name, await Bun.file(join(outdir, name)).bytes());
-        if (name.endsWith(".css")) url = added;
-      }
-      if (!url) throw new Error(`Forge TanStack Start: could not build stylesheet ${file}`);
-      return url;
-    } finally {
-      await rm(outdir, { recursive: true, force: true });
-    }
+    };
+    await pin(file);
+    const program = `
+      const pending = new Map(); let next = 0;
+      process.on("message", message => { const task = pending.get(message.id); pending.delete(message.id); message.error ? task.reject(new Error("invalid stylesheet input")) : task.resolve(message); });
+      const request = data => new Promise((resolve, reject) => { const id = next++; pending.set(id, {resolve, reject}); process.send({id, ...data}); });
+      const sources = new Map();
+      const result = await Bun.build({entrypoints:[${JSON.stringify(file)}], write:false, target:"browser", naming:{entry:"asset-[hash].[ext]",asset:"asset-[hash].[ext]"}, plugins:[{name:"validated-css",setup(builder){
+        builder.onResolve({filter:/.*/}, async args => {
+          if (/^(?:https?:|\\/\\/|#|data:)/i.test(args.path)) return {path:args.path,external:true};
+          const value = await request({path:args.path,importer:args.importer,kind:args.kind});
+          sources.set(value.path, value.bytes);
+          return {path:value.path,namespace:"validated",suffix:value.suffix};
+        });
+        builder.onLoad({filter:/.*/,namespace:"validated"}, args => ({contents:Buffer.from(sources.get(args.path),"base64"),loader:args.path.toLowerCase().endsWith(".css") ? "css" : "copy"}));
+      }}]});
+      if (!result.success) process.exit(1);
+      const outputs = await Promise.all(result.outputs.map(async output => ({name:output.path.split(/[\\\\/]/).pop(),bytes:Buffer.from(await output.arrayBuffer()).toString("base64")})));
+      process.stdout.write(JSON.stringify(outputs), () => process.exit(0));
+    `;
+    let failure: unknown;
+    const build = Bun.spawn([process.execPath, "-e", program], {
+      stdout: "pipe",
+      stderr: "pipe",
+      ipc(message, child) {
+        void (async () => {
+          try {
+            const { id, path: requested, importer, kind } = message;
+            const split = kind === "entry-point-build" ? -1 : requested.search(/[?#]/);
+            const name = split < 0 ? requested : requested.slice(0, split);
+            const suffix = split < 0 ? "" : requested.slice(split);
+            if (kind !== "entry-point-build" && isAbsolute(name))
+              throw new Error(`Forge TanStack Start: could not build stylesheet ${file}`);
+            const bare =
+              kind !== "entry-point-build" && kind !== "url-token" && !name.startsWith(".");
+            if (bare && name.split(/[\\/]/).some((part: string) => part.startsWith(".")))
+              throw new Error(`Forge TanStack Start: hidden files cannot be imported: ${name}`);
+            if (
+              bare &&
+              (name === "server-only" || name.startsWith("server-only/") || isServerModule(name))
+            )
+              throw new Error(
+                `Forge TanStack Start: server-only file in the browser graph: ${name}`,
+              );
+            const local = resolve(dirname(importer), name);
+            let localFile: string | undefined;
+            if (kind !== "entry-point-build" && kind !== "url-token") {
+              for (const candidate of [local, `${local}.css`, join(local, "index.css")]) {
+                if (
+                  await stat(candidate).then(
+                    (value) => value.isFile(),
+                    () => false,
+                  )
+                ) {
+                  localFile = candidate;
+                  break;
+                }
+              }
+            }
+            const packageImport = bare && !localFile;
+            const path =
+              kind === "entry-point-build"
+                ? file
+                : packageImport
+                  ? Bun.resolveSync(name, dirname(importer))
+                  : (localFile ?? local);
+            let packageRoot: string | undefined;
+            if (packageImport) {
+              const parts = name.split("/");
+              const packageName = parts[0].startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+              for (let directory = dirname(importer); ;) {
+                const candidate = join(directory, "node_modules", packageName);
+                if (
+                  await stat(candidate).then(
+                    (value) => value.isDirectory(),
+                    () => false,
+                  )
+                ) {
+                  packageRoot = await realpath(candidate);
+                  break;
+                }
+                const parent = dirname(directory);
+                if (parent === directory) break;
+                directory = parent;
+              }
+              if (!packageRoot || !inside(packageRoot, await realpath(path)))
+                throw new Error(
+                  `Forge TanStack Start: stylesheet import is outside its package: ${name}`,
+                );
+            }
+            const packageMatch =
+              /^(.*[/\\]node_modules[/\\](?:@[^/\\]+[/\\])?[^/\\]+)(?:[/\\]|$)/.exec(importer);
+            if (
+              importer &&
+              !packageImport &&
+              !inside(await realpath(packageMatch?.[1] ?? root), await realpath(path))
+            )
+              throw new Error(
+                `Forge TanStack Start: stylesheet import is outside its boundary: ${importer}`,
+              );
+            if (!/\.css$/i.test(path) && !startAssetType(path))
+              throw new Error(`Forge TanStack Start: could not build stylesheet ${file}`);
+            const bytes = await pin(path);
+            if (packageRoot && !inside(packageRoot, await realpath(path)))
+              throw new Error(
+                `Forge TanStack Start: stylesheet import is outside its package: ${name}`,
+              );
+            child.send({ id, path, suffix, bytes: Buffer.from(bytes).toString("base64") });
+          } catch (error) {
+            failure ??= error;
+            child.send({ id: message.id, error: true });
+          }
+        })();
+      },
+    });
+    const [code, output] = await Promise.all([
+      build.exited,
+      new Response(build.stdout).text(),
+      new Response(build.stderr).text(),
+    ]);
+    if (failure) throw failure;
+    if (code !== 0) throw new Error(`Forge TanStack Start: could not build stylesheet ${file}`);
+    const outputs: { name: string; bytes: string }[] = JSON.parse(output);
+    const css = outputs.find((output) => output.name.endsWith(".css"));
+    if (!css) throw new Error(`Forge TanStack Start: could not build stylesheet ${file}`);
+    for (const output of outputs) add(output.name, Buffer.from(output.bytes, "base64"));
+    return `${prefix}${css.name}`;
   };
 
   function plugin(browser: boolean, watched?: Set<string>): BunPlugin {
     const checkedSources = new Map<string, string>();
     const checkedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
-    const check = async (file: string, query: string) => {
+    const check = async (file: string, query: string, requestedFile = file) => {
       const [canonicalRoot, canonical] = await Promise.all([realpath(root), realpath(file)]);
-      const dependency = /[/\\]node_modules[/\\]/.test(file);
+      const packageMatch = /^(.*[/\\]node_modules[/\\](?:@[^/\\]+[/\\])?[^/\\]+)(?:[/\\]|$)/.exec(
+        file,
+      );
+      const dependency = !!packageMatch;
+      const packageRoot = packageMatch && (await realpath(packageMatch[1]!));
+      if (packageRoot && !inside(packageRoot, canonical)) {
+        throw new Error(`Forge TanStack Start: asset import is outside its package: ${file}`);
+      }
       if (!dependency && !inside(canonicalRoot, canonical)) {
         throw new Error(`Forge TanStack Start: asset import is outside the app: ${file}`);
       }
       const local = relative(canonicalRoot, canonical).replaceAll("\\", "/");
-      const hidden = dependency
-        ? basename(canonical).startsWith(".")
-        : local.split("/").some((segment) => segment.startsWith("."));
-      if (hidden) {
+      const requested = relative(resolve(root), resolve(requestedFile)).replaceAll("\\", "/");
+      const packageLocal = packageRoot && relative(packageRoot, canonical).replaceAll("\\", "/");
+      const packageRequested =
+        packageMatch && relative(packageMatch[1]!, requestedFile).replaceAll("\\", "/");
+      const hidden = (path: string) => path.split("/").some((segment) => segment.startsWith("."));
+      if (
+        dependency
+          ? hidden(packageLocal!) || hidden(packageRequested!)
+          : hidden(local) || hidden(requested)
+      ) {
         throw new Error(`Forge TanStack Start: hidden files cannot be imported: ${local}`);
       }
       // Anything but `?raw` publishes the file, even when only server code imports it.
-      if ((browser || query !== "raw") && !dependency && isServerModule(local)) {
+      const serverOnly = (path: string) =>
+        isServerModule(path.replace(/[^/]*server\.browser\.[cm]?[jt]sx?$/i, "browser.js"));
+      if (
+        (browser || query !== "raw") &&
+        (dependency
+          ? basename(packageMatch![1]!) === "server-only" ||
+            serverOnly(packageLocal!) ||
+            serverOnly(packageRequested!)
+          : isServerModule(local) || isServerModule(requested))
+      ) {
         throw new Error(`Forge TanStack Start: server-only file in the browser graph: ${local}`);
       }
       // A published or inlined script must not disclose server-only code.
@@ -162,6 +325,7 @@ export function createStartAssets({
         }
       }
       if (!dependency) watched?.add(canonical);
+      return canonical;
     };
     return {
       name: "forge-start-assets",
@@ -178,8 +342,14 @@ export function createStartAssets({
           if (resolved.errors.length || !isAbsolute(resolved.path)) {
             throw new Error(`Forge TanStack Start: could not resolve asset ${args.path}`);
           }
-          await check(resolved.path, query);
-          return { path: resolved.path, namespace: `forge-start-${query || "url"}` };
+          const requested = specifier!.startsWith(".")
+            ? resolve(args.resolveDir || dirname(args.importer), specifier!)
+            : resolved.path;
+          await check(resolved.path, query, requested);
+          return {
+            path: resolved.path,
+            namespace: `forge-start-${query || "url"}`,
+          };
         });
         builder.onLoad({ filter: /.*/, namespace: "forge-start-raw" }, async ({ path }) => ({
           contents: `export default ${JSON.stringify(
@@ -189,9 +359,12 @@ export function createStartAssets({
         }));
         builder.onLoad({ filter: /.*/, namespace: "forge-start-url" }, async ({ path }) => {
           const url = /\.css$/i.test(path)
-            ? await stylesheet(path)
+            ? await stylesheet(path, check)
             : emit(path, checkedBytes.get(path) ?? (await Bun.file(path).bytes()));
-          return { contents: `export default ${JSON.stringify(url)};`, loader: "js" };
+          return {
+            contents: `export default ${JSON.stringify(url)};`,
+            loader: "js",
+          };
         });
       },
     };
