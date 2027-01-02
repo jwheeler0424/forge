@@ -1,0 +1,16 @@
+{
+  "name": "forge-conformance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test --no-env-file --config=./bunfig.toml ./preflight/preflight.test.ts ./s1-protocol/protocol.test.ts ./s4-runner/runner.test.ts ./native-preflight/native-preflight.test.ts",
+    "test:portable": "bun test --no-env-file --config=./bunfig.toml ./preflight/preflight.test.ts ./s1-protocol/protocol.test.ts ./s4-runner/runner.test.ts",
+    "test:native": "bun test --no-env-file --config=./bunfig.toml ./native-preflight/native-preflight.test.ts",
+    "check": "bun check --no-script -p ./tsconfig.json"
+  },
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "packageManager": "bun@1.5.0"
+}

@@ -44,7 +44,7 @@ No published Forge package has a third-party `dependencies` entry. First-party p
 The owner approved `oxc` (parser, AST, semantic analysis, transformer, codegen, minifier, sourcemap, isolated declarations), `oxc_resolver`, `napi`, `napi-derive`, `serde`, `serde_json`, `rayon`, `blake3`, and `rustc-hash`. Approval is not an instruction to install them now. Other direct dependencies require approval; transitive dependencies must be reviewed. `lightningcss` is the planned, qualification-gated backend, not an installed or separately approved direct dependency; `grass` remains an unapproved optional candidate.
 
 ### D-010 Dev-only dependencies are isolated — Accepted
-Conformance fixtures (upstream Vite, Turborepo, routers) live in `conformance/` with their own lockfile. Nothing under `packages/` or `crates/` may import from it; CI enforces this.
+Conformance fixtures (upstream Vite, Turborepo, routers) live in a private `conformance/` package with their own lockfile whenever dependencies are resolved. Dependency-free standard-library precursors may run without a lockfile: Bun removes empty lockfiles, and no dependency may be added merely to retain one. Before adding evaluation dependencies, generate and verify the isolated lockfile and frozen installation. Nothing under `packages/` or `crates/` may import from it; CI enforces this.
 
 ## Build and dev
 

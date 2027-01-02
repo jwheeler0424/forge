@@ -1,0 +1,8 @@
+preload = []
+
+[test]
+root = "."
+preload = []
+
+[install]
+auto = "disable"
