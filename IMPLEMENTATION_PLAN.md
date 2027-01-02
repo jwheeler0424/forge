@@ -280,6 +280,8 @@ Keep one row per completed task/gate or meaningful failed qualification. Link pe
 
 For a new execution row record: task ID; `active`/`blocked`/`done`; revision/worktree identity; exact command and discovered/pass/fail/skip counts; fixture and artifact paths; relevant runtime/framework/browser/native/service versions; OS/architecture; date; explicit exclusions. Link the change/decision that resolves a blocker. Never replace failed history with an unexplained green result.
 
+Engineering review update, 2027-01-01: three independent read-only audits covered lifecycle integration, performance engineering and execution readiness, followed by focused verification. Corrections are recorded in [REVIEW.md](docs/blueprint/REVIEW.md#engineering-review-2027-01-01). The ledger now contains 120 tasks/children/gates, with only BASE-01/02 checked. Documentation checks cover unique/resolved task IDs, all local file links, whitespace, 20 syntax-parsed contract blocks and engine/research coverage; they do not establish cross-file types, runtime behavior or measured performance. Exact ABI/registry/admission/Flight/provider decisions remain explicit early qualification tasks.
+
 ## Definition of Done and Change Control
 
 A task is done only when reviewed acceptance is implemented, focused tests are nonempty and pass, applicable type/build/lint and integration gates pass, error/cancellation/recovery/security cases are verified, public documentation and traceability are updated, and evidence is recorded. Gate completion additionally requires the declared platform/version matrix and end-to-end workflow; unavailable runners remain blocked. Benchmark results are separate from functional pass/fail.
