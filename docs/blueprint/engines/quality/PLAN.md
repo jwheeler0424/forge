@@ -1,6 +1,6 @@
 # Quality Engine: Plan
 
-Program phase 11. Forge's own repository uses `bun test/lint/fmt/check` from phase 1.
+Comprehensive release qualification is phase 11, not the first application integration. Phase 1 establishes the repository contract/CI harness; P05-07 adds application preload and browser readiness/teardown; P07-05 wires route/type generation before checking and conservative affected-test preparation. Command availability is qualified by toolchain preflight. Progress is owned by [IMPLEMENTATION_PLAN.md](../../../../IMPLEMENTATION_PLAN.md).
 
 | ID    | Work                                  | Acceptance                                                                                  |
 | ----- | ------------------------------------- | ------------------------------------------------------------------------------------------- |

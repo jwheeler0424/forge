@@ -18,7 +18,7 @@ The primary implementation is a Forge-owned Rust linker using Oxc parsing, seman
 Write and verify immutable generation directories, then compare and atomically replace a small active-generation pointer as specified in [SPEC](./SPEC.md). Retain the previous generation on failure. Where the required pointer operation cannot be provided, fail closed; do not assume directory replacement is atomic. Old output is removed only from directories carrying a Forge marker; Forge refuses to clean the project root, a parent, or a source directory.
 
 ## Libraries
-Entries from `package.json` `exports`; externals default to dependencies and peers; ESM output; `.d.ts` from isolated declarations, with `bun build --dts` as the fallback for code that does not satisfy them.
+Entries from `package.json` `exports`; externals default to dependencies and peers; ESM output; `.d.ts` from qualified isolated declarations. Code outside that subset requires an explicitly qualified declaration provider or a diagnostic; do not assume an available `bun build --dts` command or allow a declaration path to replace Forge's JavaScript linker. Actual toolchain commands and declaration consumer tests are early readiness gates.
 
 ## Topology
 An application publication validates all required environment products as one generation. The [topology composition revision](../topology/SPEC.md) pins independently qualified unit releases, which may have different build generations; it is not an application build generation or a globally simultaneous release. Monolith and service layouts, in-process calls, queues and RPC do not imply arbitrary transport equivalence. Qualify specific topology, protocol and version tuples with end-to-end fixtures before claiming compatibility.

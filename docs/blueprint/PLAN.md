@@ -48,7 +48,9 @@ Each spike is throwaway code with a written result. The fallback is decided in a
 
 Phase 4 may run in parallel with Phases 5 and 6.
 
-Topology has its own [ordered work and acceptance matrix](./engines/topology/PLAN.md): planning starts after the build contracts exist; qualified HTTP/monolith and path-mounted fixtures require runtime and deployment work; in-page remotes, frames, RPC, queues and mixed compositions require their own later adapter and end-to-end gates. A release must not claim any topology combination until that row's fixture passes. Full mixed-composition support remains an end goal, not a consequence of Phase 6 bundling.
+The tracks join at P06-06, which explicitly requires Phase 4 hashing/input/selection slices; G08's workspace preview additionally requires G04. P02-07/08 provide the minimal hook bridge and integrated native contract proof before broad Phase 3 implementation. Application verification starts alongside development/routing, and performance evidence is required at the first runnable milestone. See the ledger and [cross-engine engineering checkpoints](./ARCHITECTURE.md#13-cross-engine-engineering-contract).
+
+Topology has its own [ordered work and acceptance matrix](./engines/topology/PLAN.md): scope/provider-contract review starts early; producer integration requires build/routing, and qualified HTTP/monolith and path-mounted fixtures require actual runtime and deployment providers. In-page remotes, frames, RPC, queues and mixed compositions require their own later adapter and end-to-end gates. A release must not claim any topology combination until that row's fixture passes. Full mixed-composition support remains an end goal, not a consequence of Phase 6 bundling.
 
 Vite plugin compatibility begins only after the initial React Router and TanStack Router framework goals, including their applicable full-stack qualification, are met. Earlier phases implement only Forge-native extension contracts.
 
@@ -63,14 +65,14 @@ The engine `SPEC.md` files and shared `CONTRACTS.md` are draft design inputs, no
 
 ## Program risks
 
-| Risk                                  | Impact                          | Mitigation                                                                           |
-| ------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------ |
-| Scope exceeds capacity                | Nothing reaches 1.0             | Strict phase order; Phases 1–8 are a shippable SPA/API/monorepo product on their own |
-| Bun behavior changes between releases | Runtime integration regressions | Test the minimum and latest Bun; isolate behind contracts                            |
-| Framework internals move              | Adapter breakage                | Pin tested ranges; differential tests; fail with a version diagnostic                |
-| Oxc is pre-1.0                        | API churn                       | Exact pin; only `forge-compile` and `forge-resolve` touch it                         |
-| "Own code only" inflates effort       | Slow parity                     | Peers for framework compilers; native replacements only when proven                  |
-| Windows path and watcher differences  | Late failures                   | Windows in every gate from Phase 1                                                   |
+| Risk                                  | Impact                          | Mitigation                                                                                                                             |
+| ------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Scope exceeds capacity                | Nothing reaches 1.0             | G08 joins task/application tracks for an explicit SPA/API/workspace preview; create/verify and release qualification still require G11 |
+| Bun behavior changes between releases | Runtime integration regressions | Test the minimum and latest Bun; isolate behind contracts                                                                              |
+| Framework internals move              | Adapter breakage                | Pin tested ranges; differential tests; fail with a version diagnostic                                                                  |
+| Oxc is pre-1.0                        | API churn                       | Exact pin; isolate integration in Rust compiler, resolver and owned-linker boundaries                                                  |
+| "Own code only" inflates effort       | Slow parity                     | Peers for framework compilers; native replacements only when proven                                                                    |
+| Windows path and watcher differences  | Late failures                   | Windows in every gate from Phase 1                                                                                                     |
 
 ## Release criteria for 1.0
 

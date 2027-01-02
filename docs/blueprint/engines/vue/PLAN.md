@@ -1,6 +1,6 @@
 # Vue Engine: Plan
 
-Program phase 12. A thin compile-only proof is done in phase 3 to keep contracts framework-neutral.
+Program phase 12. A thin compile-only proof is planned as an optional phase-3 public-contract consumer to check framework neutrality; it is not verified or completed by this document. Only the canonical implementation ledger records completion.
 
 | ID    | Work                         | Acceptance                                              |
 | ----- | ---------------------------- | ------------------------------------------------------- |

@@ -8,25 +8,25 @@
 
 ## Engines
 
-| Engine                                     | Owns                                                              | Rust / TS | First phase                        |
-| ------------------------------------------ | ----------------------------------------------------------------- | --------- | ---------------------------------- |
-| [system](./engines/system/OVERVIEW.md)     | CLI, config, diagnostics, paths, store, processes, kernel loading | both      | 1                                  |
-| [plugin](./engines/plugin/OVERVIEW.md)     | Hooks, ordering, filters, virtual modules                         | TS        | 3                                  |
-| [adapter](./engines/adapter/OVERVIEW.md)   | Capability contracts, detection, peers, conformance kits          | TS        | 3                                  |
-| [compiler](./engines/compiler/OVERVIEW.md) | Parse, analyze, transform, source maps                            | Rust      | 2                                  |
-| [graph](./engines/graph/OVERVIEW.md)       | Resolution, module graph, boundaries, invalidation                | Rust      | 2                                  |
-| [css](./engines/css/OVERVIEW.md)           | CSS syntax, graph, modules, frameworks, validation, output        | both      | 5                                  |
-| [assets](./engines/assets/OVERVIEW.md)     | Files, HTML entries, workers, Wasm, public dir                    | both      | 5                                  |
-| [routing](./engines/routing/OVERVIEW.md)   | Route IR, dialects, validation, codegen                           | both      | 7                                  |
-| [render](./engines/render/OVERVIEW.md)     | SSR, streaming, prerender, RSC and server-function contracts      | TS        | 9                                  |
-| [react](./engines/react/OVERVIEW.md)       | JSX, Refresh, Compiler, SSR and RSC integration                   | both      | 7                                  |
-| [vue](./engines/vue/OVERVIEW.md)           | SFC pipeline, HMR, SSR                                            | TS        | 12                                 |
-| [solid](./engines/solid/OVERVIEW.md)       | Solid JSX, refresh, SSR                                           | TS        | 12                                 |
-| [dev](./engines/dev/OVERVIEW.md)           | Server, HMR, module runner, watch                                 | TS        | 5                                  |
-| [build](./engines/build/OVERVIEW.md)       | Link, manifests, publish, preview, deploy                         | both      | linker slice 5; full build 6       |
-| [topology](./engines/topology/OVERVIEW.md) | Deployment units, composition, activation and rollback contracts  | both      | planning after 6; gates span 8-11+ |
-| [tasks](./engines/tasks/OVERVIEW.md)       | Workspace graph, hashing, scheduling, cache                       | both      | 4                                  |
-| [quality](./engines/quality/OVERVIEW.md)   | Test, lint, format, typecheck orchestration                       | TS        | 11                                 |
+| Engine                                     | Owns                                                              | Rust / TS | First phase                            |
+| ------------------------------------------ | ----------------------------------------------------------------- | --------- | -------------------------------------- |
+| [system](./engines/system/OVERVIEW.md)     | CLI, config, diagnostics, paths, store, processes, kernel loading | both      | 1                                      |
+| [plugin](./engines/plugin/OVERVIEW.md)     | Hooks, ordering, filters, virtual modules                         | TS        | minimal bridge 2; full host 3          |
+| [adapter](./engines/adapter/OVERVIEW.md)   | Capability contracts, detection, peers, conformance kits          | TS        | 3                                      |
+| [compiler](./engines/compiler/OVERVIEW.md) | Parse, analyze, transform, source maps                            | Rust      | 2                                      |
+| [graph](./engines/graph/OVERVIEW.md)       | Resolution, module graph, boundaries, invalidation                | Rust      | 2                                      |
+| [css](./engines/css/OVERVIEW.md)           | CSS syntax, graph, modules, frameworks, validation, output        | both      | 5                                      |
+| [assets](./engines/assets/OVERVIEW.md)     | Files, HTML entries, workers, Wasm, public dir                    | both      | 5                                      |
+| [routing](./engines/routing/OVERVIEW.md)   | Route IR, dialects, validation, codegen                           | both      | 7                                      |
+| [render](./engines/render/OVERVIEW.md)     | SSR, streaming, prerender, RSC and server-function contracts      | TS        | 9                                      |
+| [react](./engines/react/OVERVIEW.md)       | JSX, Refresh, Compiler, SSR and RSC integration                   | both      | 7                                      |
+| [vue](./engines/vue/OVERVIEW.md)           | SFC pipeline, HMR, SSR                                            | TS        | 12                                     |
+| [solid](./engines/solid/OVERVIEW.md)       | Solid JSX, refresh, SSR                                           | TS        | 12                                     |
+| [dev](./engines/dev/OVERVIEW.md)           | Server, HMR, module runner, watch                                 | TS        | 5                                      |
+| [build](./engines/build/OVERVIEW.md)       | Link, manifests, publish, preview, deploy                         | both      | linker slice 5; full build 6           |
+| [topology](./engines/topology/OVERVIEW.md) | Deployment units, composition, activation and rollback contracts  | both      | review 0; integration 6-9; later gates |
+| [tasks](./engines/tasks/OVERVIEW.md)       | Workspace graph, hashing, scheduling, cache                       | both      | 4                                      |
+| [quality](./engines/quality/OVERVIEW.md)   | Test, lint, format, typecheck orchestration                       | TS        | harness 1; app slices 5/7; full 11     |
 
 ## How they combine
 

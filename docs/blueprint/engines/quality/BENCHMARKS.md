@@ -36,6 +36,22 @@ For an initial protocol use at least 5 warmups and 30 independent measured sampl
 
 Archive traces, raw samples, summary, fixture manifest, exact reset/prime commands, output correctness evidence, process-tree accounting and machine-readable scenario status. Network emulation is not a substitute for testing a real distributed environment; unavailable features remain `not measured`, never zero or pass.
 
+## Milestone evidence obligations
+
+Measure a capability when its first complete slice runs, not only at release. These are evidence requirements, not newly approved numeric thresholds. Use correctness-qualified fixtures and the sampling/noise policy above; distinguish exploratory evidence from an established regression baseline. Quality owns the harness, and each stage owner explains work and resource changes.
+
+| Milestone        | Required early evidence                                                                                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| G01              | CLI and selected native-boundary round trip; queue/serialization/copy/service time, crossing bytes, host/process-tree live bytes and teardown                            |
+| G02              | Reads/resolutions/parses/transforms and immutable-capture reuse for disconnected, fanout and SCC fixtures; source/map ownership and post-drain retention                 |
+| G04              | Input preparation/key/lookup/restore/execute/store costs; finite/resident capacity saturation, remote transfer bytes and slow log/event consumer backpressure            |
+| G05              | Ready versus usable and end-to-end leaf/fanout/CSS/lazy HMR; optimizer/discovery work, slow acknowledgments, bounded backlog and host/runner/browser resource accounting |
+| G06              | Closed capture/link/CSS/reference/validation/publication costs, temporary and pinned bytes, cold/warm action versus transform caches, preparation cost before a hit      |
+| G09 and topology | First/final streamed byte, hydration/usable, concurrent queueing, timeout/failure rates, old-release pins, backpressure and post-abort drain                             |
+| G11              | Repeat comparable release workflows on the declared platform matrix; assess approved budgets with noise and all failed samples preserved                                 |
+
+For controlled-build hits, preparation separately records enumeration, missing-candidate revalidation, source reads, hashing, resolution and transformation. Do not call a hit fast merely because lookup is quick. Count original-buffer copies, native crossings and live retained/staging bytes; do not assume zero-copy from an immutable interface. Record browser module-map retention separately from reclaimable host snapshots.
+
 ## Platform and capability matrix
 
 This matrix is a test plan, not a support or measurement claim. Every cell is currently unmeasured; execute applicable cells only after the capability exists. OS scheduling, RSS/process accounting, filesystem and watcher behavior differ; report each platform independently.
