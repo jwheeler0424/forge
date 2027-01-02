@@ -37,6 +37,21 @@ Forge is not rebuilding Vite or Turborepo replicas. Review choices against Forge
 - Validate handle-bound filesystem operations, output-lock recovery and generation-pointer publication on every supported OS. Review exact retention periods, readiness probe deadlines and unknown-coverage release policy before stabilizing their interfaces.
 - Use the [research agenda](./research/RESEARCH-AGENDA.md) to prioritize unanswered source and implementation questions, and the [capability map](./CAPABILITY-MAP.md) to connect every required parity row and topology fixture to its owner and evidence status.
 
+## Engineering Review, 2027-01-01
+
+Independent lifecycle, performance and sequencing reviews found concrete integration gaps. The following design corrections are now documented; executable qualification is still pending. Progress remains solely in the root ledger.
+
+| Risk addressed                                                          | Engineering requirement                                                                                                                    | Earliest proof / remaining decision                                                                       |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Source IDs and native reference provenance lacked a carrier             | System source registry; compiler serializable occurrence relocation with retained/duplicated/removed accounting                            | P01-03a and P02-08; finalize registry/handle encodings through actual transport vectors                   |
+| Shared generation labels could conceal different captures               | Build source catalogue and bounded discovery rounds; one published snapshot set per generation; lazy clients name their source publication | P02-08 and G05; qualify consistency, SCC URLs and old-client transition behavior                          |
+| Per-engine scheduling and retention could multiply resource use         | System item/byte admission, resident reservations, bounded backlogs, pin/GC coordination and copy/lifetime accounting                      | P01-05 and G05; qualify fairness, limits and platform cleanup without new unapproved config               |
+| Phase-local exits depended on later production/SSR/topology work        | Separate phase-local and final engine gates; explicit task/build join; early minimal plugin bridge and application quality slices          | G02/G03/G05/G06/G08; no later acceptance obligation is dropped                                            |
+| Performance problems could surface only at release                      | Stage work counts and correctness-qualified milestone measurements from G01 onward                                                         | Benchmark baseline/noise review; no peak-performance or numeric-threshold claim before evidence           |
+| Flight and topology provider decisions could invalidate built contracts | Early binding/reference feasibility and mandatory scope/provider review before dependent manifests/activation                              | P00-07 and TP-01; exact peer tuples, storage/CAS/ingress primitive and initial release scope remain gated |
+
+Read the [cross-engine engineering contract](./ARCHITECTURE.md#13-cross-engine-engineering-contract) and [milestone evidence obligations](./engines/quality/BENCHMARKS.md#milestone-evidence-obligations) with the ledger's pre-split foundational children. Freeze only boundaries proven by the early vertical fixture. Further prose cannot establish ABI safety, browser identity, filesystem atomicity or performance; those are explicit experiments with recorded failures and unsupported cases.
+
 ## Review Outcome
 
 The reviewer may approve the architecture for Phase 0 experiments, request specific revisions, or defer individual capabilities. Implementation begins only after the relevant specification and its acceptance gates have been reviewed; successful research or a syntax check is not a substitute for an executable conformance result.
