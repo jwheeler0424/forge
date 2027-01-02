@@ -10,7 +10,7 @@ First-class React 19 support as a UI adapter (`ui-react`): compile, refresh, ser
 - Preserve component state on edit when React says it is safe; otherwise reload and say why.
 
 ## Scope
-Automatic and classic JSX, Fast Refresh, optional React Compiler, SSR streaming via `react-dom/server`, prerender via `react-dom/static`, RSC with `react-server-dom-parcel`, directive handling, `preact/compat` as a later separate adapter.
+Automatic and classic JSX, Fast Refresh, optional React Compiler, SSR streaming via `react-dom/server`, prerender via `react-dom/static`, RSC with a framework-qualified Flight binding, directive handling, `preact/compat` as a later separate adapter.
 
 ## Non-goals
 React Native. Maintaining a React or Fizz fork.

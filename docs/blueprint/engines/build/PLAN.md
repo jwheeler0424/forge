@@ -1,18 +1,19 @@
 # Build Engine: Plan
 
-Spike S2 in phase 0; core in phase 6; topology and server outputs in phases 8–9.
+Spike S2 in phase 0; the minimum Forge linker slice for dependency pre-bundling lands before the Phase 5 dev gate. Full production linking and manifests land in phase 6; topology and server outputs span phases 8–9 and later qualification.
 
-| ID    | Work                                   | Acceptance                                                   |
-| ----- | -------------------------------------- | ------------------------------------------------------------ |
-| BLD-1 | Linker contract and Bun implementation | S2 criteria as permanent tests                               |
-| BLD-2 | Splitting, preload, CSS association    | Browser loads only needed chunks; no duplicate singletons    |
-| BLD-3 | Manifest and atomic publish            | Killed build leaves previous output intact                   |
-| BLD-4 | Reproducibility                        | Two clean builds in different directories are byte identical |
-| BLD-5 | Preview and start                      | Correct caching headers, `base`, SPA fallback, `Host` check  |
-| BLD-6 | Library mode                           | Packed library type-checks and runs in a consumer            |
-| BLD-7 | Topology                               | Same tests pass against monolith and services                |
-| BLD-8 | Deploy adapters                        | Container builds and boots; executable runs on each platform |
-| BLD-9 | Analyze and budgets                    | Golden report                                                |
+| ID     | Work                                                      | Acceptance                                                                                                                                                                                     |
+| ------ | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| BLD-1  | Forge Rust/Oxc linker and contract                        | S2 differential corpus covers dynamic ESM/CJS cycles, TLA parallelism, side effects and explicit unsupported diagnostics on qualified runtimes                                                 |
+| BLD-2  | Splitting, preload, CSS association                       | Browser loads only needed chunks; no duplicate singletons                                                                                                                                      |
+| BLD-3  | Multi-environment application manifest and atomic publish | Required products and exact versioned source/export-to-chunk references validate; missing, stale or swapped references fail; killed build leaves previous output intact                        |
+| BLD-4  | Reproducibility                                           | Two clean builds in different directories are byte identical                                                                                                                                   |
+| BLD-5  | Preview and start                                         | Correct caching headers, `base`, SPA fallback, `Host` check                                                                                                                                    |
+| BLD-6  | Library mode                                              | Packed library type-checks and runs in a consumer                                                                                                                                              |
+| BLD-7  | Topology-consumable build products                        | Publish validated immutable products and portable route artifact references for topology; composition and end-to-end topology qualification belong to the [topology plan](../topology/PLAN.md) |
+| BLD-8  | Deploy adapters                                           | Container builds and boots; executable runs on each platform                                                                                                                                   |
+| BLD-9  | Analyze and budgets                                       | Golden report                                                                                                                                                                                  |
+| BLD-10 | Plugin emission integration                               | Sealed same-generation captures and tracked occurrences yield validated manifests; repeated references, maps, invalid IDs/names, collisions and cancellation produce specified outcomes        |
 
-**Risk:** Bun linker limits discovered late. Mitigation: S2 uses a hard fixture; BLD-1 tests run against latest Bun in CI.
-**Exit gate:** Phase 6 gate.
+**Risk:** A new linker may miscompile complex modules. Mitigation: S2 tests ESM cycles, live bindings, CommonJS, dynamic-import timing, independent top-level-await parallelism, side effects, and chunk execution against pinned reference runtimes; unsupported shapes fail explicitly. Test that an unvisited dev route's dynamic dependency is included in the production graph, and that unqualified custom runtime providers fail capability negotiation. Development behavior is governed by the [dev spec](../dev/SPEC.md).
+**Exit gate:** Phase 6 build gate; later topology composition and qualification are not implied by this gate.

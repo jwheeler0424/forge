@@ -1,60 +1,23 @@
 # Adapter Engine: Architecture
 
-## Descriptor
+## Contract and contributions
 
-```ts
-interface Adapter<K extends Kind = Kind> {
-  kind: K;
-  name: string;
-  contract: 1;
-  capabilities: readonly string[];
-  peers: Record<string, string>;          // semver ranges the adapter is tested with
-  detect?(probe: ProjectProbe): Detection | null;  // manifest and file checks only
-  plugins?(ctx: AdapterContext): Plugin[];
-  implementation: Contracts[K];
-}
-```
+The authoritative draft descriptor, application plan, merge rules and provider interfaces are in [SPEC](./SPEC.md). Adapters contribute environments, entries, route sources, boundaries, runtime entries, native plugins, a renderer and deploy or cache providers as appropriate. Dev and build engines execute the merged plan; adapters do not own the dev server or scheduler.
 
-## Slots
+Adapter and environment IDs have unique owners. Multiple named routers may coexist, but each source names its router and environment and overlapping dispatch requires an explicit framework integration. An application plan explicitly chooses either direct framework rendering or delegation to one selected renderer with a versioned framework-owned handoff protocol. In the delegated path the actual dispatch result carries request and middleware contexts to the renderer as an opaque object, not serialized arbitrary functions. Duplicate or ambiguous ownership, conflicting boundaries, incompatible protocols and capabilities fail before execution; declaration order is never a conflict resolution policy. Plugin contributions retain adapter and declaration order within the plugin engine's hook ordering.
 
-| Kind            | Cardinality per app                   | Contract owner    |
-| --------------- | ------------------------------------- | ----------------- |
-| `ui`            | one per file extension set            | react, vue, solid |
-| `router`        | many (client and API routers coexist) | routing           |
-| `framework`     | at most one                           | render            |
-| `css-processor` | one                                   | css               |
-| `css-framework` | many                                  | css               |
-| `preprocessor`  | one per extension                     | css               |
-| `linker`        | one                                   | build             |
-| `deploy`        | many                                  | build             |
-| `cache-storage` | one                                   | tasks             |
-| `toolchain`     | many                                  | tasks             |
-| `compat`        | many                                  | plugin            |
+An application plan is scoped to one application build. A [topology revision](../topology/SPEC.md) may select independently built unit releases with different generations; dispatch and rendering retain leases for the revision and selected releases, or use the standalone application's generation lease when no composition is present. A session-local identity is qualified by its owner and release when referenced outside its issuing scope.
 
-## Contributions
-A framework adapter returns an **application plan** rather than performing a build:
-
-```ts
-interface AppPlan {
-  environments: Environment[];
-  entries: { env: EnvName; id: string }[];
-  routeSources: RouteSource[];
-  manifests: ManifestSpec[];
-  serverHandler?: ModuleRef;       // default-exports fetch(request)
-  boundaries: BoundaryRule[];
-}
-```
-
-Dev and build engines execute the plan. Adapters never start servers or call the linker.
+Deploy providers receive a validated published generation and perform target-specific external deployment; cache providers expose opaque byte get/put operations consumed and validated by tasks. Their provider-specific protocols, options and operational semantics require separate contracts and qualification; neither interface promises a particular vendor's compatibility or rollback of external effects.
 
 ## Detection and selection
-1. Read manifests; run each `detect` (no code execution of the project).
+1. Inspect admitted manifests and files without executing project code.
 2. If configuration lists adapters, use exactly those; report detected-but-unused as info.
 3. Otherwise select unambiguous detections and print them; ambiguity is an error with the config snippet to add.
 4. Resolve peers from the app's directory; missing or out-of-range peers produce `FORGE_ADP_PEER` with the install command.
 
 ## Conformance kits
-Each contract exports `conformance(adapter, fixtures)`, a `bun test` suite. First-party and third-party adapters run the same kit; passing it on a pinned peer version is what "supported" means.
+Public draft types become stable only after contract tests and at least two independent consumers exercise them. First-party and third-party implementations must pass the relevant conformance fixtures; support is qualified separately by capability, environment and pinned peer versions. Detection alone does not establish support. Vite plugin compatibility is explicitly deferred beyond the initial framework milestone.
 
 ## Versioning
-Adding an optional capability is minor. Changing required behavior bumps the contract major; the registry rejects mismatches by name.
+The adapter interface major and each named capability major are negotiated independently. Required missing or incompatible capabilities fail, explicitly optional ones may be omitted, and conflicting or ambiguous offers fail unless a provider contract defines named multi-instance selection. Minor-version selection is not yet specified.

@@ -10,7 +10,7 @@ Turn the graph and application plan into optimized, verifiable, deployable artif
 - Verify before publishing: boundaries, privacy, missing assets, size budgets.
 
 ## Scope
-Application builds across environments, library builds with declarations, code splitting, preload, minify, source maps, manifests, preview, executables, topology (monolith and services), deploy adapters, analysis.
+Application builds across environments, library builds with declarations, code splitting, preload, minify, source maps, manifests, preview, executables, deploy adapters and analysis. Build publishes products for topology to consume; topology owns cross-release composition and activation.
 
 ## Non-goals
 A hosting service. Byte compatibility with Vite output. Module federation in 1.0.

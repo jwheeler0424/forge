@@ -7,13 +7,14 @@ Status values: **Accepted** (build to it), **Gated** (accepted, with a Phase 0 s
 ## Program
 
 ### D-001 Clean-room core, legacy frozen — Accepted
-Build the new system in `crates/` and `packages/` in this repository. The current `src/`, `bin/`, and `crates/forge-start-compiler` are frozen: security fixes only. Their tests become a conformance corpus. Deleting legacy code needs approval and happens only after the Phase 11 exit gate.
+Build the new system from scratch; `old/` is frozen reference material. Do not repair, run as production, or modify the old implementation. Study its useful patterns and selectively port tests as independent conformance cases. Remove it only after the reference review is complete and its useful evidence has been retained; do not delete it as part of this documentation task.
 **Why:** The current design reconstructs framework behavior case by case in the host; the unsupported-case list grows with every feature ([research/CURRENT-STATE.md](./research/CURRENT-STATE.md)).
 **Rejected:** In-place refactor (no stable seam to refactor toward); a new repository (loses fixtures and history).
 
-### D-002 "Full parity" means capability parity — Accepted
-Parity is a published matrix of user-visible capabilities, each proven by an executable conformance test against a pinned upstream. It is not binary compatibility with every Vite plugin or byte-identical output.
-**Why:** Vite's plugin surface is the Rolldown/Rollup hook set plus Vite hooks and internals; unbounded compatibility cannot be verified or finished.
+### D-002 Independent product, reference-informed capabilities — Accepted
+Forge is not a replica of Vite, Turborepo, or their combined architectures. They are inspirations, comparative baselines and sources of useful behavioral tests. Forge designs its own integrated engines, contracts, configuration, CLI, graphs, cache formats and delivery model around application workflows. Selected capabilities remain requirements, but their acceptance is defined by Forge specifications, language standards and the semantics of integrated frameworks. Differential equivalence is required only where a named contract intentionally promises it; a safer or better native design may deliberately differ and must document the difference and migration impact.
+Historical "parity" matrices are reference-derived capability inventories, not promises of identical APIs, defaults, flags, output bytes, bugs or internals. Compatibility is a separately scoped and tested adapter claim, never inherited from native capability support. "Better" and "complete" describe the product objective, not demonstrated superiority or support for every possible feature; claims require reproducible evidence for a named workflow and version tuple.
+**Why:** A reference implementation should inform design without freezing Forge into its limitations. Unbounded compatibility is neither a product definition nor a verifiable release gate.
 
 ### D-003 Order of delivery — Accepted
 Core engines → React Router and TanStack Router (SPA) → Hono and Express (API) → SSR and full-stack (TanStack Start, React Router Framework Mode) → RSC → Vue and Solid → Svelte and others.
@@ -31,29 +32,27 @@ Rust is loaded in-process as a Node-API addon built with `napi-rs`. Calls are co
 ### D-006 Toolchain versions — Accepted
 Bun `>=1.5.0`. Rust edition 2024, MSRV 1.98, pinned in `rust-toolchain.toml` to an exact version. Oxc pinned exactly, starting at `0.165.1`, upgraded as one change with the full conformance suite. TypeScript 7.1 via `bun check`.
 
-### D-007 Windows builds use the MSVC target — Gated
-Windows artifacts target `x86_64-pc-windows-msvc`. The current development machine has only `windows-gnu` toolchains, so the MSVC toolchain must be installed before spike S1.
+### D-007 Windows builds use the MSVC target — Accepted
+Windows artifacts target `x86_64-pc-windows-msvc`. The stable MSVC toolchain is installed and active; check its version against the selected MSRV and verify native compilation in spike S1.
 
 ## Dependencies
 
 ### D-008 Zero third-party npm runtime dependencies — Accepted
 No published Forge package has a third-party `dependencies` entry. First-party platform packages (`forge-native-<platform>`) are `optionalDependencies`. Framework compilers and runtimes (React, TanStack, Vue, Tailwind, Sass) are the **application's** dependencies, declared by adapters as `peerDependencies`.
 
-### D-009 Rust crate allowlist — Needs approval
-`oxc` (parser, ast, semantic, transformer, codegen, minifier, sourcemap, isolated declarations), `oxc_resolver`, `napi`, `napi-derive`, `serde`, `serde_json`, `rayon`, `blake3`, `rustc-hash`. Anything else needs a written justification here. `grass` and `lightningcss` are explicitly not in the core (see D-016, D-017).
+### D-009 Rust crate allowlist — Accepted
+The owner approved `oxc` (parser, AST, semantic analysis, transformer, codegen, minifier, sourcemap, isolated declarations), `oxc_resolver`, `napi`, `napi-derive`, `serde`, `serde_json`, `rayon`, `blake3`, and `rustc-hash`. Approval is not an instruction to install them now. Other direct dependencies require approval; transitive dependencies must be reviewed. `lightningcss` is the planned, qualification-gated backend, not an installed or separately approved direct dependency; `grass` remains an unapproved optional candidate.
 
 ### D-010 Dev-only dependencies are isolated — Accepted
 Conformance fixtures (upstream Vite, Turborepo, routers) live in `conformance/` with their own lockfile. Nothing under `packages/` or `crates/` may import from it; CI enforces this.
 
 ## Build and dev
 
-### D-011 Bun.build is the production linker, behind a port — Gated
-Forge owns resolution, graph, and transforms. Bun.build performs linking, chunking, and minification through the `Linker` contract, fed by Forge plugins (`onResolve`, `onLoad`).
-**Exit criteria (spike S2):** metafile maps every output chunk to its inputs; CSS order is deterministic and derivable; virtual modules and per-environment conditions work; source maps compose.
-**Fallback:** A Forge linker on Oxc in `forge-link`, same contract. No Rollup, Rolldown, or esbuild.
+### D-011 Forge-owned Rust/Oxc linker — Accepted
+Forge implements its own linker and chunk planner in Rust using Oxc libraries; Bun is the primary server runtime and native-services host, not the default bundler. Forge owns module linking, ESM and CommonJS interoperability, chunking, code generation, source-map composition, and artifact metadata. A spike must expose semantic and performance gaps before interfaces are stabilized; no automatic fallback to Bun.build or a competing bundler is permitted.
 
 ### D-012 Forge owns the dev server — Accepted
-Built on `Bun.serve`. Application source is served as unbundled ESM from Forge's graph; dependencies are pre-bundled with Bun.build. Bun's HTML dev server is not used: its documentation states SSR is not built in and the API is still changing.
+Built on `Bun.serve`. Application source is served as unbundled ESM from Forge's graph; Forge's own linker performs any dependency pre-bundling. Bun's HTML dev server is not the application build pipeline.
 
 ### D-013 Environments are first class — Accepted
 Every module, transform, resolution, and cache key is scoped to a named `Environment` (`client`, `ssr`, `rsc`, `server`, or adapter-defined) with its own conditions, target, and defines.
@@ -66,9 +65,8 @@ The runner evaluates transformed modules with explicit import indirection, so in
 ### D-015 Own CSS parser, graph, and analysis — Accepted
 `forge-css` implements CSS Syntax Level 3 tokenizing and parsing with a lossless syntax tree, a typed layer for at-rules and selectors, the CSS module graph, validation, and consolidation.
 
-### D-016 Syntax lowering and minification use Bun's CSS pipeline — Gated
-Bun already does nesting, color and logical-property lowering, prefixing, CSS Modules, and minification. Forge calls it through the `CssProcessor` contract. No `lightningcss` crate.
-**Fallback (spike S3):** Implement lowering passes in `forge-css`.
+### D-016 Forge-owned CSS pipeline; Lightning CSS candidate — Gated
+Forge owns the lossless syntax tree, CSS graph, processing contracts, ordering, and delivery. Select Rust `lightningcss` as the planned semantic transformation backend, subject to Phase 0 qualification of correctness, extensibility, size, license obligations, and source maps. Its normalized AST does not replace Forge's lossless tree. The choice does not add a dependency or establish full CSS parity; unproven transformations must preserve authored syntax or produce a diagnostic.
 
 ### D-017 Preprocessors and PostCSS are application peers — Accepted
 Sass uses the app's `sass`; Less uses `less`; PostCSS plugins run through the app's `postcss`. A Forge Sass compiler is not planned.
@@ -79,7 +77,7 @@ Sass uses the app's `sass`; Less uses `less`; PostCSS plugins run through the ap
 ## Frameworks and routing
 
 ### D-019 UI framework compilers — Accepted
-React: Oxc transforms (TypeScript, JSX, Fast Refresh, React Compiler). Vue: app's `@vue/compiler-sfc`. Solid: app's `babel-preset-solid` until a native transform passes differential tests. Svelte: app's `svelte/compiler`.
+React: Oxc-based TypeScript, JSX and Fast Refresh transforms where supported. The optional React Compiler requires a separately available and authorized integration and a qualified version tuple; it is not assumed to ship with the approved Oxc crates. Vue: app's `@vue/compiler-sfc`. Solid: app's `babel-preset-solid` until a native transform passes differential tests. Svelte: app's `svelte/compiler`.
 
 ### D-020 One route IR, dialect-owned semantics — Accepted
 `forge-route` stores all routes in one graph. Matching order, parameter syntax, and execution model belong to a `RouterDialect`. The core never imposes one router's precedence on another.
@@ -88,7 +86,7 @@ React: Oxc transforms (TypeScript, JSX, Fast Refresh, React Compiler). Vue: app'
 Route trees and types for TanStack Router and React Router are generated by Forge and checked differentially against the pinned upstream generators. Upstream generators are conformance oracles, not runtime dependencies.
 
 ### D-022 RSC uses the official React Flight bindings — Accepted
-Forge does not implement the Flight protocol. It uses `react-server-dom-parcel`, version-locked to `react`, as an application peer.
+Forge does not independently implement the Flight protocol. Each RSC adapter must select and qualify the Flight binding and exact compatible version tuple required by its framework. The existing Parcel-based fixture is one reference, not proof that all React frameworks use the same binding.
 
 ## Extension model
 
@@ -96,10 +94,10 @@ Forge does not implement the Flight protocol. It uses `react-server-dom-parcel`,
 A **plugin** hooks into pipeline stages; many run, in order. An **adapter** implements a contract that fills a capability slot (a router dialect, a UI framework, a deploy target); selection is explicit.
 
 ### D-024 Forge-native plugin API; Vite compatibility is an adapter — Accepted
-Core knows only Forge hooks. `compat-vite` translates a documented hook subset and reports every unsupported hook as an error.
+Build and qualify Forge-native plugin and adapter contracts and the initial React Router and TanStack Router framework goals first. Vite plugin compatibility is explicitly deferred until after that milestone; no compatibility adapter or Vite hook emulation is required initially. A later adapter must publish its supported subset and reject unsupported hooks.
 
 ### D-025 Plugins are trusted code — Accepted
-No sandbox is claimed. Plugins run with the user's permissions; the host validates their outputs and enforces timeouts.
+No sandbox is claimed. Plugins run with the user's permissions and the host validates their outputs. Cancellation and timeouts are cooperative: a synchronous host plugin cannot be preempted by an in-process timer. Bounded forced termination requires a separately qualified process-isolation design.
 
 ## Configuration, tasks, cache, security
 
@@ -110,7 +108,7 @@ No sandbox is claimed. Plugins run with the user's permissions; the host validat
 Tasks see only declared variables plus a fixed OS allowlist. Client code sees only `PUBLIC_`-prefixed variables (configurable). Forge never writes `.env` files or changes an app's environment schema.
 
 ### D-028 Content-addressed cache, signed remote — Accepted
-Artifacts are tar+zstd through Bun's archive and compression APIs. Remote artifacts are HMAC-SHA256 signed; unsigned or invalid remote entries are misses. The remote protocol is compatible with the Turborepo Remote Caching v8 API so existing servers work.
+Artifacts use a versioned archive and established cryptographic libraries for authenticated remote cache operations. Unsigned or invalid remote entries are misses when verification is required. Turborepo v8 endpoint compatibility is a target, not a verified claim; validate request and response behavior, archive representation, signatures, and both directions with a real server. Forge's own task keys do not imply shared hits with Turborepo.
 
 ### D-029 Bun's toolchain for test, lint, format, typecheck — Accepted
 `bun test`, `bun lint`, `bun fmt`, `bun check`. Forge orchestrates and caches them and adds graph-aware boundary rules. Forge does not write a linter, formatter, or type checker.

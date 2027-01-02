@@ -13,7 +13,7 @@ interface ModuleNode {
   facts: ModuleFacts;
   state: "ok" | "error" | "stale";
 }
-interface Edge { from: ModuleKey; to: ModuleKey; kind: "static" | "dynamic" | "css" | "url" | "worker" | "reference"; names: string[]; specifier: string }
+interface Edge { from: ModuleKey; target: Resolution | { kind: "unknown" | "frontier"; reason: string }; kind: "static" | "dynamic" | "css" | "url" | "worker" | "reference"; names: string[]; specifier: string | null }
 ```
 
 `reference` edges cross environments (a client reference, server function, or worker) and are never followed for bundling within the source environment.
@@ -33,7 +33,9 @@ Built in: `*.server.*`, `server-only` marker imports, and `node:`/`bun:` builtin
 A change updates the file's content hash; if unchanged, stop. Otherwise mark nodes stale in every environment, re-resolve importers when a file is created, deleted, or a manifest changes, and return the affected set. Failed modules keep the last good result alongside the error.
 
 ## Concurrency
-A single writer applies batched updates; readers use an immutable snapshot tagged with the generation.
+A single writer applies batched updates; readers request an environment and explicit partial or closed coverage as defined in [SPEC](SPEC.md#interface). Partial snapshots follow eager edges and retain deferred lazy edges as an unresolved frontier; dev can request a frontier target or invalidated visited node as an entry in a new snapshot. Closed snapshots traverse all statically resolvable local edges and report unknown and external edges, without asserting complete runtime or task inputs.
+
+Each snapshot has a session-unique ID distinct even within one generation and captures its covered graph, source, transforms, maps, assets, facts and declared inputs consistently. A leased handle exposes only captured nodes, never live reads or implicit frontier traversal; mismatch, uncaptured access and closed handles fail explicitly. Publication or later discovery creates a new snapshot, while old leases retain their original data until closed.
 
 ## Queries
 `why(module)`, `importers`, `closure`, `cycles`, `inputs(entries)` (used by task hashing), export to JSON, DOT, Mermaid.

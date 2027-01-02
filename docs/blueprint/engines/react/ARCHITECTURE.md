@@ -1,7 +1,7 @@
 # React Engine: Architecture
 
 ## Adapter
-`kind: "ui"`, peers `react` and `react-dom` (^19), `react-refresh` (dev), `react-server-dom-parcel` (only for RSC, same version as `react`).
+`kind: "ui"`, with consuming-project peers for React, React DOM, and Refresh when enabled. RSC additionally requires the framework-specific Flight binding and a separately qualified version tuple; Parcel is one candidate, not a universal contract.
 
 ## Compile options per environment
 
@@ -25,4 +25,4 @@ Opt-in (`react({ compiler: true })`), runs first on original source, application
 Implements `UiRenderer`: `renderToReadableStream` for SSR with `bootstrapModules`, nonce, and abort; `prerender` for static output. HTML is never rewritten by marker scanning.
 
 ## RSC
-Registers client and server references through compiler passes; manifests come from the link step; the adapter configures the Parcel Flight client and server entry points. Server actions are validated by the application; the adapter enforces registry lookup, origin checks, and body limits.
+Registers client and server references through compiler passes; manifests come from the link step; the framework adapter configures its qualified Flight entry points. Server actions are validated by the application; the adapter enforces registry lookup, origin checks, and body limits.
