@@ -160,16 +160,16 @@ The test suite must cover:
 
 ## Documentation pointers
 
-- [Getting Started](../../docs/GETTING_STARTED.md)
-- [Configuration](../../docs/CONFIGURATION.md)
-- [CLI](../../docs/CLI.md)
-- [Plugin Authoring](../../docs/PLUGIN_AUTHORING.md)
-- [HMR](../../docs/HMR.md)
-- [Tasks and Caching](../../docs/TASKS.md)
-- [Topology](../../docs/TOPOLOGY.md)
-- [Framework Parity](../../docs/FRAMEWORK_PARITY.md)
-- [API Reference](../../docs/REFERENCE.md)
-- [Troubleshooting](../../docs/TROUBLESHOOTING.md)
+- [Getting Started](../../old/docs/GETTING_STARTED.md)
+- [Configuration](../../old/docs/CONFIGURATION.md)
+- [CLI](../../old/docs/CLI.md)
+- [Plugin Authoring](../../old/docs/PLUGIN_AUTHORING.md)
+- [HMR](../../old/docs/HMR.md)
+- [Tasks and Caching](../../old/docs/TASKS.md)
+- [Topology](../../old/docs/TOPOLOGY.md)
+- [Framework Parity](../../old/docs/FRAMEWORK_PARITY.md)
+- [API Reference](../../old/docs/REFERENCE.md)
+- [Troubleshooting](../../old/docs/TROUBLESHOOTING.md)
 
 ## Completion criteria
 

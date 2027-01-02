@@ -88,7 +88,7 @@ bunx forge --version
 
 ## Quick Start
 
-Configure a [native application entry](./docs/QUICKSTART.md) or [framework scripts](./docs/CONFIGURATION.md#framework-scripts) before starting development.
+Configure a [native application entry](./old/docs/QUICKSTART.md) or [framework scripts](./old/docs/CONFIGURATION.md#framework-scripts) before starting development.
 
 ```bash
 # Serve the configured application
@@ -205,7 +205,7 @@ Forge registers framework integrations for Vite, TanStack Router, TanStack Start
 
 The shared RSC primitive inspects directive placement, server actions, and server/client imports. Framework plugins consume one route-manifest abstraction and expose native virtual-entry hooks.
 
-See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for the support matrix and boundaries.
+See [FRAMEWORK_PARITY.md](./old/docs/FRAMEWORK_PARITY.md) for the support matrix and boundaries.
 
 Universal third-party plugin compatibility remains a future expansion area. The current compatibility layer covers documented Vite hook surfaces and the registered framework set.
 
@@ -223,7 +223,7 @@ On every file change, Forge invalidates the bidirectional module graph, verifies
 ## Monorepo DAG, Topology Switching & Deployment Artifacts
 
 - **Workspace DAG:** Reads root `package.json` `workspaces`, detects cycles, and executes tasks in topological order with parallel workers.
-- **Local Cache (v1):** SHA-256 content-addressed caching via `Bun.CryptoHasher` stored under `.forge/cache/`. A self-hosted remote cache protocol (S3/R2/B2/HTTP) is reserved for v2 in [ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+- **Local Cache (v1):** SHA-256 content-addressed caching via `Bun.CryptoHasher` stored under `.forge/cache/`. A self-hosted remote cache protocol (S3/R2/B2/HTTP) is reserved for v2 in [ARCHITECTURE.md](./old/docs/ARCHITECTURE.md).
 - **Topology Compiler:**
   - `mode: "monolith"`: Emits a single `Bun.serve()` router entrypoint where inter-service calls resolve via in-process dispatch adapters.
   - `mode: "microservices"`: Emits isolated entrypoints per service plus `topology.manifest.json`, preserving configured transports (`http2`, `rpc`, `queue`).
@@ -241,7 +241,7 @@ forge/
 ├── src/                      # Config, plugins, graph, dev, build, framework, and migration APIs
 ├── tests/                    # Unit, edge, framework, Vite/Turborepo, and release E2E suites
 │   └── apps/                 # 19 framework integration fixtures
-├── docs/                     # Architecture, migration, benchmark, and support documentation
+├── old/docs/                 # Legacy architecture, migration, benchmark, and support documentation
 ├── package.json              # 0 runtime dependencies; optional TypeScript peer
 └── bunfig.toml               # Bun test configuration
 ```
@@ -250,25 +250,25 @@ forge/
 
 ## Framework Examples
 
-The [examples](./tests/apps/README.md) are integration fixtures, not proof that Forge compiles full applications. Use [framework scripts](./docs/CONFIGURATION.md#framework-scripts) to keep running your framework's compiler through Forge, or configure `server.entry` to serve a native Bun fetch handler.
+The [examples](./tests/apps/README.md) are integration fixtures, not proof that Forge compiles full applications. Use [framework scripts](./old/docs/CONFIGURATION.md#framework-scripts) to keep running your framework's compiler through Forge, or configure `server.entry` to serve a native Bun fetch handler.
 
-See [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
+See [FRAMEWORK_PARITY.md](./old/docs/FRAMEWORK_PARITY.md) for routing, SSR, RSC, and plugin support boundaries.
 
 ## Documentation
 
-- [ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System boundaries and package architecture.
-- [FRAMEWORK_PARITY.md](./docs/FRAMEWORK_PARITY.md) — Framework support matrix and RSC boundaries.
-- [QUICKSTART.md](./docs/QUICKSTART.md) — Install, configure, and run Forge.
-- [PLUGIN_AUTHORING.md](./docs/PLUGIN_AUTHORING.md) — Native and Vite-compatible plugin authoring.
-- [MIGRATION.md](./docs/MIGRATION.md) — Vite and Turborepo migration commands and compatibility.
-- [TEST_COVERAGE.md](./docs/TEST_COVERAGE.md) — Unit, edge, and E2E coverage.
-- [BENCHMARKS.md](./docs/BENCHMARKS.md) — Benchmark recorder and reporting rules.
-- [GETTING_STARTED.md](./docs/GETTING_STARTED.md) — Installation and first build.
-- [CLI.md](./docs/CLI.md) — Complete CLI command reference.
-- [CONFIGURATION.md](./docs/CONFIGURATION.md) — Config discovery, formats, and schema.
-- [HMR.md](./docs/HMR.md) — Watch, hot-swap, restart, and HMR behavior.
-- [TASKS.md](./docs/TASKS.md) — Workspace DAG, task scheduling, and cache behavior.
-- [TOPOLOGY.md](./docs/TOPOLOGY.md) — Monolith, microservices, Docker, and standalone artifacts.
-- [RSC.md](./docs/RSC.md) — React Server Components and Server Actions boundaries.
-- [REFERENCE.md](./docs/REFERENCE.md) — Public API export reference.
-- [TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) — Common failures and recovery.
+- [ARCHITECTURE.md](./old/docs/ARCHITECTURE.md) — System boundaries and package architecture.
+- [FRAMEWORK_PARITY.md](./old/docs/FRAMEWORK_PARITY.md) — Framework support matrix and RSC boundaries.
+- [QUICKSTART.md](./old/docs/QUICKSTART.md) — Install, configure, and run Forge.
+- [PLUGIN_AUTHORING.md](./old/docs/PLUGIN_AUTHORING.md) — Native and Vite-compatible plugin authoring.
+- [MIGRATION.md](./old/docs/MIGRATION.md) — Vite and Turborepo migration commands and compatibility.
+- [TEST_COVERAGE.md](./old/docs/TEST_COVERAGE.md) — Unit, edge, and E2E coverage.
+- [BENCHMARKS.md](./old/docs/BENCHMARKS.md) — Benchmark recorder and reporting rules.
+- [GETTING_STARTED.md](./old/docs/GETTING_STARTED.md) — Installation and first build.
+- [CLI.md](./old/docs/CLI.md) — Complete CLI command reference.
+- [CONFIGURATION.md](./old/docs/CONFIGURATION.md) — Config discovery, formats, and schema.
+- [HMR.md](./old/docs/HMR.md) — Watch, hot-swap, restart, and HMR behavior.
+- [TASKS.md](./old/docs/TASKS.md) — Workspace DAG, task scheduling, and cache behavior.
+- [TOPOLOGY.md](./old/docs/TOPOLOGY.md) — Monolith, microservices, Docker, and standalone artifacts.
+- [RSC.md](./old/docs/RSC.md) — React Server Components and Server Actions boundaries.
+- [REFERENCE.md](./old/docs/REFERENCE.md) — Public API export reference.
+- [TROUBLESHOOTING.md](./old/docs/TROUBLESHOOTING.md) — Common failures and recovery.

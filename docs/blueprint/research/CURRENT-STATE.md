@@ -50,4 +50,4 @@ Fix 1, 2, and 4 in the legacy code if it will be used before it is replaced.
 
 ## Documentation drift
 
-`docs/ARCHITECTURE.md` describes a v1.0 design that the code only partly implements, and `tasks/todo.md` and `tasks/full-tanstack-parity-todo.md` disagree on whether some parity items are complete. The blueprint supersedes both for new work; existing docs continue to describe the legacy package.
+`old/docs/ARCHITECTURE.md` describes a v1.0 design that the code only partly implements, and `tasks/todo.md` and `tasks/full-tanstack-parity-todo.md` disagree on whether some parity items are complete. The blueprint supersedes both for new work; existing docs continue to describe the legacy package.

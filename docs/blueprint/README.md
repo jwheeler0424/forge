@@ -1,6 +1,6 @@
 # Forge Blueprint
 
-The from-the-ground-up plan for Forge as a single Bun-native, Rust-powered toolchain that replaces Vite and Turborepo for new projects. It describes the system to be built; the other files in `docs/` describe the current package.
+The from-the-ground-up plan for Forge as a single Bun-native, Rust-powered toolchain that replaces Vite and Turborepo for new projects. It describes the system to be built; [legacy documentation](../../old/docs/README.md) describes the previous package.
 
 ## Reading order
 
